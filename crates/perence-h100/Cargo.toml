@@ -38,3 +38,7 @@ required-features = ["hopper"]
 [[example]]
 name = "timed"
 required-features = ["hopper"]
+
+[[example]]
+name = "decode_trace"
+required-features = ["hopper"]

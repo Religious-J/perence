@@ -8,9 +8,40 @@
 #include "delta.cuh"
 #ifdef PERENCE_HOPPER
 #include "../../perence-h100/kernels/shared_bf16.cuh"
+#include "../../perence-h100/kernels/bf_decode.cuh"
 #endif
 
 constexpr int vocab=248320;
+#ifdef PERENCE_HOPPER
+// Each contiguous tile reserves 16 bits for a descending score and 16
+// for the local tie break. Invalid scores dominate and propagate -1.
+__global__ void max_word_bf16(const float4 *logits,float *values,int *ids) {
+    int t=threadIdx.x,i=blockIdx.x*256+t;
+    unsigned key=0;
+    if(i<vocab/4) {
+        float4 v=logits[i];
+        float row[]={v.x,v.y,v.z,v.w};
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            float score=float(BF(row[j]));
+            unsigned k=isfinite(score)?bf16_key(score,t*4+j):0xffffffffu;
+            key=max(key,k);
+        }
+    }
+    __shared__ unsigned best[8];
+    key=__reduce_max_sync(0xffffffff,key);
+    if(t%32==0) best[t/32]=key;
+    __syncthreads();
+    if(t<32) {
+        key=__reduce_max_sync(0xffffffff,t<8?best[t]:0u);
+        if(!t) {
+            values[blockIdx.x]=key==0xffffffffu?CUDART_INF_F:bf16_score(key);
+            ids[blockIdx.x]=key==0xffffffffu?-1:int(blockIdx.x)*1024+(0xffff-int(key&0xffff));
+        }
+    }
+}
+#endif
+
 __global__ void max_word(const float *scores,const int *ids,int n,float *values,int *tokens) {
     int t=threadIdx.x,b=blockIdx.y;
     float m=-CUDART_INF_F;
@@ -266,8 +297,8 @@ struct Engine:Device {
         filters=alloc<Filter>(limit);
         masks=alloc<unsigned>(limit*(vocab/32));
         ranked=alloc<Ranked>(limit);
-        partial=alloc<float>(limit*128);
-        choice=alloc<int>(limit*128);
+        partial=alloc<float>(std::max((vocab+1023)/1024,limit*128));
+        choice=alloc<int>(std::max((vocab+1023)/1024,limit*128));
         tokens=alloc<int>(limit);
         int first=0;
         map(0,&first,nullptr,1);
@@ -302,7 +333,7 @@ struct Engine:Device {
     void mix(const HC &h,int m,const float *previous,int start=0,bool packed=false,
              q4::experts::Reduction pending={}) {
         float *r=packed?mid:res+start*8192,*g=packed?ab:inj+start*4;
-        if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending)) return;
+        if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending,head.bf16!=nullptr)) return;
         a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending);
     }
 
@@ -315,6 +346,19 @@ struct Engine:Device {
         if(tail) launch_ple(stream,rows+n,std::max(1,pack.count),tail,
             aux+n*8192,mid+n*8192,ple_kernel,history,res+n*8192,nullptr,pack.spans,pack.width);
     }
+
+#ifdef PERENCE_HOPPER
+    // One BF16 row, 2048 outputs. The two batches read disjoint halves
+    // of each 4096-wide weight row. Keep their FP32 results in mid so
+    // the following residual norm can reduce them before BF16 rounding.
+    void out_parts(const BF *w) {
+        constexpr int n=2048,k=2048;
+        const float alpha=1.f,beta=0.f;
+        check(cublasGemmStridedBatchedEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,1,k,
+              &alpha,w,CUDA_R_16BF,2*k,k,bf_input,CUDA_R_16BF,k,k,
+              &beta,mid,CUDA_R_32F,n,n,2,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+#endif
 
     void gdn(const Layer &l,int j,int batch,int len,int tail,bool verify,Group pack) {
         int n=batch*len,m=n+tail;
@@ -339,6 +383,11 @@ struct Engine:Device {
                 l.decay,l.dt,memory,mid+n*4096,workspace);
         }
 #ifdef PERENCE_HOPPER
+        if(m==1 && l.out.bf16) {
+            hopper::delta_pack<<<8,128,0,stream>>>(mid,buf,l.norm,bf_input);
+            out_parts(l.out.bf16);
+            return;
+        }
         if(!l.out.bf16) {
             hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
             check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
@@ -367,6 +416,9 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
             save_heads<<<dim3(19,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,ix,l.ikn,raw,blocks,len);
+            // Write the one-row BF16 projection input directly at merge.
+            if(m==1 && l.out.bf16)
+                return sparse80::split_grouped(stream,rows,pages,buf,aux,cache,top,bf_input,1,scores,4);
             return sparse80::short_attention(stream,rows,pages,buf,aux,cache,top,gated,m,scores);
         }
 #endif
@@ -375,6 +427,10 @@ struct Engine:Device {
         auto run=[&](int i,int count,int length) {
             int span=length?stride:512;
             launch_index(stream,rows+i,pages,ix+i*width,l.iqn,l.ikn,raw,blocks,count,length,span,scores,top+i*512,width);
+#ifdef PERENCE_HOPPER
+            if(m==1 && l.out.bf16)
+                return sparse80::split_grouped(stream,rows,pages,buf,aux,cache,top,bf_input,1,scores,span<=512?4:0);
+#endif
             if(span<=512 && count<=1024)
                 sparse80::short_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,
                                           gated+i*4096,count,scores);
@@ -393,7 +449,18 @@ struct Engine:Device {
             // The final m rows of terms are reserved for shared Down. Routed
             // activation packing, sorting and Down never overlap this range.
             auto *out=ws.terms+size_t(m)*8*2048;
-            if(m<=32) {
+            if(m==1 && l.out.bf16 && l.gu.block128 && shared_schedule.mode==hopper::Schedule::Down) {
+                // Keep the input alive until all 96 projection CTAs have read it.
+                // Two more CTAs produce block activations and the shared gate.
+                auto *input=bf_input+256;
+                auto *activation=input+2048;
+                check(hopper::dependent(stream,98,512,0,hopper::shared_single,
+                    input,l.router,l.shared_gu.bf16,low,activation,ws,x,l.shared,ab,routing));
+                dispatch.prepared=true;
+                // The MLP HC has consumed all 16 x 264 partials in buf.
+                dispatch.warp_mid=buf;
+                dispatch.extra={nullptr,nullptr,l.shared_down.bf16,activation};
+            } else if(m<=32) {
                 hopper::schedule_decode(shared_schedule,stream,dispatch,x,l.router,
                     l.shared_gu.bf16,l.shared_down.bf16,low,bf_input,out,m);
             } else {
@@ -409,7 +476,7 @@ struct Engine:Device {
         } else {
             a100_project(*this,x,l.router,low,m,256);
         }
-        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
+        if(!dispatch.prepared) dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
                                                 ws,l.gu.block128);
         if(l.gu.block128) dispatch.block_input=x;
         if(!dispatch.prepared)
@@ -439,6 +506,14 @@ struct Engine:Device {
             auto side=sparse?l.index+(640-width)*2048:l.ab;
             auto output=sparse?ix:ab;
             bool tap=(verify || feed) && i>=20 && i<=36 && i%4==0;
+#ifdef PERENCE_HOPPER
+            if(m==1 && l.qkv.bf16) {
+                int grid=(l.qkv.n+width)/8;
+                auto qkv=sparse?hopper::decode_qkv<9216>:hopper::decode_qkv<12288>;
+                check(hopper::dependent(stream,dim3(grid),dim3(256),0,qkv,
+                    bf_input+256,l.qkv.bf16,side,buf,output));
+            } else
+#endif
             if(l.qkv.bf16) {
                 // The side projection consumes mix's BF16 scratch. Run it first.
                 a100_project(*this,x,side,output,m,width);
@@ -457,8 +532,22 @@ struct Engine:Device {
             }
             if(sparse) {
                 attention(l,i/4,m,len,tail,stride,pack);
+#ifdef PERENCE_HOPPER
+                if(m==1 && l.out.bf16) out_parts(l.out.bf16);
+                else
+#endif
                 linear(gated,l.out,y,m);
             } else gdn(l,i-i/4,batch,len,tail,verify,pack);
+#ifdef PERENCE_HOPPER
+            // Reduce the output projection and round once at its only consumer.
+            if(m==1 && l.out.bf16) {
+                auto &h=l.mlp;
+                hc80::norm<true,false,0,false,true><<<4,512,0,stream>>>(res,h.norm,aux,bf_input,mid,inj);
+                auto *ready=l.shared_gu.bf16 && l.gu.block128 && shared_schedule.mode==hopper::Schedule::Down
+                    ? &hopper::experts::layout(workspace,1,true).tiles[0].x : nullptr;
+                hc80::single(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
+            } else
+#endif
             mix(l.mlp,m,y);
             moe(l,m,i>0 && i<39 ? &pending : nullptr);
         }
@@ -478,15 +567,27 @@ struct Engine:Device {
             int count=std::max(outputs,1);
             mix(final_mix,count,y+(n-count)*2048,n-count);
         }
-        if(outputs) readout(x,outputs,mode);
+        if(outputs) readout(x,outputs,mode,m==1 && !tail && !pack.count);
         return true;
     }
 
-    void readout(const float *values,int outputs,int mode) {
+    void readout(const float *values,int outputs,int mode,bool packed=false) {
 #ifndef PERENCE_HOPPER
         if((mode&3)==1 && outputs>8) {
             check(q4::quantize(stream,values,xq,xs,outputs,2048));
             check(a100_greedy_q(stream,xq,xs,head.w,head.scale,logits,tokens,outputs));
+            return;
+        }
+#endif
+#ifdef PERENCE_HOPPER
+        // Cached prefix readout and multi-row prefill have no such scratch guarantee.
+        if(packed && outputs==1 && head.bf16) {
+            hc80::run<2048,8>(stream,bf_input+256,head.bf16,logits,1,vocab);
+            if((mode&3)==1) {
+                constexpr int tiles=(vocab+1023)/1024;
+                max_word_bf16<<<tiles,256,0,stream>>>(reinterpret_cast<float4*>(logits),partial,choice);
+                max_word<<<1,256,0,stream>>>(partial,choice,tiles,nullptr,tokens);
+            } else round_bf16<<<vocab/256,256,0,stream>>>(logits,vocab);
             return;
         }
 #endif

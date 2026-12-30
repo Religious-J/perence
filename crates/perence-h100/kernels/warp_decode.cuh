@@ -7,9 +7,9 @@
 constexpr int warp_stage=(64+8)*128;
 static_assert(hidden==2048 && width==512 && routes==8);
 
-template<bool Gate>
+template<bool Gate,bool Local=false>
 __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const int *ids,
-                                       Panel routed,Panel shared,Workspace ws,int column) {
+                                       Panel routed,Panel shared,Workspace ws,int column,float *mid=nullptr) {
     // Gate has four K stripes per output pair. Down uses two stripes
     // per output pair and handles two disjoint sets of 16 channels.
     constexpr int Parts=Gate?4:2;
@@ -17,8 +17,11 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     constexpr int Blocks=K/128, Steps=Blocks/Parts, Jump=Gate?width:8;
     constexpr int Size=warp_stage, Stripes=4/Parts;
     const int lane=threadIdx.x%32, warp=threadIdx.x/32;
-    const int rank=blockIdx.x,part=warp%Parts,stripe=warp/Parts;
-    const bool common=rank>=ws.m*routes;
+    // Adjacent CTAs share a pair of columns of one expert in the one-row grid.
+    const int rank=Local?(column%2)*4+blockIdx.x/2:blockIdx.x;
+    if constexpr(Local) column=column/2*2+blockIdx.x%2;
+    const int part=warp%Parts,stripe=warp/Parts;
+    const bool common=!Local && rank>=ws.m*routes;
     const int token=common?rank-ws.m*routes:rank/routes;
     const int id=common?0:ids[rank];
     const int row=(column*Stripes+stripe)*(Gate?8:16);
@@ -38,9 +41,12 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
         int seg=lane%8;
         #pragma unroll
         for(int q=0;q<4;q++) {
-            int r=lane/8+4*q;
-            auto ptr=mat+((r&7)+(r/8)*Jump)*K+block(i,part)*128+seg*16;
-            stream_weight(at+swizzle(16*warp+r,seg),ptr);
+            // In single-row Gate all warps fetch the same K stripe at a
+            // time. Keep the original WGMMA layout and accumulation order.
+            int r=Local?threadIdx.x/8:lane/8+4*q;
+            int p=Local?q:part;
+            auto ptr=mat+((r&7)+(r/8)*Jump)*K+block(i,p)*128+seg*16;
+            stream_weight(at+swizzle(16*(Local?q:warp)+r,seg),ptr);
         }
         // Only the weight loads are independent of quant_mid128.
         if constexpr(!Gate) {
@@ -97,7 +103,7 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     }
     if(lane>=8) return;
     g=(g*sg)*sx; u=(u*su)*sx;
-    if constexpr(Gate) ws.terms[rank*width+row+lane]=gated_product(g,u,ws.bf16_shared);
+    if constexpr(Gate) (Local?mid:ws.terms)[rank*width+row+lane]=gated_product(g,u,Local || ws.bf16_shared);
     else {
         ws.terms[rank*hidden+row+lane]=ws.bf16_shared?rounded(g):g;
         ws.terms[rank*hidden+row+lane+Jump]=ws.bf16_shared?rounded(u):u;
@@ -127,8 +133,113 @@ __global__ void warp_decode_down(const int *ids,Panel r,Panel s,Workspace ws) {
     warp_tile<false,Extra>(nullptr,nullptr,ids,r,s,ws);
 }
 
+// Split only the 256 independent BF16 Down tiles. The two grids cover
+// [0, first_shared) and [first_shared, 32) groups of 8. Every routed
+// tile still has exactly one writer. Schedule the second group inside
+// Down while routed CTAs wait for their Gate/Up activation.
+constexpr int first_shared=8;
+constexpr int insert_shared=16;
+constexpr int next_shared=32-first_shared;
+
+__global__ void warp_decode_gate_local(const int *ids,Panel r,Workspace w,float *mid) {
+    cudaTriggerProgrammaticLaunchCompletion();
+    if(blockIdx.y<first_shared) return shared_tile<true>(w,blockIdx.y*8+blockIdx.x);
+    warp_dot<true,true>(nullptr,nullptr,ids,r,{},w,blockIdx.y-first_shared,mid);
+}
+
+// Each Down CTA quantizes 4 groups of 128 from the rounded Gate output.
+// This overlaps the activation work with the weight loads and eliminates
+// the separate quantization grid. A separate source is essential here:
+// other CTAs can already be overwriting ws.terms with their Down outputs.
+__global__ void warp_decode_down_local(const int *ids,Panel r,Workspace w,const float *mid) {
+    constexpr int Parts=2, Steps=2, Stripes=2;
+    const int lane=threadIdx.x%32, warp=threadIdx.x/32;
+    int rank=blockIdx.x, tile=blockIdx.y, part=warp%Parts, stripe=warp/Parts;
+    if(tile>=insert_shared && tile<insert_shared+next_shared) {
+        shared_down_tile<false>(w,(tile-insert_shared+first_shared)*8+rank);
+        cudaGridDependencySynchronize();
+        return;
+    }
+    if(tile>=insert_shared+next_shared) tile-=next_shared;
+    int y=tile%2;
+    tile=tile/2*2+rank%2;
+    rank=y*4+rank/2;
+    int row=(tile*Stripes+stripe)*16;
+    int off=ids[rank]*hidden+row;
+    auto *mat=r.down+off*512;
+    auto *scales=r.ds+(off/128)*4;
+    extern __shared__ __align__(1024) int8_t buf[];
+    unsigned base=unsigned(__cvta_generic_to_shared(buf));
+    auto block=[&](int i,int p){return (i*Parts+p+tile)&3;};
+    #pragma unroll
+    for(int i=0;i<Steps;i++){
+        int seg=lane%8;
+        #pragma unroll
+        for(int q=0;q<4;q++){
+            int j=lane/8+4*q;
+            unsigned dst=base+i*warp_stage+swizzle(16*warp+j,seg);
+            auto *ptr=mat+j*512+block(i,part)*128+seg*16;
+            stream_weight(dst,ptr);
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    int b=block(stripe,part);
+    // These four K-block scales are immutable model weights.
+    float4 ds;
+    asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3},[%4];"
+                 :"=f"(ds.x),"=f"(ds.y),"=f"(ds.z),"=f"(ds.w):"l"(scales):"memory");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    float4 v=reinterpret_cast<const float4*>(mid)[rank*128+b*32+lane];
+    float peak=__uint_as_float(__reduce_max_sync(0xffffffff,__float_as_uint(peak4(v))));
+    peak=fmaxf(peak,1e-10f);
+    float scale=peak*(1.f/448.f);
+    int q=pack4(v,__fdividef(448.f,peak));
+    __shared__ float factors[4];
+    if(!lane) factors[b]=scale;
+    // Each warp quantizes one K stripe. Both sets of output rows
+    // consume the same two activation columns in a WGMMA stage.
+    *reinterpret_cast<int*>(buf+stripe*warp_stage+8192+swizzle(part,lane/4)+4*(lane%4))=q;
+    *reinterpret_cast<int*>(buf+stripe*warp_stage+8192+swizzle(part+2,lane/4)+4*(lane%4))=q;
+    if(part==0) *reinterpret_cast<uint4*>(buf+stripe*warp_stage+8192+512+lane*16)={};
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __shared__ float2 sums[Stripes][4][8];
+    float d[Steps][4]={};
+    #pragma unroll
+    for(int i=0;i<Steps;i++) {
+        unsigned at=base+i*warp_stage;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+        #pragma unroll
+        for(int k=0;k<4;k++) multiply64(d[i],descriptor(at+k*32),descriptor(at+8192+k*32));
+        asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+    }
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    #pragma unroll
+    for(int i=0;i<Steps;i++) {
+        if(lane%4==part/2)
+            sums[stripe][block(i,part)][lane/4]={part%2?d[i][1]:d[i][0],part%2?d[i][3]:d[i][2]};
+    }
+    __syncthreads();
+    if(part || lane>=8) return;
+    float g=0,u=0;
+    #pragma unroll
+    for(int k=0;k<4;k++) {
+        float2 v=sums[stripe][k][lane];
+        float c=factors[k]*reinterpret_cast<const float*>(&ds)[k];
+        g=fmaf(v.x,c,g);
+        u=fmaf(v.y,c,u);
+    }
+    w.terms[rank*hidden+row+lane]=rounded(g);
+    w.terms[rank*hidden+row+lane+8]=rounded(u);
+}
+
 inline cudaError_t launch_warp(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
-                              Panel r,Panel s,Workspace ws) {
+                              Panel r,Panel s,Workspace ws,float *mid=nullptr) {
+    if(mid && ws.m==1 && ws.bf16_shared && ws.extra.mid && !ws.extra.gu && ids==ws.sorted) {
+        warp_decode_gate_local<<<dim3(8,64+first_shared),128,4*warp_stage,stream>>>(ids,r,ws,mid);
+        return dependent(stream,dim3(8,64+next_shared),128,2*warp_stage,warp_decode_down_local,ids,r,ws,mid);
+    }
     int count=ws.m*(ws.bf16_shared?routes:total);
     auto gate=ws.extra.mid?warp_decode_gate<true>:warp_decode_gate<false>;
     gate<<<decode_grid(ws,count,width/8,true),128,4*warp_stage,stream>>>(x,xs,ids,r,s,ws);

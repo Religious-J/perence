@@ -58,6 +58,8 @@ struct Routes {
     bool bf16_shared=false;
     SharedCta extra{};
     cudaEvent_t join=nullptr;
+    // Optional non-aliasing storage for the 8 x 512 BF16-rounded values.
+    float *warp_mid=nullptr;
 };
 
 struct Workspace {
@@ -598,7 +600,7 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         return launch<32,Block>(stream,x,xs,ids,expert,shared,ws);
     };
     auto status=plan.block_input && warp_rows(m)
-        ?launch_warp(stream,x,xs,plan.prepared?ws.sorted:plan.ids,expert,shared,ws)
+        ?launch_warp(stream,x,xs,plan.prepared?ws.sorted:plan.ids,expert,shared,ws,plan.warp_mid)
         :plan.block_input?dispatch(std::true_type{}):dispatch(std::false_type{});
     if(status!=cudaSuccess)return status;
     if(plan.join) {
