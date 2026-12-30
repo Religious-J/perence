@@ -156,6 +156,68 @@ struct Prefill {
     }
 };
 
+#ifdef PERENCE_HOPPER
+// Fixed addresses for one synchronous greedy request. Each engine owns its
+// buffer until all plans are destroyed. No request pointer enters a graph.
+struct alignas(64) DecodeRow {
+    Row row;
+    alignas(64) BF features[2048];
+    alignas(64) int token;
+};
+
+struct DecodeExchange {
+    DecodeRow *host{},*mapped{};
+    cudaStream_t stream{};
+    bool use(int count,int tail,int outputs,int mode) const {
+        return mapped && count==1 && !tail && outputs==1 && mode==1;
+    }
+    void setup(cudaStream_t s) {
+        stream=s;
+        void *p=nullptr;
+        auto rc=cudaHostAlloc(&p,sizeof(DecodeRow),cudaHostAllocMapped);
+        if(rc==cudaErrorMemoryAllocation || rc==cudaErrorNotSupported) {
+            cudaGetLastError();
+            return;
+        }
+        check(rc);
+        host=static_cast<DecodeRow*>(p);
+        void *alias=nullptr;
+        rc=cudaHostGetDevicePointer(&alias,host,0);
+        if(rc==cudaErrorNotSupported) {
+            cudaGetLastError();
+            return;
+        }
+        check(rc);
+        mapped=static_cast<DecodeRow*>(alias);
+    }
+    ~DecodeExchange() {
+        if(host) {
+            // On an exception a kernel can still have an outstanding access.
+            cudaStreamSynchronize(stream);
+            explicit_bzero(host,sizeof(*host));
+            cudaFreeHost(host);
+        }
+    }
+};
+
+__global__ void decode_embeddings(const DecodeRow *input,const BF *weight,const float *vision,
+                                  Row *rows,BF *ngrams,float *x) {
+    static_assert(sizeof(Row)==32 && sizeof(BF)==2);
+    int t=threadIdx.x;
+    // Stage the next PLE lookup in parallel with the eight embedding tiles.
+    if(blockIdx.x==8) {
+        reinterpret_cast<uint4*>(ngrams)[t]=reinterpret_cast<const uint4*>(input->features)[t];
+        if(!t) rows[0]=input->row;
+        return;
+    }
+    int c=blockIdx.x*256+t;
+    Row r=input->row;
+    float v=r.vision<0?float(weight[size_t(r.token)*2048+c]):vision[size_t(r.vision)*2048+c];
+    #pragma unroll
+    for(int i=0;i<4;i++) x[i*2048+c]=v;
+}
+#endif
+
 struct Engine:Device {
 #ifdef PERENCE_HOPPER
     hopper::SharedSchedule shared_schedule;
@@ -192,6 +254,9 @@ struct Engine:Device {
     int limit,layer_span;
     bool drafting;
     bool graphs;
+#ifdef PERENCE_HOPPER
+    DecodeExchange exchange;
+#endif
     Graphs<32,true> target_plans;
     Graphs<24> draft_plans;
 
@@ -243,6 +308,9 @@ struct Engine:Device {
         embedding=bf(prefix+"embed_tokens.weight",size_t(vocab)*2048);
         final_mix=hyper(prefix+"hyper_connection_mixer.",false);
         head=matrix("lm_head.weight",vocab,2048);
+#ifdef PERENCE_HOPPER
+        if(head.bf16 && use_graphs && !use_draft) exchange.setup(stream);
+#endif
         if(head.bf16 && use_draft) throw std::runtime_error("BF16 head requires --draft 0");
         prefix+="layers.1.ple.";
         key=bf(prefix+"key_proj.weight",8192*2048);
@@ -492,7 +560,12 @@ struct Engine:Device {
         int n=batch*len,m=n+tail;
         bool verify=mode&8,feed=mode&4;
         q4::experts::Reduction pending{};
-        embeddings<<<dim3(8,m),256,0,stream>>>(rows,embedding,images,res);
+#ifdef PERENCE_HOPPER
+        if(exchange.use(m,tail,outputs,mode)) {
+            decode_embeddings<<<9,256,0,stream>>>(exchange.mapped,embedding,images,rows,ngrams,res);
+        } else
+#endif
+            embeddings<<<dim3(8,m),256,0,stream>>>(rows,embedding,images,res);
         for(int i=0;i<40;i++){
             if(probe && probe->stop(stream,i)) return false;
             const auto &l=layers[i];
@@ -584,9 +657,10 @@ struct Engine:Device {
         if(packed && outputs==1 && head.bf16) {
             hc80::run<2048,8>(stream,bf_input+256,head.bf16,logits,1,vocab);
             if((mode&3)==1) {
+                int *pick=exchange.use(1,0,outputs,mode)?&exchange.mapped->token:tokens;
                 constexpr int tiles=(vocab+1023)/1024;
                 max_word_bf16<<<tiles,256,0,stream>>>(reinterpret_cast<float4*>(logits),partial,choice);
-                max_word<<<1,256,0,stream>>>(partial,choice,tiles,nullptr,tokens);
+                max_word<<<1,256,0,stream>>>(partial,choice,tiles,nullptr,pick);
             } else round_bf16<<<vocab/256,256,0,stream>>>(logits,vocab);
             return;
         }
@@ -643,8 +717,17 @@ struct Engine:Device {
         work.forward(m,stride,outputs,(mode&8)?n:0);
         if(drafting) check(transitions.begin(stream,input,(mode&8)?batch:0,len,ssm));
         record_usage();
-        check(cudaMemcpyAsync(rows,input,m*sizeof(Row),cudaMemcpyHostToDevice,stream));
-        check(cudaMemcpyAsync(ngrams,ng,m*4096,cudaMemcpyHostToDevice,stream));
+#ifdef PERENCE_HOPPER
+        const bool direct=exchange.use(m,tail,outputs,mode);
+        if(direct) {
+            exchange.host->row=input[0];
+            std::memcpy(exchange.host->features,ng,4096);
+        } else
+#endif
+        {
+            check(cudaMemcpyAsync(rows,input,m*sizeof(Row),cudaMemcpyHostToDevice,stream));
+            check(cudaMemcpyAsync(ngrams,ng,m*4096,cudaMemcpyHostToDevice,stream));
+        }
         if(job) {
             Prefill probe(poll,job,len);
             if(!forward(batch,len,tail,stride,outputs,mode,pack,&probe)) return;
@@ -656,6 +739,16 @@ struct Engine:Device {
             int i=tail?n:0;
             check(cudaMemcpyAsync(hidden+input[i].slot*2048,x+i*2048,2048*4,cudaMemcpyDeviceToDevice,stream));
         }
+#ifdef PERENCE_HOPPER
+        if(direct) {
+            // The last reduction stored directly to mapped host memory.
+            // Reuse the row and read the token only after the stream completes.
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(stream));
+            *static_cast<int*>(result)=exchange.host->token;
+            return;
+        }
+#endif
         complete(result,outputs,mode);
     }
 

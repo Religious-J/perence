@@ -19,7 +19,19 @@ fn resident(data: &[u8]) -> bool {
     rc == 0 && pages.iter().all(|p| p & 1 == 1)
 }
 
-pub(crate) fn overlap<T>(data: &[u8], upload: impl FnOnce() -> T) -> T {
+pub(crate) fn lock_table(data: &[u8]) -> anyhow::Result<()> {
+    // SAFETY: data is a live read-only file mapping throughout mlock.
+    if unsafe { libc::mlock(data.as_ptr().cast(), data.len()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        anyhow::bail!(
+            "PERENCE_LOCK_PLE could not lock {} bytes: {err}. Check the memlock limit or disable the option",
+            data.len()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn overlap<T>(data: &[u8], warm: bool, upload: impl FnOnce() -> T) -> T {
     const SPAN: usize = 32 << 20;
     let Ok(page) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) else {
         return upload();
@@ -28,10 +40,13 @@ pub(crate) fn overlap<T>(data: &[u8], upload: impl FnOnce() -> T) -> T {
         return upload();
     }
     let skip = data.as_ptr().align_offset(page).min(data.len());
+    if warm && skip != 0 {
+        std::hint::black_box(data[0]);
+    }
     let data = &data[skip..];
     let workers = thread::available_parallelism()
         .map_or(0, |n| n.get().saturating_sub(14))
-        .min(10)
+        .clamp(usize::from(warm), if warm { 4 } else { 10 })
         .min(data.len().div_ceil(SPAN));
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -39,16 +54,20 @@ pub(crate) fn overlap<T>(data: &[u8], upload: impl FnOnce() -> T) -> T {
             let done = &done;
             let prepare = move || {
                 for block in data.chunks(SPAN).skip(lane).step_by(workers) {
-                    if done.load(Ordering::Relaxed) {
+                    if !warm && done.load(Ordering::Relaxed) {
                         break;
                     }
-                    if resident(block) {
+                    if warm || resident(block) {
                         std::hint::black_box(block.chunks(page).fold(0u8, |a, p| a ^ p[0]));
                     }
                 }
             };
             if thread::Builder::new().spawn_scoped(scope, prepare).is_err() {
-                break;
+                if warm {
+                    prepare();
+                } else {
+                    break;
+                }
             }
         }
         let result = upload();
@@ -83,12 +102,41 @@ mod tests {
         memory.fill(42);
         let memory = memory.make_read_only().unwrap();
         let mut calls = 0;
-        let result = super::overlap(&memory[4096..], || {
+        let result = super::overlap(&memory[4096..], false, || {
             calls += 1;
             Result::<(), _>::Err("upload")
         });
         assert_eq!(result, Err("upload"));
         assert_eq!(calls, 1);
         assert!(memory.iter().all(|&b| b == 42));
+    }
+
+    #[test]
+    fn locking_reports_a_restricted_host_or_populates_the_read_only_mapping() {
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let memory = MmapMut::map_anon(page * 2)
+            .unwrap()
+            .make_read_only()
+            .unwrap();
+        match super::lock_table(&memory[1..]) {
+            Ok(()) => assert!(super::resident(&memory)),
+            Err(e) => {
+                let message = e.to_string();
+                assert!(message.contains("PERENCE_LOCK_PLE"));
+                assert!(message.contains(&(page * 2 - 1).to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn requested_read_ahead_visits_nonresident_spans_after_fast_upload() {
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let memory = MmapMut::map_anon((33 << 20) + 3 * page)
+            .unwrap()
+            .make_read_only()
+            .unwrap();
+        assert!(!super::resident(&memory));
+        assert_eq!(super::overlap(&memory[1..], true, || 37), 37);
+        assert!(super::resident(&memory[page..]));
     }
 }
