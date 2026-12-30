@@ -74,6 +74,8 @@ pub(crate) enum NgramTable<'a> {
     Bf16(&'a [u16]),
     #[cfg(any(feature = "native", test))]
     Fp8(&'a [u8], &'a [u16; 256]),
+    #[cfg(any(feature = "native", test))]
+    Split(&'a [memmap2::Mmap], &'a [u16; 256]),
 }
 
 #[cfg(any(feature = "native", test))]
@@ -82,6 +84,13 @@ pub(crate) fn fp8_ngram_lut(scale: f32) -> [u16; 256] {
         let x = qwen4_kernels::decode_fp8_e4m3(i as u8);
         half::bf16::from_f32(x * scale).to_bits()
     })
+}
+
+#[cfg(any(feature = "native", test))]
+fn decode_row(out: &mut [u16; 128], row: &[u8], lut: &[u16; 256]) {
+    for (elem, &code) in out.iter_mut().zip(row) {
+        *elem = lut[code as usize];
+    }
 }
 
 impl Ngrams {
@@ -108,10 +117,12 @@ impl Ngrams {
                 match table {
                     NgramTable::Bf16(src) => out.copy_from_slice(&src[start..start + 128]),
                     #[cfg(any(feature = "native", test))]
-                    NgramTable::Fp8(src, lut) => {
-                        for (elem, &code) in out.iter_mut().zip(&src[start..start + 128]) {
-                            *elem = lut[code as usize];
-                        }
+                    NgramTable::Fp8(src, lut) => decode_row(out, &src[start..start + 128], lut),
+                    #[cfg(any(feature = "native", test))]
+                    NgramTable::Split(maps, lut) => {
+                        let stride = maps[0].len();
+                        let local = start % stride;
+                        decode_row(out, &maps[start / stride][local..local + 128], lut);
                     }
                 }
             }
@@ -338,4 +349,24 @@ mod fp8_table_tests {
             assert!(word.iter().all(|v| *v==expected));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn split_ple_rows_match_the_contiguous_table() {
+    use memmap2::MmapMut;
+    let source: Vec<u8> = (0..6).flat_map(|r| [0x30+r;128]).collect();
+    let maps: Vec<_> = source.chunks_exact(256).map(|chunk| {
+        let mut m = MmapMut::map_anon(256).unwrap();
+        m.copy_from_slice(chunk);
+        m.make_read_only().unwrap()
+    }).collect();
+    let lut = fp8_ngram_lut(0.5);
+    let n = Ngrams { factors:[1,2,4], sizes:[6;16], offsets:[0;16] };
+    let rows:Vec<_> = (0..6).map(|i|Row::from_history(0,&[i],0).unwrap()).collect();
+    let mut expected = vec![0; WORDS * rows.len()];
+    let mut actual = expected.clone();
+    n.gather_block(&rows, NgramTable::Fp8(&source, &lut), &mut expected);
+    n.gather_block(&rows, NgramTable::Split(&maps, &lut), &mut actual);
+    assert_eq!(actual, expected);
 }

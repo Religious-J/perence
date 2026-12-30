@@ -776,7 +776,8 @@ template<class F> int guard(F f) {
 extern "C" const char *q4_native_error(){return last_error.c_str();}
 
 extern "C" int q4_native_create(Engine **out,int fd,size_t offset,size_t bytes,const Entry *entries,
-                           int count,int slots,int pages,int chunk,int graphs,size_t *memory,size_t *reserved) {
+                           int count,int slots,int pages,int chunk,int graphs,size_t *memory,size_t *reserved,
+                           const WeightTransfer *jobs,size_t transfers) {
     return guard([&]{
         auto e=std::make_unique<Engine>();
         e->init(fd,offset,bytes,entries,count,slots,pages,chunk,[&]{
@@ -787,7 +788,7 @@ extern "C" int q4_native_create(Engine **out,int fd,size_t offset,size_t bytes,c
             if(graphs&1) e->target_plans.prime(e->stream,[&]{
                 e->forward(1,std::min(chunk,64),0,std::min(512,e->capacity/4),1,e->drafting?5:1,{});
             });
-        });
+        },jobs,transfers);
         size_t free_bytes,total;
         check(cudaMemGetInfo(&free_bytes,&total));
         if(free_bytes+e->initial_mapped<e->arena.reserved()+e->index.reserved()+e->states.reserved()+e->rings.reserved()+e->scratch.reserved()+e->work.reserved()+e->transitions.reserved())
