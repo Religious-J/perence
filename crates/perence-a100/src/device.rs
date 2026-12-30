@@ -254,6 +254,7 @@ pub struct Device {
     table_offset: usize,
     ngrams: Ngrams,
     ngram_lut: Option<[u16; 256]>,
+    hint_ple: bool,
     features: Features,
     pub picks: Vec<i32>,
     pub logits: Vec<f32>,
@@ -414,6 +415,10 @@ impl Device {
                 )
             })
         };
+        #[cfg(not(target_os = "linux"))]
+        let hint_ple = false;
+        #[cfg(target_os = "linux")]
+        let mut hint_ple = false;
         #[cfg(target_os = "linux")]
         {
             let owned = format == Format::Fp8 && image.owned();
@@ -436,6 +441,12 @@ impl Device {
                     let views: Vec<&[u8]> = plan.tables.iter().map(AsRef::as_ref).collect();
                     crate::resident::overlap_many(&views, true, create)?;
                 } else {
+                    let mode = std::env::var("PERENCE_COLD_PLE").unwrap_or_default();
+                    if mode != "0" && crate::resident::cold_ple(&plan.tables) {
+                        let random = crate::resident::random_ple(&plan.tables);
+                        hint_ple = mode != "random";
+                        eprintln!("ple_cold=true random={random} page_hints={hint_ple}");
+                    }
                     create()?;
                 }
             } else if let Input::Packed(packed) = &image && owned {
@@ -471,6 +482,7 @@ impl Device {
             table_offset,
             ngrams,
             ngram_lut,
+            hint_ple,
             features: Features::new(format, chunk),
             picks: vec![],
             logits: vec![],
@@ -853,7 +865,7 @@ impl Device {
         };
         ensure!(outputs <= 64.max(self.slots * 8), "too many logit rows");
         let table = match &self.image {
-            Host::Split(maps) => NgramTable::Split(maps, self.ngram_lut.as_ref().context("missing FP8 LUT")?),
+            Host::Split(maps) => NgramTable::Split(maps, self.ngram_lut.as_ref().context("missing FP8 LUT")?, self.hint_ple),
             Host::Packed(image) => {
                 let src = &image.data()[self.table_offset..];
                 match &self.ngram_lut {

@@ -158,3 +158,55 @@ mod tests {
         assert!(super::resident(&memory[page..]));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn random_ple_advice_preserves_unaligned_cross_page_rows() {
+    use memmap2::MmapOptions;
+    use std::os::unix::fs::FileExt;
+    let path = std::env::temp_dir().join(format!("perence-faults-{}", std::process::id()));
+    let file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+    file.set_len((page * 3) as u64).unwrap();
+    file.write_all_at(&[7; 128], (page - 9) as u64).unwrap();
+    let map = unsafe { MmapOptions::new().offset((page - 9) as u64).len(page).map(&file).unwrap() };
+    assert!(cold_ple(std::slice::from_ref(&map)));
+    assert!(random_ple(std::slice::from_ref(&map)));
+    hint_ple(&map, 0);
+    hint_ple(&map, page - 128);
+    assert_eq!(map[..128], [7; 128]);
+    assert_eq!(map[page-128..], [0;128]);
+}
+
+// PLE addresses are hashes, so streaming read-ahead brings in mostly unrelated
+// pages. Restrict this advice to the individual lazy file mappings.
+pub(crate) fn random_ple(maps: &[memmap2::Mmap]) -> bool {
+    let mut ok = true;
+    for map in maps {
+        ok &= map.advise(memmap2::Advice::Random).is_ok();
+    }
+    ok
+}
+
+pub(crate) fn cold_ple(maps: &[memmap2::Mmap]) -> bool {
+    // Use a sample of interior pages as a performance hint only. Do not fault
+    // the table into RAM. The data is always read through the same mapping.
+    let Ok(page) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) else {
+        return true;
+    };
+    if !page.is_power_of_two() {
+        return true;
+    }
+    maps.iter().any(|map| {
+        let middle = &map[map.len()/2..];
+        let skip = middle.as_ptr().align_offset(page);
+        !middle.get(skip..).and_then(|s| s.get(..page)).is_some_and(resident)
+    })
+}
+
+pub(crate) fn hint_ple(map: &memmap2::Mmap, pos: usize) {
+    // memmap2 accounts for unaligned shard headers. A 128-byte row can
+    // straddle two pages. On any advice failure the normal fault path works.
+    let _ = map.advise_range(memmap2::Advice::WillNeed, pos, 128);
+}
