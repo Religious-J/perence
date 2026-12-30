@@ -54,6 +54,15 @@ struct Layer {
     const BF *router,*shared;
 };
 
+#ifdef PERENCE_HOPPER
+// The engine's residual and scratch buffers have float storage. Round the
+// results of BF16 projections at the same boundary as a BF16 linear layer.
+__global__ void round_bf16(float *data,int elements) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<elements) data[i]=float(BF(data[i]));
+}
+#endif
+
 struct Device {
     cudaStream_t stream{};
     cublasHandle_t handle{};
@@ -296,6 +305,13 @@ struct Device {
     }
 
     void linear(const float *x,const Matrix &w,float *y,int m) {
+#ifdef PERENCE_HOPPER
+        if(w.bf16) {
+            gemm(x,w.bf16,y,m,w.n,w.k);
+            round_bf16<<<(m*w.n+255)/256,256,0,stream>>>(y,m*w.n);
+            return;
+        }
+#endif
         check(q4::quantize(stream,x,xq,xs,m,w.k));
         check(q4::linear_q(stream,xq,xs,w.w,w.scale,y,m,w.n,w.k));
     }

@@ -212,6 +212,7 @@ struct Engine:Device {
         embedding=bf(prefix+"embed_tokens.weight",size_t(vocab)*2048);
         final_mix=hyper(prefix+"hyper_connection_mixer.",false);
         head=matrix("lm_head.weight",vocab,2048);
+        if(head.bf16 && use_draft) throw std::runtime_error("BF16 head requires --draft 0");
         prefix+="layers.1.ple.";
         key=bf(prefix+"key_proj.weight",8192*2048);
         value=bf(prefix+"value_proj.weight",2048*2048);
@@ -256,7 +257,8 @@ struct Engine:Device {
         conv=alloc<float>(size_t(slots)*30*conv_words);
         history=alloc<float>(size_t(slots)*ple_words);
 #ifdef PERENCE_HOPPER
-        shared_schedule.configure(std::getenv("PERENCE_MOE_SCHEDULE"));
+        const char *schedule=std::getenv("PERENCE_MOE_SCHEDULE");
+        shared_schedule.configure(schedule ? schedule : (head.bf16 ? "down" : "serial"));
 #endif
         scratch.init(temp_bytes(chunk));
         arrange(1);
@@ -337,12 +339,14 @@ struct Engine:Device {
                 l.decay,l.dt,memory,mid+n*4096,workspace);
         }
 #ifdef PERENCE_HOPPER
-        hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
-        check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
-#else
+        if(!l.out.bf16) {
+            hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
+            check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
+            return;
+        }
+#endif
         delta_norm<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,gated);
         linear(gated,l.out,y,m);
-#endif
     }
 
     void attention(const Layer &l,int j,int m,int len,int tail,int stride,Group pack) {
@@ -435,7 +439,14 @@ struct Engine:Device {
             auto side=sparse?l.index+(640-width)*2048:l.ab;
             auto output=sparse?ix:ab;
             bool tap=(verify || feed) && i>=20 && i<=36 && i%4==0;
-            if(hc80::combined_projection(m,width)) {
+            if(l.qkv.bf16) {
+                // The side projection consumes mix's BF16 scratch. Run it first.
+                a100_project(*this,x,side,output,m,width);
+#ifdef PERENCE_HOPPER
+                round_bf16<<<(m*width+255)/256,256,0,stream>>>(output,m*width);
+#endif
+                linear(x,l.qkv,buf,m);
+            } else if(hc80::combined_projection(m,width)) {
                 hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,
                     tap?taps+2048*(i/4-5):nullptr,m,width);
                 check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));
