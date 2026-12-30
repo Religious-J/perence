@@ -4,13 +4,12 @@
 // Output-oriented SM90 decode. Each warp streams 8 Gate/Up pairs (16
 // channels for Down) of a single route. Four warps issue native FP8
 // together, then consume the diagonal of the 64x8 output tile.
-__host__ __device__ inline bool warp_rows(int m) { return m>=1 && m<=2; }
 constexpr int warp_stage=(64+8)*128;
 static_assert(hidden==2048 && width==512 && routes==8);
 
 template<bool Gate>
 __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const int *ids,
-                                       Panel routed,Panel shared,Workspace ws) {
+                                       Panel routed,Panel shared,Workspace ws,int column) {
     // Gate has four K stripes per output pair. Down uses two stripes
     // per output pair and handles two disjoint sets of 16 channels.
     constexpr int Parts=Gate?4:2;
@@ -22,7 +21,7 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     const bool common=rank>=ws.m*routes;
     const int token=common?rank-ws.m*routes:rank/routes;
     const int id=common?0:ids[rank];
-    const int row=(blockIdx.y*Stripes+stripe)*(Gate?8:16);
+    const int row=(column*Stripes+stripe)*(Gate?8:16);
     const int offset=id*N+row;
     const Panel panel=common?shared:routed;
     const int8_t *mat=(Gate?panel.gu:panel.down)+offset*K;
@@ -32,7 +31,7 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     extern __shared__ __align__(1024) int8_t buf[];
     unsigned base=unsigned(__cvta_generic_to_shared(buf));
     // Rotate the loads across CTAs, but save partials by logical K.
-    auto block=[&](int i,int p) {return (i*Parts+p+int(blockIdx.y))&(Blocks-1);};
+    auto block=[&](int i,int p) {return (i*Parts+p+int(column))&(Blocks-1);};
     #pragma unroll
     for(int i=0;i<Steps;i++) {
         unsigned at=base+i*Size;
@@ -98,27 +97,44 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     }
     if(lane>=8) return;
     g=(g*sg)*sx; u=(u*su)*sx;
-    if constexpr(Gate) ws.terms[rank*width+row+lane]=__fdiv_rn(g,1.f+expf(-g))*u;
+    if constexpr(Gate) ws.terms[rank*width+row+lane]=gated_product(g,u,ws.bf16_shared);
     else {
-        ws.terms[rank*hidden+row+lane]=g;
-        ws.terms[rank*hidden+row+lane+Jump]=u;
+        ws.terms[rank*hidden+row+lane]=ws.bf16_shared?rounded(g):g;
+        ws.terms[rank*hidden+row+lane+Jump]=ws.bf16_shared?rounded(u):u;
     }
 }
 
-__global__ void warp_decode_gate(const int8_t *x,const float *xs,const int *ids,Panel r,Panel s,Workspace ws) {
-    cudaTriggerProgrammaticLaunchCompletion();
-    warp_dot<true>(x,xs,ids,r,s,ws);
+template<bool Gate,bool Extra>
+__device__ __forceinline__ void warp_tile(const int8_t *x,const float *xs,const int *ids,Panel r,Panel s,Workspace ws) {
+    if constexpr(Gate) cudaTriggerProgrammaticLaunchCompletion();
+    static_assert(width/8==64 && hidden/32==64);
+    int column=blockIdx.y;
+    if constexpr(Extra) {
+        int extra=gridDim.y-64;
+        if(column<extra) return shared_tile<Gate>(ws,column*gridDim.x+blockIdx.x);
+        column-=extra;
+    }
+    warp_dot<Gate>(x,xs,ids,r,s,ws,column);
 }
 
+template<bool Extra>
+__global__ void warp_decode_gate(const int8_t *x,const float *xs,const int *ids,Panel r,Panel s,Workspace ws) {
+    warp_tile<true,Extra>(x,xs,ids,r,s,ws);
+}
+
+template<bool Extra>
 __global__ void warp_decode_down(const int *ids,Panel r,Panel s,Workspace ws) {
-    warp_dot<false>(nullptr,nullptr,ids,r,s,ws);
+    warp_tile<false,Extra>(nullptr,nullptr,ids,r,s,ws);
 }
 
 inline cudaError_t launch_warp(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                               Panel r,Panel s,Workspace ws) {
-    warp_decode_gate<<<dim3(ws.m*total,width/8),128,4*warp_stage,stream>>>(x,xs,ids,r,s,ws);
-    auto err=dependent(stream,ws.m*total,128,0,quant_mid128<true>,
+    int count=ws.m*(ws.bf16_shared?routes:total);
+    auto gate=ws.extra.mid?warp_decode_gate<true>:warp_decode_gate<false>;
+    gate<<<decode_grid(ws,count,width/8,true),128,4*warp_stage,stream>>>(x,xs,ids,r,s,ws);
+    auto err=dependent(stream,count,128,0,ws.bf16_shared?quant_mid128<true,true>:quant_mid128<true>,
                        reinterpret_cast<float4*>(ws.terms),reinterpret_cast<int*>(ws.hq),ws.hs);
     if(err!=cudaSuccess) return err;
-    return dependent(stream,dim3(ws.m*total,hidden/32),128,2*warp_stage,warp_decode_down,ids,r,s,ws);
+    auto down=ws.extra.gu?warp_decode_down<true>:warp_decode_down<false>;
+    return dependent(stream,decode_grid(ws,count,hidden/32,false),128,2*warp_stage,down,ids,r,s,ws);
 }

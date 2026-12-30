@@ -39,6 +39,7 @@ struct Matrix {
     const float *scale;
     int n,k;
     bool block128=false;
+    const BF *bf16=nullptr;
 };
 
 struct HC {
@@ -209,6 +210,12 @@ struct Device {
     }
 
     Matrix matrix(const std::string &name,int n,int k) const {
+#ifdef PERENCE_HOPPER
+        if(tensors.at(name).kind==1) {
+            auto data=get(name,1,2ull*n*k,k);
+            return {nullptr,nullptr,n,k,false,reinterpret_cast<const BF*>(data)};
+        }
+#endif
         return {reinterpret_cast<const int8_t*>(get(name,q4::weight_kind,size_t(n)*k,k)),
                 reinterpret_cast<const float*>(get(name+".scale",2,4ull*n)),n,k};
     }
@@ -226,7 +233,9 @@ struct Device {
     }
 
     Matrix append(Matrix a,Matrix b) const {
-        if(a.k!=b.k || b.w!=a.w+size_t(a.k)*a.n || b.scale!=a.scale+a.n)
+        size_t words=size_t(a.k)*a.n;
+        if(a.k!=b.k || bool(a.bf16)!=bool(b.bf16) ||
+           (a.bf16 ? b.bf16!=a.bf16+words : (b.w!=a.w+words || b.scale!=a.scale+a.n)))
             throw std::runtime_error("noncontiguous projections");
         a.n+=b.n;
         return a;

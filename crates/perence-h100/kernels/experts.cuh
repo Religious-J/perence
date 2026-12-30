@@ -1,6 +1,8 @@
 #pragma once
 #include "fp8.cuh"
+#include <cuda_bf16.h>
 #include "panel.cuh"
+#include "../../perence-a100/kernels/bf_dot.cuh"
 #include <type_traits>
 #include "../../perence-a100/kernels/expert_plan.cuh"
 
@@ -38,11 +40,24 @@ struct Panel {
     const float *ds;
 };
 
+// Decode only. A null mid keeps the original grids. A null gu with
+// a live mid means the router grid already produced shared SwiGLU.
+struct SharedCta {
+    const float *x=nullptr;
+    const BF *gu=nullptr;
+    const BF *down=nullptr;
+    BF *mid=nullptr;
+};
+
 struct Routes {
     const int *ids;
     bool prepared=false;
     // Non-null selects routed block quantization. When prepared, route_plan also packed this input.
     const float *block_input=nullptr;
+    // The last m rows of terms are reserved for BF16 shared Down.
+    bool bf16_shared=false;
+    SharedCta extra{};
+    cudaEvent_t join=nullptr;
 };
 
 struct Workspace {
@@ -52,6 +67,8 @@ struct Workspace {
     int8_t *hq;
     float *hs;
     int m;
+    bool bf16_shared=false;
+    SharedCta extra{};
 };
 
 inline Workspace layout(void *base,int m,bool block=false) {
@@ -67,10 +84,21 @@ __device__ __forceinline__ float sigmoid(float x) {
     return __frcp_rn(1.f+expf(-x));
 }
 
+__device__ __forceinline__ float rounded(float v) {
+    return __bfloat162float(__float2bfloat16_rn(v));
+}
+
+__device__ __forceinline__ float gated_product(float g,float u,bool bf16) {
+    if(bf16) { g=rounded(g); u=rounded(u); }
+    float v=__fdiv_rn(g,1.f+expf(-g))*u;
+    return bf16?rounded(v):v;
+}
+
 struct Reduction {
     const float4 *terms;
     const float *scores;
     const float *gate;
+    bool bf16_shared=false;
 
     template<bool Packed=false>
     __device__ __forceinline__ float4 sum_at(int token,int row,int m) const {
@@ -80,6 +108,14 @@ struct Reduction {
             int i=r==routes?m*routes+token:token*routes+r;
             const float4 v=terms[i*(hidden/4)+row];
             float s=r==routes?sigmoid(gate[token]):scores[i];
+            if(r==routes && bf16_shared) {
+                // Round each branch at its BF16 output, then combine.
+                s=rounded(sigmoid(rounded(gate[token])));
+                return {rounded(rounded(sum.x)+rounded(s*rounded(v.x))),
+                        rounded(rounded(sum.y)+rounded(s*rounded(v.y))),
+                        rounded(rounded(sum.z)+rounded(s*rounded(v.z))),
+                        rounded(rounded(sum.w)+rounded(s*rounded(v.w)))};
+            }
             sum.x=fmaf(s,v.x,sum.x);
             sum.y=fmaf(s,v.y,sum.y);
             sum.z=fmaf(s,v.z,sum.z);
@@ -148,17 +184,33 @@ __device__ __forceinline__ float group_scale128(float4 v) {
     return peak_scale(peak);
 }
 
-__global__ void quant_input128(const float4 *__restrict__ x,int *__restrict__ q,float *__restrict__ scales) {
-    int i=(blockIdx.y*4+blockIdx.x)*128+threadIdx.x;
-    float4 v=x[i];
-    float s=group_scale128(v);
+// In the mixed path the reference quantizer computes both multipliers
+// directly from amax. Inverting a rounded scale changes some E4M3 ties.
+__device__ __forceinline__ void pack_group(float4 v,int *q,float *scales,int i,bool mixed) {
+    float s,inv;
+    if(mixed) {
+        v={rounded(v.x),rounded(v.y),rounded(v.z),rounded(v.w)};
+        float peak=__uint_as_float(__reduce_max_sync(0xffffffff,__float_as_uint(peak4(v))));
+        peak=fmaxf(peak,1e-10f);
+        s=peak*(1.f/448.f);
+        inv=__fdividef(448.f,peak); // match the fast division in SGLang group quant
+    } else {
+        s=group_scale128(v);
+        inv=__frcp_rn(s);
+    }
     if(!(threadIdx.x&31)) scales[i/32]=s;
-    q[i]=pack4(v,__frcp_rn(s));
+    q[i]=pack4(v,inv);
+}
+
+__global__ void quant_input128(const float4 *__restrict__ x,int *__restrict__ q,
+                               float *__restrict__ scales,bool mixed=false) {
+    int i=(blockIdx.y*4+blockIdx.x)*128+threadIdx.x;
+    pack_group(x[i],q,scales,i,mixed);
 }
 
 // Signal the next grid before consuming Gate. Do not mark the PDL-produced
 // input (or grouped xs below) restrict. A read-only load can move before wait.
-template<bool Linked>
+template<bool Linked,bool RoutedOnly=false>
 __global__ void quant_mid128(const float4 *x,int *__restrict__ q,float *__restrict__ scales) {
     if constexpr(Linked) {
         cudaTriggerProgrammaticLaunchCompletion();
@@ -167,12 +219,15 @@ __global__ void quant_mid128(const float4 *x,int *__restrict__ q,float *__restri
     int i=blockIdx.x*128+threadIdx.x;
     float4 v=x[i];
     // Each of 4 warps owns one K block. The shared expert keeps its original one-scale-per-token path.
+    if constexpr(RoutedOnly) return pack_group(v,q,scales,i,true);
     bool routed=blockIdx.x<(gridDim.x/total)*routes;
     float s=routed?group_scale128(v):peak_scale(block_peak<128>(peak4(v)));
     if(!(threadIdx.x&31)) scales[i/32]=s;
     q[i]=pack4(v,__frcp_rn(s));
 }
 
+__host__ __device__ inline bool warp_rows(int m) { return m>=1 && m<=2; }
+#include "shared_cta.cuh"
 #include "warp_decode.cuh"
 
 struct Views {
@@ -200,7 +255,7 @@ __device__ __forceinline__ void expert_product(float (&product)[Rows/2],unsigned
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows,bool Block>
+template<bool Gate,int Rows,bool Block,bool Extra=false>
 __global__ __launch_bounds__(128)
 void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
@@ -213,10 +268,15 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
     constexpr int Outputs=Gate?2*width:hidden;
     constexpr int Size=(64+Rows)*128;
     if constexpr(Gate && Rows<=16) cudaTriggerProgrammaticLaunchCompletion();
+    if constexpr(Extra) {
+        static_assert(transposed);
+        if(group>=ws.m*routes)
+            return shared_tile<Gate>(ws,(group-ws.m*routes)*gridDim.y+column);
+    }
     const int routed=ws.tiles[0].x;
     const bool common=group>=routed;
     const int start=(group-routed)*Rows;
-    if(common && start>=ws.m) return;
+    if(common && (ws.bf16_shared || start>=ws.m)) return;
     const int4 tile=common?make_int4(0,0,min(Rows,ws.m-start),0):ws.tiles[group+1];
     const int lane=threadIdx.x%32,warp=threadIdx.x/32;
     auto sorted=[&](int row) {
@@ -444,16 +504,16 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
             if(row>=tile.z) continue;
             float g=(d[4*i+r]*sg)*s,u=(d[4*i+2+r]*su)*s;
             if constexpr(Gate) {
-                ws.terms[index*width+col]=__fdiv_rn(g,1.f+expf(-g))*u;
+                ws.terms[index*width+col]=gated_product(g,u,ws.bf16_shared);
             } else {
-                ws.terms[index*hidden+col]=g;
-                ws.terms[index*hidden+col+8]=u;
+                ws.terms[index*hidden+col]=ws.bf16_shared?rounded(g):g;
+                ws.terms[index*hidden+col+8]=ws.bf16_shared?rounded(u):u;
             }
         }
     }
 }
 
-template<int Rows,bool Block>
+template<int Rows,bool Block,bool Extra=false>
 inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                    Panel routed,Panel common,Workspace ws) {
     constexpr int size=3*(64+Rows)*128;
@@ -470,23 +530,30 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
     if constexpr(Rows>=16) {
         if(describe(maps.x,ws.hq,ws.m*total,width,Rows)!=CUDA_SUCCESS ||
            describe(maps.routed,routed.down,256*hidden,width,64)!=CUDA_SUCCESS ||
-           describe(maps.shared,common.down,hidden,width,64)!=CUDA_SUCCESS) return cudaErrorInvalidValue;
+           (!ws.bf16_shared && describe(maps.shared,common.down,hidden,width,64)!=CUDA_SUCCESS)) return cudaErrorInvalidValue;
     }
-    int groups=capacity(ws.m,Block)+(ws.m+Rows-1)/Rows;
+    int groups=capacity(ws.m,Block)+(ws.bf16_shared?0:(ws.m+Rows-1)/Rows);
+    int count=ws.m*(ws.bf16_shared?routes:total);
     if(ids) q4_plan::plan<Rows><<<q4_plan::partitions<Rows>,q4_plan::workers<Rows>,0,stream>>>(
         ids,ws.sorted,ws.tiles,ws.m*routes);
     auto grid=[&](int columns) {
-        return Block && Rows==8?dim3(groups,columns):dim3(columns,groups);
+        if constexpr(Extra) return decode_grid(ws,groups,columns,columns==width/32);
+        if constexpr(Block && Rows==8) return dim3(groups,columns);
+        return dim3(columns,groups);
     };
-    grouped<true,Rows,Block><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
+    grouped<true,Rows,Block,Extra><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
     auto values=reinterpret_cast<float4*>(ws.terms);
     auto quant=reinterpret_cast<int*>(ws.hq);
     if constexpr(Rows<=16) {
-        auto status=dependent(stream,ws.m*total,128,0,Block?quant_mid128<true>:quant_vec<1,true>,values,quant,ws.hs);
+        auto kernel=ws.bf16_shared?quant_mid128<true,true>:(Block?quant_mid128<true>:quant_vec<1,true>);
+        auto status=dependent(stream,count,128,0,kernel,values,quant,ws.hs);
         if(status!=cudaSuccess) return status;
-        return dependent(stream,grid(hidden/64),128,down_size,grouped<false,Rows,Block>,ws.hq,ws.hs,routed,common,ws,maps);
+        return dependent(stream,grid(hidden/64),128,down_size,grouped<false,Rows,Block,Extra>,ws.hq,ws.hs,routed,common,ws,maps);
     }
-    if constexpr(Block) quant_mid128<false><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
+    if constexpr(Block) {
+        if(ws.bf16_shared) quant_mid128<false,true><<<count,128,0,stream>>>(values,quant,ws.hs);
+        else quant_mid128<false><<<count,128,0,stream>>>(values,quant,ws.hs);
+    }
     else quant_vec<1><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
     grouped<false,Rows,Block><<<dim3(hidden/64,groups),128,down_size,stream>>>(ws.hq,ws.hs,routed,common,ws,maps);
     return cudaGetLastError();
@@ -500,18 +567,27 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
                             Reduction *pending) {
     if(!bytes(m) || !x || !xs || !plan.ids || (plan.prepared && m>(plan.block_input?32:8)) ||
        !scores || !gu || !gs || !down || !ds || !y ||
-       !workspace || !shared_gu || !shared_gs || !shared_down || !shared_ds || !gate)
+       !workspace || !gate || (plan.bf16_shared ? !plan.block_input :
+         (!shared_gu || !shared_gs || !shared_down || !shared_ds)))
         return cudaErrorInvalidValue;
     const Panel expert{gu,gs,down,ds},shared{shared_gu,shared_gs,shared_down,shared_ds};
     Workspace ws=layout(workspace,m,plan.block_input!=nullptr);
+    ws.bf16_shared=plan.bf16_shared;
+    if(plan.join && !plan.bf16_shared) return cudaErrorInvalidValue;
+    if(plan.extra.mid && (!plan.bf16_shared || m>32 || !plan.extra.down ||
+                         (plan.extra.gu && !plan.extra.x) || plan.join)) return cudaErrorInvalidValue;
+    ws.extra=plan.extra;
     const int *ids=plan.prepared?nullptr:plan.ids;
     if(plan.block_input && !plan.prepared) {
         quant_input128<<<dim3(4,m),128,0,stream>>>(reinterpret_cast<const float4*>(plan.block_input),
-                reinterpret_cast<int*>(routed_input(ws)),routed_scales(ws));
+                reinterpret_cast<int*>(routed_input(ws)),routed_scales(ws),plan.bf16_shared);
     }
     auto dispatch=[&](auto mode) {
         constexpr bool Block=decltype(mode)::value;
         const int rows=tile_height(m,Block);
+        if constexpr(Block) {
+            if(plan.extra.mid) return launch<8,true,true>(stream,x,xs,ids,expert,shared,ws);
+        }
         if(rows==8) return launch<8,Block>(stream,x,xs,ids,expert,shared,ws);
         if(rows==16) return launch<16,Block>(stream,x,xs,ids,expert,shared,ws);
         if constexpr(!Block) {
@@ -525,7 +601,11 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         ?launch_warp(stream,x,xs,plan.prepared?ws.sorted:plan.ids,expert,shared,ws)
         :plan.block_input?dispatch(std::true_type{}):dispatch(std::false_type{});
     if(status!=cudaSuccess)return status;
-    Reduction result{reinterpret_cast<const float4*>(ws.terms),scores,gate};
+    if(plan.join) {
+        status=cudaStreamWaitEvent(stream,plan.join);
+        if(status!=cudaSuccess) return status;
+    }
+    Reduction result{reinterpret_cast<const float4*>(ws.terms),scores,gate,plan.bf16_shared};
     if(pending) *pending=result;
     else reduce<<<m*2,256,0,stream>>>(result,reinterpret_cast<float4*>(y),m);
     return cudaGetLastError();

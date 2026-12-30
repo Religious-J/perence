@@ -72,6 +72,7 @@ impl Format {
     }
 }
 
+const MOE_BF16_MAGIC: &[u8; 8] = b"PRCH8M01";
 const BLOCK128_MAGIC: &[u8; 8] = b"PRCH8B01";
 const DATA_START: usize = 2 << 20;
 const BLOCK: usize = 8 << 20;
@@ -165,7 +166,32 @@ fn routed_block_shape(name: &str) -> Option<[usize; 3]> {
     }
 }
 
-fn validate(format: Format, tensors: &Tensors, size: usize, block128: bool) -> Result<()> {
+fn shared_matrix(name: &str) -> bool {
+    let Some((id, suffix)) = name
+        .strip_prefix("model.language_model.layers.")
+        .and_then(|s| s.split_once('.'))
+    else {
+        return false;
+    };
+    id.parse::<usize>().is_ok_and(|i| i < 40 && i.to_string() == id)
+        && matches!(
+            suffix,
+            "mlp.shared_expert.gate_proj.weight"
+                | "mlp.shared_expert.up_proj.weight"
+                | "mlp.shared_expert.down_proj.weight"
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Row,
+    Block128,
+    MoeBf16,
+}
+
+fn validate(format: Format, tensors: &Tensors, size: usize, layout: Layout) -> Result<()> {
+    let block128 = layout != Layout::Row;
+    let mut shared_count = 0;
     let mut blocked = 0;
     let mut ordered: Vec<_> = tensors.iter().collect();
     ordered.sort_unstable_by_key(|(_, t)| t.offset);
@@ -185,7 +211,16 @@ fn validate(format: Format, tensors: &Tensors, size: usize, block128: bool) -> R
             .context("image offset overflow")?;
         ensure!(end <= size, "truncated tensor {name}");
         ensure!(
-            if projection(name) {
+            if layout == Layout::MoeBf16 && shared_matrix(name) {
+                shared_count += 1;
+                let shape = if name.ends_with("down_proj.weight") {
+                    [2048, 512]
+                } else {
+                    [512, 2048]
+                };
+                t.kind == Kind::BF16 && t.shape == shape
+                    && !tensors.contains_key(&format!("{name}.scale"))
+            } else if projection(name) {
                 t.kind == format.matrix()
             } else {
                 !matches!(t.kind, Kind::I8 | Kind::E4M3)
@@ -212,6 +247,10 @@ fn validate(format: Format, tensors: &Tensors, size: usize, block128: bool) -> R
             }
         }
     }
+    ensure!(
+        layout != Layout::MoeBf16 || shared_count == 120,
+        "expected 40 BF16 shared experts"
+    );
     ensure!(!block128 || blocked == 80, "expected 40 pairs of routed block-128 matrices");
     let table = tensors.get(PLE_TABLE).context("missing ngram table")?;
     ensure!(
@@ -230,9 +269,15 @@ impl Format {
     pub fn open(self, path: &Path) -> Result<Image> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mapping = unsafe { Mmap::map(&file)? };
-        let block128 = self == Self::Fp8 && mapping.starts_with(BLOCK128_MAGIC);
+        let layout = if self == Self::Fp8 && mapping.starts_with(MOE_BF16_MAGIC) {
+            Layout::MoeBf16
+        } else if self == Self::Fp8 && mapping.starts_with(BLOCK128_MAGIC) {
+            Layout::Block128
+        } else {
+            Layout::Row
+        };
         ensure!(
-            mapping.len() >= DATA_START && (block128 || &mapping[..8] == self.magic()),
+            mapping.len() >= DATA_START && (layout != Layout::Row || &mapping[..8] == self.magic()),
             "invalid {self:?} image"
         );
         let len = usize::try_from(u64::from_le_bytes(mapping[8..16].try_into()?))?;
@@ -243,7 +288,7 @@ impl Format {
             "model header checksum mismatch"
         );
         let header: Header = serde_json::from_slice(json)?;
-        validate(self, &header.tensors, mapping.len() - DATA_START, block128)?;
+        validate(self, &header.tensors, mapping.len() - DATA_START, layout)?;
         Ok(Image {
             format: self,
             file,
@@ -502,7 +547,7 @@ fn plan<'a>(
             PLE_HEAD_DIM,
         ],
     )?;
-    validate(format, &tensors, size, false)?;
+    validate(format, &tensors, size, Layout::Row)?;
     let mut parts = Vec::new();
     for s in sources {
         let t = &tensors[&s.name];
@@ -842,15 +887,37 @@ mod tests_block128 {
         let table = Tensor { offset, shape, bytes, kind: Kind::BF16 };
         tensors.insert(PLE_TABLE.to_string(), table);
         let size = offset + bytes;
-        validate(Format::Fp8, &tensors, size, true).unwrap();
-        assert!(validate(Format::Fp8, &tensors, size, false).is_err());
+        validate(Format::Fp8, &tensors, size, Layout::Block128).unwrap();
+        assert!(validate(Format::Fp8, &tensors, size, Layout::MoeBf16).is_err());
+        assert!(validate(Format::Fp8, &tensors, size, Layout::Row).is_err());
         let key = "model.language_model.layers.39.mlp.experts.down_proj";
         let scales = format!("{key}.scale");
         tensors.get_mut(&scales).unwrap().shape.swap(1, 2);
-        assert!(validate(Format::Fp8, &tensors, size, true).is_err());
+        assert!(validate(Format::Fp8, &tensors, size, Layout::Block128).is_err());
         tensors.remove(&scales);
-        assert!(validate(Format::Fp8, &tensors, size, true).is_err());
+        assert!(validate(Format::Fp8, &tensors, size, Layout::Block128).is_err());
         tensors.remove(key);
-        assert!(validate(Format::Fp8, &tensors, size, true).is_err());
+        assert!(validate(Format::Fp8, &tensors, size, Layout::Block128).is_err());
     }
+    #[test]
+    fn moe_bf16_only_accepts_the_three_shared_matrices() {
+        for i in 0..40 {
+            for projection in ["gate", "up", "down"] {
+                let key = format!("model.language_model.layers.{i}.mlp.shared_expert.{projection}_proj.weight");
+                assert!(shared_matrix(&key));
+                assert!(!shared_matrix(&format!("{key}.scale")));
+            }
+        }
+        for key in [
+            "lm_head.weight",
+            "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+            "model.language_model.layers.40.mlp.shared_expert.gate_proj.weight",
+            "model.language_model.layers.00.mlp.shared_expert.up_proj.weight",
+            "model.language_model.layers.1.mlp.experts.down_proj",
+            "draft.layers.0.mlp.shared_expert.gate_proj.weight",
+        ] {
+            assert!(!shared_matrix(key));
+        }
+    }
+
 }

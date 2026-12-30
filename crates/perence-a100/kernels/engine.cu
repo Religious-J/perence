@@ -6,6 +6,9 @@
 #include "vision.cuh"
 #include "sampling.cuh"
 #include "delta.cuh"
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/shared_bf16.cuh"
+#endif
 
 constexpr int vocab=248320;
 __global__ void max_word(const float *scores,const int *ids,int n,float *values,int *tokens) {
@@ -123,6 +126,9 @@ struct Prefill {
 };
 
 struct Engine:Device {
+#ifdef PERENCE_HOPPER
+    hopper::SharedSchedule shared_schedule;
+#endif
     PageMemory arena;
     IndexMemory index;
     StateMemory states;
@@ -249,6 +255,9 @@ struct Engine:Device {
         ssm=states.init(slots);
         conv=alloc<float>(size_t(slots)*30*conv_words);
         history=alloc<float>(size_t(slots)*ple_words);
+#ifdef PERENCE_HOPPER
+        shared_schedule.configure(std::getenv("PERENCE_MOE_SCHEDULE"));
+#endif
         scratch.init(temp_bytes(chunk));
         arrange(1);
         hidden=alloc<float>(slots*2048);
@@ -372,15 +381,38 @@ struct Engine:Device {
     }
 
     void moe(const Layer &l,int m,q4::experts::Reduction *pending) {
-        a100_project(*this,x,l.router,low,m,256);
+        auto *row_q=xq;
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
-        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,xq,xs,
-                                                hopper::experts::layout(workspace,m),l.gu.block128);
+        auto ws=hopper::experts::layout(workspace,m,l.gu.block128);
+        if(l.shared_gu.bf16) {
+            // The final m rows of terms are reserved for shared Down. Routed
+            // activation packing, sorting and Down never overlap this range.
+            auto *out=ws.terms+size_t(m)*8*2048;
+            if(m<=32) {
+                hopper::schedule_decode(shared_schedule,stream,dispatch,x,l.router,
+                    l.shared_gu.bf16,l.shared_down.bf16,low,bf_input,out,m);
+            } else {
+                // mix supplied packed BF16 input at offset m*256. Consume it
+                // before reusing the same allocation for the SwiGLU output.
+                a100_project(*this,x,l.router,low,m,256);
+                gemm_bf(bf_input+256*m,l.shared_gu.bf16,buf,m,1024,2048);
+                hopper::shared_prefill<<<m*2,256,0,stream>>>(buf,low,bf_input);
+                gemm_bf(bf_input,l.shared_down.bf16,out,m,2048,512);
+            }
+            dispatch.bf16_shared=true;
+            row_q=nullptr;
+        } else {
+            a100_project(*this,x,l.router,low,m,256);
+        }
+        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
+                                                ws,l.gu.block128);
         if(l.gu.block128) dispatch.block_input=x;
         if(!dispatch.prepared)
+#else
+        a100_project(*this,x,l.router,low,m,256);
 #endif
-        router<<<a100_route_grid(m),256,0,stream>>>(low,ids,routing,x,l.shared,ab,xq,xs);
+        router<<<a100_route_grid(m),256,0,stream>>>(low,ids,routing,x,l.shared,ab,row_q,xs);
         check(q4::run_experts(stream,xq,xs,dispatch,routing,l.gu.w,l.gu.scale,l.down.w,l.down.scale,
             y,m,workspace,l.shared_gu.w,l.shared_gu.scale,l.shared_down.w,l.shared_down.scale,ab,pending));
     }
