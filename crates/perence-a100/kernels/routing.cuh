@@ -71,9 +71,19 @@ __global__ void router(const float *__restrict__ logits,int *__restrict__ ids,fl
 namespace hopper {
 __global__ void route_eight(const float *__restrict__ logits,float *__restrict__ scores,
                        const float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ raw,
-                       int8_t *__restrict__ q,float *__restrict__ scales,int *sorted,int4 *tiles,int m) {
+                       int8_t *__restrict__ q,float *__restrict__ scales,int *sorted,int4 *tiles,int m,
+                       int8_t *grouped,float *groups) {
     int t=threadIdx.x,b=blockIdx.x;
     if(b<m) return shared_gate(b,t,x,w,raw,q,scales);
+    // Two additional CTAs per token quantize the routed input alongside the shared gate.
+    if(b>m) {
+        int i=(b-m-1)*256+t;
+        float4 v=reinterpret_cast<const float4*>(x)[i];
+        float s=experts::group_scale128(v);
+        if(!(t%32)) groups[i/32]=s;
+        reinterpret_cast<int*>(grouped)[i]=pack4(v,__frcp_rn(s));
+        return;
+    }
     __shared__ int index[64],counts[256];
     __shared__ int2 prefixes[8];
     int lane=t%32,warp=t/32;
@@ -114,9 +124,12 @@ __global__ void route_eight(const float *__restrict__ logits,float *__restrict__
 }
 
 inline bool route_plan(cudaStream_t s,const float *logits,float *scores,const float *x,const BF *w,float *raw,
-                       int8_t *q,float *scales,experts::Workspace ws) {
+                       int8_t *q,float *scales,experts::Workspace ws,bool block128=false) {
     if(ws.m<1 || ws.m>8) return false;
-    route_eight<<<ws.m+1,256,0,s>>>(logits,scores,x,w,raw,q,scales,ws.sorted,ws.tiles,ws.m);
+    int blocks=ws.m+1+(block128?ws.m*2:0);
+    route_eight<<<blocks,256,0,s>>>(logits,scores,x,w,raw,q,scales,ws.sorted,ws.tiles,ws.m,
+                                    block128?experts::routed_input(ws):nullptr,
+                                    block128?experts::routed_scales(ws):nullptr);
     return true;
 }
 }

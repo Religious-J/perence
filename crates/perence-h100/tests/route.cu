@@ -10,6 +10,8 @@ int main() {
     Buffer<BF> w(2048);
     Buffer<int8_t> expected(x.n),packed(x.n),memory(hopper::experts::bytes(rows));
     Buffer<int> ids(rows*8);
+    Buffer<int8_t> grouped(rows*2048);
+    Buffer<float> scales(rows*16);
     for(size_t i=0;i<w.n;i++)w[i]=BF(sample(37+i));
     for(size_t i=0;i<x.n;i++)x[i]=sample(89101+i);
     for(int m:{1,2,3,4,5,6,7,8,9,12,16,24,32,33}) {
@@ -39,6 +41,15 @@ int main() {
                 }
             }
             if(offset!=m*8)return 8;
+            // Compare the fused path against the independent input kernel, including byte rounding.
+            hopper::experts::quant_input128<<<dim3(4,m),128>>>(
+                reinterpret_cast<const float4*>(x.p),reinterpret_cast<int*>(grouped.p),scales.p);
+            if(!hopper::route_plan(nullptr,logits.p,scores.p,x.p,w.p,scores.p+m*8,
+                                   packed.p,scores.p+m*9,ws,true))return 10;
+            check_cuda(cudaDeviceSynchronize());
+            for(int i=0;i<m*10;i++)near(scores[i],reference[i],0,"block route",m,i);
+            for(int i=0;i<m*2048;i++)if(grouped[i]!=hopper::experts::routed_input(ws)[i])return 11;
+            for(int i=0;i<m*16;i++)near(hopper::experts::routed_scales(ws)[i],scales[i],0,"block scale",m,i);
         }
         if(m<=8)printf("exact route selection, shared gate, FP8 scales and packed indices at %d rows\n",m);
     }
