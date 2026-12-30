@@ -10,6 +10,7 @@ const CHECKPOINT: (&str, &str, Format) = ("H100_CHECKPOINT", "qwen.h8", Format::
 
 #[path = "../../perence-a100/src/device/batches.rs"]
 mod batches;
+mod prefill_parity;
 
 #[test]
 fn encrypted_restart_round_trip() -> Result<()> {

@@ -410,6 +410,17 @@ pub struct Ranked {
 }
 
 impl Ranked {
+    /// Use bounded, non-greedy sampling only. Other penalties need the full logits path.
+    pub fn supports_repetition(p: &qwen4_server::qwen4_sampler::SamplingParams) -> bool {
+        p.temperature > 1e-6
+            && (2..=32).contains(&p.top_k)
+            && (0.5..=2.0).contains(&p.repetition_penalty)
+            && p.presence_penalty == 0.0
+            && p.frequency_penalty == 0.0
+            && p.logit_bias.is_empty()
+            && qwen4_server::qwen4_sampler::penalties_active(p, &[1])
+    }
+
     pub fn distribution(
         &self,
         sampler: &qwen4_server::qwen4_sampler::TokenSampler,

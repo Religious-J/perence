@@ -6,6 +6,10 @@
 #include "vision.cuh"
 #include "sampling.cuh"
 #include "delta.cuh"
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/final_moe.cuh"
+#include "../../perence-h100/kernels/final_attention.cuh"
+#endif
 
 constexpr int vocab=248320;
 __global__ void max_word(const float *scores,const int *ids,int n,float *values,int *tokens) {
@@ -73,9 +77,14 @@ __global__ void gather_last(float *state,float *outputs,float *inject,int first,
     if(!i) *reinterpret_cast<float4*>(inject+first*4)=load4(inject+last*4);
 }
 
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/dense_prefix.cuh"
+#endif
+
 struct Group {
     const int2 *spans;
     int count,width;
+    bool dense_prefix{};
 };
 
 __global__ void gather_ends(const float *state,const float *y,const float *inj,const int2 *spans,
@@ -133,6 +142,9 @@ struct Engine:Device {
     Layer layers[40];
     HC final_mix;
     Matrix head;
+#ifdef PERENCE_HOPPER
+    bool trim_final{};
+#endif
     const BF *embedding,*key,*value,*qnorm,*knorm,*vnorm,*ple_kernel;
     Row *rows;
     int2 *spans;
@@ -155,6 +167,9 @@ struct Engine:Device {
     int limit,layer_span;
     bool drafting;
     bool graphs;
+#ifdef PERENCE_HOPPER
+    bool prefix_enabled{};
+#endif
     Graphs<32,true> target_plans;
     Graphs<24> draft_plans;
 
@@ -206,6 +221,14 @@ struct Engine:Device {
         embedding=bf(prefix+"embed_tokens.weight",size_t(vocab)*2048);
         final_mix=hyper(prefix+"hyper_connection_mixer.",false);
         head=matrix("lm_head.weight",vocab,2048);
+#ifdef PERENCE_HOPPER
+        if(const char *opt=std::getenv("PERENCE_H20_FINAL_ATTN")) {
+            if(std::strcmp(opt,"1")==0) {
+                trim_final=fp8 && hopper::h20_3e();
+            } else if(std::strcmp(opt,"0")!=0)
+                throw std::invalid_argument("PERENCE_H20_FINAL_ATTN must be 0 or 1");
+        }
+#endif
         prefix+="layers.1.ple.";
         key=bf(prefix+"key_proj.weight",8192*2048);
         value=bf(prefix+"value_proj.weight",2048*2048);
@@ -216,6 +239,19 @@ struct Engine:Device {
         limit=std::min(chunk,std::max(64,slots*8));
         graphs=use_graphs;
         drafting=use_draft;
+#ifdef PERENCE_HOPPER
+        if(const char *opt=std::getenv("PERENCE_H20_DENSE_PREFIX")) {
+            if(std::strcmp(opt,"1")==0) {
+                if(fp8 && hopper::h20_3e()) {
+                    int active=0;
+                    check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &active,sparse80::grouped<false,1,hopper::History>,32,0));
+                    prefix_enabled=active==8;
+                }
+            } else if(std::strcmp(opt,"0")!=0)
+                throw std::invalid_argument("PERENCE_H20_DENSE_PREFIX must be 0 or 1");
+        }
+#endif
         work.init(capacity,chunk,limit,drafting?std::min({slots,64,chunk/8})*8:0);
         images=work.images;
         logits=work.logits;
@@ -253,7 +289,8 @@ struct Engine:Device {
         arrange(1);
         hidden=alloc<float>(slots*2048);
         filters=alloc<Filter>(limit);
-        masks=alloc<unsigned>(limit*(vocab/32));
+        // At most one schema mask and one repetition mask per ranked row.
+        masks=alloc<unsigned>(limit*2*(vocab/32));
         ranked=alloc<Ranked>(limit);
         partial=alloc<float>(limit*128);
         choice=alloc<int>(limit*128);
@@ -336,19 +373,19 @@ struct Engine:Device {
 #endif
     }
 
-    void attention(const Layer &l,int j,int m,int len,int tail,int stride,Group pack) {
+    void attention(const Layer &l,int j,int m,int len,int tail,int stride,Group pack,int first_out) {
         size_t first=size_t(j)*layer_span*256;
 #ifdef PERENCE_HOPPER
         if(arena.scales()) {
             hopper::History cache{reinterpret_cast<int8_t*>(kv)+first*1024,arena.scales()+first*4};
-            return attend(l,j,m,len,tail,stride,pack,cache);
+            return attend(l,j,m,len,tail,stride,pack,cache,trim_final?first_out:0);
         }
 #endif
         attend(l,j,m,len,tail,stride,pack,kv+first*1024);
     }
 
     template<class Cache>
-    void attend(const Layer &l,int j,int m,int len,int tail,int stride,Group pack,Cache cache) {
+    void attend(const Layer &l,int j,int m,int len,int tail,int stride,Group pack,Cache cache,int first_out=0) {
         BF *raw=raw_keys+size_t(j)*layer_span*256*raw_width;
         BF *blocks=keys+size_t(j)*layer_span*256*32;
 #ifdef PERENCE_HOPPER
@@ -359,9 +396,29 @@ struct Engine:Device {
 #endif
         qkv_store<<<dim3(18,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache);
         int width=index_width(m,stride);
+#ifdef PERENCE_HOPPER
+        if constexpr(std::is_same_v<Cache,hopper::History>) {
+            if(first_out) {
+                int keep=hopper::final_queries(m,stride,first_out);
+                if(keep<m) {
+                    // The KV, raw index and compressed key updates still cover every row.
+                    launch_index(stream,rows,pages,ix,l.iqn,l.ikn,raw,blocks,m,len,stride,scores,top,width);
+                    if(keep) check(hopper::final_attention(stream,rows,pages,buf,aux,cache,top,
+                                                           gated,m,stride,keep,scores));
+                    return;
+                }
+            }
+        }
+#endif
         auto run=[&](int i,int count,int length) {
             int span=length?stride:512;
             launch_index(stream,rows+i,pages,ix+i*width,l.iqn,l.ikn,raw,blocks,count,length,span,scores,top+i*512,width);
+#ifdef PERENCE_HOPPER
+            if constexpr(std::is_same_v<Cache,hopper::History>) {
+                if(pack.dense_prefix)
+                    return hopper::prefix_attention(stream,rows,pages,buf,aux,cache,top,gated,m);
+            }
+#endif
             if(span<=512 && count<=1024)
                 sparse80::short_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,
                                           gated+i*4096,count,scores);
@@ -371,16 +428,20 @@ struct Engine:Device {
         if(tail) run(m-tail,tail,pack.count?0:tail);
     }
 
-    void moe(const Layer &l,int m,q4::experts::Reduction *pending) {
+    void moe(const Layer &l,int m,q4::experts::Reduction *pending,int first=0) {
+        // Retain the original projection shape and its accumulation order.
         a100_project(*this,x,l.router,low,m,256);
+        auto *input=x+first*2048;
+        auto *scores=low+first*256;
+        m-=first;
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
-        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,xq,xs,hopper::experts::layout(workspace,m));
+        dispatch.prepared=hopper::route_plan(stream,scores,routing,input,l.shared,ab,xq,xs,hopper::experts::layout(workspace,m));
         if(!dispatch.prepared)
 #endif
-        router<<<a100_route_grid(m),256,0,stream>>>(low,ids,routing,x,l.shared,ab,xq,xs);
+        router<<<a100_route_grid(m),256,0,stream>>>(scores,ids,routing,input,l.shared,ab,xq,xs);
         check(q4::run_experts(stream,xq,xs,dispatch,routing,l.gu.w,l.gu.scale,l.down.w,l.down.scale,
-            y,m,workspace,l.shared_gu.w,l.shared_gu.scale,l.shared_down.w,l.shared_down.scale,ab,pending));
+            y+first*2048,m,workspace,l.shared_gu.w,l.shared_gu.scale,l.shared_down.w,l.shared_down.scale,ab,pending));
     }
 
     bool forward(int batch,int len,int tail,int stride,int outputs,int mode,Group pack,Prefill *probe=nullptr) {
@@ -410,12 +471,17 @@ struct Engine:Device {
                 linear(x,l.qkv,buf,m);
                 a100_project(*this,x,side,output,m,width);
             }
+            int first=0;
             if(sparse) {
-                attention(l,i/4,m,len,tail,stride,pack);
+#ifdef PERENCE_HOPPER
+                first=trim_final ? hopper::first_expert_row(i,batch,len,tail,outputs,mode) : 0;
+#endif
+                attention(l,i/4,m,len,tail,stride,pack,first);
+                if(first==m) break;
                 linear(gated,l.out,y,m);
             } else gdn(l,i-i/4,batch,len,tail,verify,pack);
             mix(l.mlp,m,y);
-            moe(l,m,i>0 && i<39 ? &pending : nullptr);
+            moe(l,m,i>0 && i<39 ? &pending : nullptr,first);
         }
         if(feed) {
             for(int i=tail?n:0;i<m;i+=2048) check(draft.ingest(*this,rows+i,taps+size_t(i)*10240,std::min(m-i,2048)));
@@ -494,6 +560,9 @@ struct Engine:Device {
 #endif
             while(stride<max_pos/4) stride*=2;
         stride=std::min({stride,capacity/4,1<<18});
+#ifdef PERENCE_HOPPER
+        pack.dense_prefix=hopper::dense_prefix(prefix_enabled,batch,len,tail,input[0].pos,mode,stride);
+#endif
         work.forward(m,stride,outputs,(mode&8)?n:0);
         if(drafting) check(transitions.begin(stream,input,(mode&8)?batch:0,len,ssm));
         record_usage();
@@ -504,6 +573,9 @@ struct Engine:Device {
             if(!forward(batch,len,tail,stride,outputs,mode,pack,&probe)) return;
         } else if(graphs && !pack.count && (m<=64 || (mode&8) || (batch==1 && len%128==0))) {
             uint64_t id=(((uint64_t(batch)*16384+len)*8192+tail)*524288+stride)*256+mode*2+(outputs==1);
+#ifdef PERENCE_HOPPER
+            id=hopper::prefix_graph_key(id,pack.dense_prefix);
+#endif
             target_plans.run(stream,id,[&]{forward(batch,len,tail,stride,outputs,mode,pack);});
         } else forward(batch,len,tail,stride,outputs,mode,pack);
         if((mode&16) && !pack.count) {
@@ -620,7 +692,8 @@ extern "C" int q4_native_scrub(Engine *e,const int *pages,int count) {
 
 extern "C" int q4_native_rank(Engine *e,const Filter *filters,int count,const unsigned *masks,int words,Ranked *out){
     return guard([&]{
-        if(count>e->limit || words>count*(vocab/32)) throw std::runtime_error("invalid filter size");
+        if(count<0 || count>e->limit || words<0 || words>count*2*(vocab/32))
+            throw std::runtime_error("invalid filter size");
         check(cudaMemcpyAsync(e->filters,filters,count*sizeof(Filter),cudaMemcpyHostToDevice,e->stream));
         if(words) check(cudaMemcpyAsync(e->masks,masks,words*4,cudaMemcpyHostToDevice,e->stream));
         rank_target(e->stream,e->logits,e->filters,e->masks,e->parts,e->ranked,count);

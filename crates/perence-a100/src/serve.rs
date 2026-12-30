@@ -1,4 +1,6 @@
+mod latency;
 mod session;
+mod vision_turn;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -55,6 +57,8 @@ pub struct Worker {
     idle: BinaryHeap<Reverse<usize>>,
     cache: Prefixes,
     clock: usize,
+    interleave_vision: bool,
+    latency: latency::Latency,
 }
 
 impl Worker {
@@ -75,6 +79,12 @@ impl Worker {
             active: Vec::new(),
             waiting: VecDeque::new(),
             clock: 0,
+            latency: latency::Latency(
+                cfg.format == crate::weights::Format::Fp8
+                    && std::env::var_os("PERENCE_H20_LATENCY").is_some_and(|v| v == "1"),
+            ),
+            interleave_vision: cfg.format == crate::weights::Format::Fp8
+                && std::env::var_os("PERENCE_H20_INTERLEAVE_VISION").is_some_and(|v| v == "1"),
             cfg,
         }
     }
@@ -266,15 +276,34 @@ impl Worker {
         if space == 0 {
             return work;
         }
+        // Both the mixed verification pass and the subsequent standalone
+        // prefill must respect this turn. Let live decoders emit first.
+        if self.interleave_vision
+            && active
+            && self.active.iter().any(|s| s.vision_turn.decode_only(self.clock))
+        {
+            return work;
+        }
         let mut pending: Vec<_> = self
             .active
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.decoding() && !s.done && !s.cancelled())
             .collect();
-        let hopper = active
-            && self.cfg.format == crate::weights::Format::Fp8
-            && self.cfg.active_chunk.is_none();
+        let fixed = if active && self.latency.0 && pending.len() == 1 {
+            let image = pending[0].1;
+            self.latency.chunk(
+                self.cfg.active_chunk,
+                self.active.len() + self.waiting.len(),
+                !image.job.images.is_empty()
+                    && image.job.action == Action::Generate
+                    && image.prompt <= 4096,
+                self.active.iter().any(|s| s.decoding() && !s.is_visual()),
+            )
+        } else {
+            self.cfg.active_chunk
+        };
+        let hopper = active && self.cfg.format == crate::weights::Format::Fp8 && fixed.is_none();
         let budget = if hopper {
             crate::policy::hopper_window(space, self.dev.chunk - space)
         } else if active {
@@ -283,7 +312,7 @@ impl Worker {
                 .map(|(_, s)| s.prompt - self.dev.position(s.slot))
                 .min()
                 .unwrap_or_default();
-            active_budget(space, self.cfg.active_chunk, pending.len(), shortest)
+            active_budget(space, fixed, pending.len(), shortest)
         } else {
             space
         };
@@ -316,7 +345,10 @@ impl Worker {
             if solo && !work.pieces.is_empty() {
                 continue;
             }
-            if mixed && (start == end || (start == 0 && !s.job.images.is_empty())) {
+            if mixed
+                && (start == end
+                    || (start == 0 && !s.job.images.is_empty() && !s.vision_turn.encoded()))
+            {
                 break;
             }
             let output = if end == s.prompt {
@@ -406,7 +438,7 @@ impl Worker {
         let s = &self.active[first.index];
         let at = Instant::now();
         let out = work.output.unwrap();
-        if first.start == 0 {
+        if first.start == 0 && !s.job.images.is_empty() && !s.vision_turn.encoded() {
             for frames in crate::resize::batches(
                 &s.job.images,
                 self.cfg.format == crate::weights::Format::Fp8,
@@ -415,6 +447,27 @@ impl Worker {
                     return Ok(());
                 }
                 self.dev.encode_images(frames)?;
+            }
+            // All frames now live in the dedicated image buffer. Keep the job
+            // as its sole owner until complete_prompt or reap clears it.
+            let turn = vision_turn::VisionTurn::after_encode(
+                self.clock,
+                self.interleave_vision && s.job.action == Action::Generate,
+                decoding,
+            );
+            if self.cfg.timings {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "vision_encode_us": at.elapsed().as_micros(),
+                        "vision_frames": s.job.images.len(), "vision_yield": turn.encoded(),
+                        "emitted": 0
+                    })
+                );
+            }
+            if turn.encoded() {
+                self.active[first.index].vision_turn = turn;
+                return Ok(());
             }
         }
         let mut rows = Vec::with_capacity(work.prompt.rows);
@@ -518,7 +571,14 @@ impl Worker {
             for (h, &i) in history.iter_mut().zip(&group) {
                 *h = self.active[i].lookahead;
             }
-            crate::policy::depth_cap(self.cfg.steps, stochastic, &history[..batch])
+            let cap = self.latency.cap(
+                self.cfg.steps,
+                stochastic
+                    && self.latency.0
+                    && group.iter().any(|&i| self.active[i].is_visual()),
+                batch,
+            );
+            crate::policy::depth_cap(cap, stochastic, &history[..batch])
         };
         let steps = crate::policy::batch_depth(
             cap,

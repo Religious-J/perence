@@ -2,6 +2,7 @@
 #include "fp8.cuh"
 #include "panel.cuh"
 #include <type_traits>
+#include "h20_expert_depth.cuh"
 #include "../../perence-a100/kernels/expert_plan.cuh"
 
 namespace hopper::experts {
@@ -117,7 +118,7 @@ struct Simple {};
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows>
+template<bool Gate,int Rows,int Depth=0>
 __global__ __launch_bounds__(128)
 void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
@@ -193,6 +194,26 @@ void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel exp
             #pragma unroll
             for(int i=0;i<Rows/2;i++) d[i]+=product[i];
         }
+    } else if constexpr(Depth>0) {
+        static_assert(Gate && Rows==8 && (Depth==4 || Depth==5));
+        #pragma unroll
+        for(int i=0;i<Depth-1;i++) {
+            stage<Gate,Rows>(base+i*Size,w,src,i*128);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+        #pragma unroll
+        for(int i=0;i<K/128;i++) {
+            asm volatile("cp.async.wait_group %0;" :: "n"(Depth-2) : "memory");
+            __syncthreads();
+            int next=i+Depth-1;
+            if(next<K/128) stage<Gate,Rows>(base+(next%Depth)*Size,w,src,next*128);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            float parts[Rows/2]={};
+            unsigned at=base+(i%Depth)*Size;
+            multiply_tile(parts,at,at+8192);
+            #pragma unroll
+            for(int j=0;j<Rows/2;j++) d[j]=__fadd_rn(d[j],parts[j]);
+        }
     } else {
         #pragma unroll
         for(int j=0;j<2;j++) {
@@ -252,7 +273,18 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
     int groups=capacity(ws.m)+(ws.m+Rows-1)/Rows;
     if(ids) q4_plan::plan<Rows><<<q4_plan::partitions<Rows>,q4_plan::workers<Rows>,0,stream>>>(
         ids,ws.sorted,ws.tiles,ws.m*routes);
-    grouped<true,Rows><<<dim3(width/32,groups),128,size,stream>>>(x,xs,routed,common,ws,{});
+    const dim3 grid(width/32,groups);
+    if constexpr(Rows==8) {
+        // Only prefetch deeper on H20-3e shapes with repeatable gains for
+        // both concentrated and dispersed routes. Keep down unchanged.
+        const int depth=gate_depth(ws.m);
+        constexpr int tile=(64+8)*128;
+        if(depth==5)
+            grouped<true,8,5><<<grid,128,5*tile,stream>>>(x,xs,routed,common,ws,{});
+        else if(depth==4)
+            grouped<true,8,4><<<grid,128,4*tile,stream>>>(x,xs,routed,common,ws,{});
+        else grouped<true,8><<<grid,128,size,stream>>>(x,xs,routed,common,ws,{});
+    } else grouped<true,Rows><<<grid,128,size,stream>>>(x,xs,routed,common,ws,{});
     auto values=reinterpret_cast<float4*>(ws.terms);
     auto quant=reinterpret_cast<int*>(ws.hq);
     if constexpr(Rows<=16) {

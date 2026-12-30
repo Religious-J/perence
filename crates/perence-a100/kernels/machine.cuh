@@ -168,9 +168,10 @@ struct Device {
         cudaDeviceProp props;
         check(cudaGetDeviceProperties(&props,0));
 #ifdef PERENCE_HOPPER
-        if(props.major!=9 || props.minor!=0 || props.multiProcessorCount!=132 ||
-           props.totalGlobalMem<(78ull<<30) || !strstr(props.name,"H100 80GB HBM3"))
-            throw std::runtime_error("requires an entire H100 SXM 80GB HBM3");
+        const bool h100 = props.multiProcessorCount==132 && strstr(props.name,"H100 80GB HBM3");
+        const bool h20 = props.multiProcessorCount==78 && !strcmp(props.name,"NVIDIA H20-3e");
+        if(props.major!=9 || props.minor!=0 || props.totalGlobalMem<(78ull<<30) || !(h100 || h20))
+            throw std::runtime_error("requires an entire H100 SXM 80GB HBM3 or H20-3e");
 #else
         if(props.major!=8 || props.minor!=0 || props.multiProcessorCount!=108 ||
            props.totalGlobalMem<(78ull<<30) || !strstr(props.name,"A100-SXM4-80GB"))

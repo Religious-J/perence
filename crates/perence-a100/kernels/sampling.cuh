@@ -4,7 +4,10 @@
 struct Filter {
     float scale;
     int offset;
+    int seen=-1;
+    float repetition=1.f;
 };
+static_assert(sizeof(Filter)==16);
 
 struct Ranked {
     int ids[32];
@@ -27,6 +30,9 @@ __global__ void rank(const float *scores,const Filter *filters,const unsigned *m
         if(id<draft80::vocabulary){
             float x=scores[r*draft80::vocabulary+id];
             bool allow=f.offset<0 || (masks[f.offset+id/32]&(1u<<(id%32)));
+            // Match the CPU's sign-dependent adjustment before temperature and Top-K.
+            if(f.seen>=0 && (masks[f.seen+id/32]&(1u<<(id%32))))
+                x=x>0.f ? __fdiv_rn(x,f.repetition) : __fmul_rn(x,f.repetition);
             float value=allow && isfinite(x)?__fmul_rn(x,f.scale):-CUDART_INF_F;
             unsigned bits=__float_as_uint(value);
             bits^=(bits>>31)?0xffffffffu:0x80000000u;

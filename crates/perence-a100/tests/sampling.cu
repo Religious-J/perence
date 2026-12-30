@@ -15,7 +15,7 @@ template<class T> T *managed(size_t n) {
 int main(int argc,char **) {
     constexpr int size=draft80::vocabulary,words=size/32,batch=18;
     auto *scores=managed<float>(size*batch);
-    auto *masks=managed<unsigned>(words*batch);
+    auto *masks=managed<unsigned>(words*batch*2);
     auto *rules=managed<Filter>(batch);
     auto *partial=managed<draft80::Key>(batch*draft80::partitions*32);
     auto *output=managed<Ranked>(batch);
@@ -25,6 +25,21 @@ int main(int argc,char **) {
         for(int j=0;j<size;j++) scores[i*size+j]=float(int(rng()%20000)-9000)*.001f;
         for(int j=0;j<words;j++) masks[i*words+j]=i==0?0u:rng();
         for(int j=0;j<64;j++) scores[i*size+(i+1)*1024+j]=10;
+        // Exercise the original mask-only path alongside penalized rows.
+        if(i%4!=1){
+            rules[i].scale=1.f/.45f;
+            rules[i].seen=(batch+i)*words;
+            rules[i].repetition=i%3==2?.89f:1.04f;
+            for(int j=0;j<words;j++) masks[rules[i].seen+j]=rng();
+            if(i==3) for(int j=0;j<size;j++) scores[i*size+j]=-1.f-float(j%431)*.001f;
+            if(i==4) {
+                // First 32 were all seen. Previously rank 33 must now win.
+                for(int j=0;j<32;j++) scores[i*size+j]=11.1f;
+                masks[rules[i].seen]=0xffffffffu;
+                masks[rules[i].seen+1]=0u;
+                scores[i*size+32]=11.0f;
+            }
+        }
         if(!i){masks[5]=0x2000u;masks[17]=0x10u;}
     }
     rank_target(nullptr,scores,rules,masks,partial,output,batch);
@@ -33,7 +48,11 @@ int main(int argc,char **) {
         auto score=[&](int j){
             int at=rules[i].offset;
             if(at>=0 && !(masks[at+j/32]&(1u<<(j%32))))return -INFINITY;
-            return scores[i*size+j]*rules[i].scale;
+            float value=scores[i*size+j];
+            int seen=rules[i].seen;
+            if(seen>=0 && (masks[seen+j/32]&(1u<<(j%32))))
+                value=value>0.f ? value/rules[i].repetition : value*rules[i].repetition;
+            return value*rules[i].scale;
         };
         std::vector<int> order(size);
         std::iota(order.begin(),order.end(),0);
@@ -65,5 +84,5 @@ int main(int argc,char **) {
         cudaEventDestroy(a);
         cudaEventDestroy(b);
     }
-    puts("PASS exact top 32 IDs and scaled logits, ties, tiny and random masks, mixed greedy and stochastic");
+    puts("PASS repetition penalty, exact top 32 IDs and scaled logits, ties, tiny and random masks, mixed greedy and stochastic");
 }

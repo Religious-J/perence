@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use qwen4_core::VOCAB_SIZE;
 use qwen4_server::json_grammar::{
     GrammarVocab, JsonGrammarState, PendingGrammarMasks, submit_verify_grammar_masks_async,
 };
@@ -11,6 +12,8 @@ use zeroize::Zeroize;
 pub struct Filter {
     pub scale: f32,
     pub offset: i32,
+    pub seen: i32,
+    pub repetition: f32,
 }
 
 #[derive(Default)]
@@ -30,8 +33,47 @@ impl Rules {
     }
 
     pub fn unmasked(&mut self, scale: f32, count: usize) {
-        self.filters
-            .resize(self.filters.len() + count, Filter { scale, offset: -1 });
+        self.filters.resize(
+            self.filters.len() + count,
+            Filter {
+                scale,
+                offset: -1,
+                seen: -1,
+                repetition: 1.0,
+            },
+        );
+    }
+
+    /// Attach the generated history to the last session's verification rows.
+    /// Row j is only reached after accepting drafts[..j]. Repeated IDs count once.
+    pub fn repetition(&mut self, penalty: f32, history: &[i32], drafts: &[i32]) {
+        if history.is_empty() && drafts.is_empty() {
+            return;
+        }
+        const WIDTH: usize = VOCAB_SIZE / 32;
+        let first = self.filters.len() - (drafts.len() + 1);
+        let mut offset = self.words.len();
+        self.words.resize(offset + WIDTH, 0);
+        for &token in history {
+            let id = token as usize;
+            if id < VOCAB_SIZE {
+                self.words[offset + id / 32] |= 1 << (id % 32);
+            }
+        }
+        for (j, row) in self.filters[first..].iter_mut().enumerate() {
+            if j > 0 {
+                let id = drafts[j - 1] as usize;
+                let bit = 1u32 << (id % 32);
+                if id < VOCAB_SIZE && self.words[offset + id / 32] & bit == 0 {
+                    let prev = offset;
+                    offset = self.words.len();
+                    self.words.extend_from_within(prev..prev + WIDTH);
+                    self.words[offset + id / 32] |= bit;
+                }
+            }
+            row.seen = offset as i32;
+            row.repetition = penalty;
+        }
     }
 
     pub fn schedule(

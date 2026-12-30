@@ -13,7 +13,7 @@ use crate::{
     cache::{PAGE, Row},
     device::{Device, Output},
     http::{Action, Event, Job},
-    policy::{Proposal, decide, vision_positions},
+    policy::{Proposal, Ranked, decide, vision_positions},
 };
 
 pub(super) struct Session {
@@ -28,6 +28,7 @@ pub(super) struct Session {
     pub rng: TokenSampler,
     pub accepted: usize,
     pub lookahead: crate::policy::Lookahead,
+    pub vision_turn: super::vision_turn::VisionTurn,
     pub drafted: usize,
     checked: usize,
     pub done: bool,
@@ -72,6 +73,7 @@ impl Session {
             due: 0,
             accepted: 0,
             lookahead: Default::default(),
+            vision_turn: Default::default(),
             drafted: 0,
             checked: 0,
             done: false,
@@ -98,6 +100,10 @@ impl Session {
         (self.prompt + self.job.max_tokens.saturating_sub(1)).next_multiple_of(PAGE)
     }
 
+    pub(super) fn is_visual(&self) -> bool {
+        !self.positions.is_empty()
+    }
+
     pub fn decoding(&self) -> bool {
         self.job.tokens.len() > self.prompt
     }
@@ -117,7 +123,9 @@ impl Session {
     pub fn output(&self) -> Output {
         if self.job.action == Action::Prewarm {
             Output::None
-        } else if penalties_active(&self.job.sampling, &[1]) {
+        } else if penalties_active(&self.job.sampling, &[1])
+            && !Ranked::supports_repetition(&self.job.sampling)
+        {
             Output::Logits
         } else if self.greedy() && self.job.grammar.is_none() {
             Output::Greedy
@@ -140,16 +148,24 @@ impl Session {
         } else {
             1.0 / self.job.sampling.temperature
         };
+        let drafts = &dev.proposals.tokens[b * steps..(b + 1) * steps];
         if let Some(g) = &self.job.grammar {
             dev.rules.schedule(
                 scale,
                 g,
-                &dev.proposals.tokens[b * steps..(b + 1) * steps],
+                drafts,
                 vocab,
                 [IM_END_ID, ENDOFTEXT_ID],
             );
         } else {
             dev.rules.unmasked(scale, steps + 1);
+        }
+        if Ranked::supports_repetition(&self.job.sampling) {
+            dev.rules.repetition(
+                self.job.sampling.repetition_penalty,
+                &self.job.tokens[self.prompt..],
+                drafts,
+            );
         }
     }
 

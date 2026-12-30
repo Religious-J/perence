@@ -328,3 +328,82 @@ fn long_snapshot_does_not_split_the_last_recurrent_tile_on_reuse() {
     assert_eq!(hopper_intermediate(0, 234, 9435), Some(9344));
     assert_eq!(hopper_intermediate(8000, 8392, 9435), Some(8384));
 }
+
+#[test]
+fn ranked_repetition_falls_back_for_unsupported_combinations() {
+    use perence_a100::policy::Ranked;
+    use qwen4_server::qwen4_sampler::SamplingParams;
+    let params = SamplingParams {
+        temperature: 0.45,
+        repetition_penalty: 1.04,
+        ..SamplingParams::default()
+    };
+    assert!(Ranked::supports_repetition(&params));
+    let mut p = params.clone();
+    for k in [0, 1, 33] {
+        p.top_k = k;
+        assert!(!Ranked::supports_repetition(&p));
+    }
+    p.top_k = 32;
+    assert!(Ranked::supports_repetition(&p));
+    p.temperature = 0.0;
+    assert!(!Ranked::supports_repetition(&p));
+    p = params.clone();
+    for penalty in [0., 1., 1e-38, f32::INFINITY, f32::NAN] {
+        p.repetition_penalty = penalty;
+        assert!(!Ranked::supports_repetition(&p));
+    }
+    p = params.clone();
+    p.frequency_penalty = 0.1;
+    assert!(!Ranked::supports_repetition(&p));
+    p = params.clone();
+    p.presence_penalty = -0.1;
+    assert!(!Ranked::supports_repetition(&p));
+    p = params;
+    p.logit_bias.push((42, 0.7));
+    assert!(!Ranked::supports_repetition(&p));
+}
+
+#[test]
+fn ranked_repetition_matches_full_distribution_after_deduplication() {
+    use perence_a100::policy::Ranked;
+    use qwen4_server::qwen4_sampler::{SamplingParams, TokenSampler};
+    let sampler = TokenSampler::new(913);
+    let history = [0, 0, 1, 11, 32, 41, 47];
+    for sign in [-1., 1.] {
+        let params = SamplingParams {
+            temperature: 0.45,
+            repetition_penalty: 1.04,
+            top_k: 20,
+            top_p: 0.91,
+            min_p: 0.03,
+            ..SamplingParams::default()
+        };
+        let mut scores = vec![f32::NEG_INFINITY; qwen4_core::VOCAB_SIZE];
+        for (i, x) in scores[..64].iter_mut().enumerate() {
+            *x = sign * 10. - (i / 2) as f32 * 0.01;
+        }
+        let expected = sampler.build_distribution(&scores, &params, &history).entries;
+        let mut ranked: Vec<_> = scores[..64]
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                let mut y = x;
+                if history.contains(&(i as i32)) {
+                    if x > 0. {
+                        y /= params.repetition_penalty;
+                    } else {
+                        y *= params.repetition_penalty;
+                    }
+                }
+                (i as i32, y * (1. / params.temperature))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let row = Ranked {
+            ids: std::array::from_fn(|i| ranked[i].0),
+            scores: std::array::from_fn(|i| ranked[i].1),
+        };
+        assert_eq!(row.distribution(&sampler, &params).unwrap().entries, expected);
+    }
+}

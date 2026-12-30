@@ -3,6 +3,9 @@
 #include "tiles.cuh"
 #include <cmath>
 #include <cuda_pipeline.h>
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/h20_3e.cuh"
+#endif
 
 namespace a100_vision {
 
@@ -139,8 +142,9 @@ __device__ __forceinline__ float quad_sum(float a) {
     return a+__shfl_xor_sync(0xffffffff,a,2);
 }
 
+template<bool Triple>
 __global__ void attend_tiles(const BF *qkv,BF *out,int n) {
-    __shared__ __align__(16) BF banks[2][2*32*72];
+    __shared__ __align__(16) BF banks[Triple?3:2][2*32*72];
     const int lane=threadIdx.x%32,g=lane/4,j=lane%4*2;
     const int q=blockIdx.y*64+(threadIdx.x/32)*16+g;
     const BF *frame=qkv+blockIdx.z*n*3456+blockIdx.x*72;
@@ -153,10 +157,12 @@ __global__ void attend_tiles(const BF *qkv,BF *out,int n) {
     }
     float4 accum[9]={};
     float m0=-CUDART_INF_F,m1=-CUDART_INF_F,z0=0,z1=0;
+    int ring=0;
     for(int start=0;start<n;start+=32) {
-        int index=(start/32)%2;
+        int index=Triple?ring:(start/32)%2;
+        if constexpr(Triple) ring=index==2?0:index+1;
         if(start+32<n) {
-            stage(banks[index^1],frame,start+32,n);
+            stage(banks[Triple?ring:(index^1)],frame,start+32,n);
             __pipeline_wait_prior(1);
         } else __pipeline_wait_prior(0);
         __syncthreads();
@@ -171,11 +177,23 @@ __global__ void attend_tiles(const BF *qkv,BF *out,int n) {
         }
         float a0=m0,a1=m1;
         constexpr float inv=.11785113019775793f;
+        if constexpr(Triple) {
+            // Only the last partial K/V tile needs per-pair masking.
+            if(start+32>n) {
+                #pragma unroll
+                for(int col=0;col<4;col++) {
+                    if(start+col*8+j>=n) {
+                        float4 &a=scores[col];
+                        a.x=a.y=a.z=a.w=-CUDART_INF_F;
+                    }
+                }
+            }
+        }
         #pragma unroll
         for(int col=0;col<4;col++) {
             float4 &a=scores[col];
             a=scaled(a,inv);
-            if(start+col*8+j>=n) a.x=a.y=a.z=a.w=-CUDART_INF_F;
+            if(!Triple && start+col*8+j>=n) a.x=a.y=a.z=a.w=-CUDART_INF_F;
             a0=fmaxf(a0,fmaxf(a.x,a.y)); a1=fmaxf(a1,fmaxf(a.z,a.w));
         }
         a0=quad_max(a0);a1=quad_max(a1);
@@ -204,7 +222,9 @@ __global__ void attend_tiles(const BF *qkv,BF *out,int n) {
                 hc80::mma(o,{p0[k*2],p1[k*2],p0[k*2+1],p1[k*2+1]},b0,b1);
             }
         }
-        __syncthreads();
+        // With three banks, prefetch i+1 overwrites i-2. The barrier at the
+        // start of iteration i-1 already retired every warp's reads of i-2.
+        if constexpr(!Triple) __syncthreads();
     }
     BF *base=out+blockIdx.z*n*1152+blockIdx.x*72+j;
     #pragma unroll
@@ -216,7 +236,14 @@ __global__ void attend_tiles(const BF *qkv,BF *out,int n) {
 }
 
 inline void attention(Device &d,const BF *qkv,BF *out,int t,int n) {
-    attend_tiles<<<dim3(16,(n+63)/64,t),128,0,d.stream>>>(qkv,out,n);
+    const dim3 grid(16,(n+63)/64,t);
+#ifdef PERENCE_HOPPER
+    if(t==1 && n>2048 && hopper::h20_3e()) {
+        attend_tiles<true><<<grid,128,0,d.stream>>>(qkv,out,n);
+        return;
+    }
+#endif
+    attend_tiles<false><<<grid,128,0,d.stream>>>(qkv,out,n);
 }
 
 template<int Width>

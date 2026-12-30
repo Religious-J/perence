@@ -3,6 +3,7 @@
 #include "target.cuh"
 #ifdef PERENCE_HOPPER
 #include "../../perence-h100/kernels/links.cuh"
+#include "../../perence-h100/kernels/h20_down.cuh"
 #endif
 #include <cuda_pipeline.h>
 #include <stdexcept>
@@ -335,6 +336,41 @@ __global__ void down(const BF *__restrict__ x,const BF *__restrict__ w,const BF 
     }
 }
 
+#ifdef PERENCE_HOPPER
+// Only immutable BF16 weights are independent of the preceding norm. Each
+// thread waits for and consumes its own four copies. HMMA order matches down.
+__global__ void prefetched_down(const BF *__restrict__ x,const BF *__restrict__ w,
+                                 const BF *__restrict__ inject,float *__restrict__ partial,int m) {
+    int warp=threadIdx.x/32,lane=threadIdx.x%32,group=lane/4;
+    int row=8*blockIdx.x+group,col=blockIdx.y*512+warp*32+(lane%4)*8;
+    const BF *a=(row<256?w+row*8192:inject+(group%4)*8192)+col;
+    const BF *p=x+min(group,m-1)*8192+col;
+    __shared__ uint4 stage[4][128];
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        unsigned at=unsigned(__cvta_generic_to_shared(stage[i]+threadIdx.x));
+        asm volatile("cp.async.cg.shared.global [%0],[%1],16;"
+                     :: "r"(at),"l"(a+i*128) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto u=vec(p+i*128),v=stage[i][threadIdx.x];
+        mma(d,{u.x,0,u.y,0},v.x,v.y);
+        mma(d,{u.z,0,u.w,0},v.z,v.w);
+    }
+    d=reduce<4,false>(d,lane,warp);
+    if(!warp && group<m) {
+        int at=(group*16+blockIdx.y)*264+8*blockIdx.x+2*(lane%4);
+        *reinterpret_cast<float2*>(partial+at)={d.x,d.y};
+    }
+}
+#endif
+
 __device__ __forceinline__ float sum16(const float *p) {
     float v=0;
     #pragma unroll
@@ -449,7 +485,8 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
     if constexpr(Panel) tiled_down(s,scratch,down_w,inject,buf,m);
 #ifdef PERENCE_HOPPER
     else if constexpr(!Double) {
-        auto status=hopper::dependent(s,dim3(inject?33:32,16,tiles),128,0,down<Double>,scratch,down_w,inject,buf,m);
+        auto kernel=hopper::prefetch_link_weights(m)?prefetched_down:down<false>;
+        auto status=hopper::dependent(s,dim3(inject?33:32,16,tiles),128,0,kernel,scratch,down_w,inject,buf,m);
         if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
 #endif
