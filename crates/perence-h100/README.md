@@ -1,4 +1,37 @@
-# Qwen4 on one H100 SXM
+# Qwen4 on one H100 SXM or H20-3e
+
+## Official Qwen4-35B-A3B-FP8 on H20-3e
+
+The Hopper backend also supports a single H20-3e with 78 SMs. For the official
+128 × 128 block-scaled FP8 checkpoint, the routed experts keep their FP8
+weights and FP32 scales. The attention projections, GDN projections, shared
+expert, vision encoder and LM head keep their original BF16 weights.
+
+Build on Linux with a CUDA toolkit targeting SM 90a. Set `MODEL` to the indexed
+checkpoint directory containing the shards, configuration and tokenizer.
+A separate compatible tokenizer directory can follow the model path.
+
+```sh
+export CUDA_HOME=/usr/local/cuda
+export RUSTFLAGS="-C target-cpu=native"
+cargo build --release --locked -p perence-h100 --features hopper --bin perence-h100
+PERENCE_MOE_SCHEDULE=down target/release/perence-h100 "$MODEL" \
+  --direct-safetensors --host 127.0.0.1 --port 8000 \
+  --prefixes 0 --draft 0 --kv-dtype bf16
+```
+
+The direct loader reads into pinned buffers and writes each tensor to its final
+GPU offset. The host maps the FP8 PLE lookup table in 128 segments. Keep the
+checkpoint immutable for the entire lifetime of the server. Validate the
+checkpoint during distribution. The direct loader checks layout, scale values
+and file metadata, and skips the full payload checksum.
+
+* Leave `PERENCE_WARM_PLE` unset for on-demand paging. Cold requests can stall on disk reads.
+* For a user-owned checkpoint, `PERENCE_WARM_PLE=1` preloads about 19 GiB of PLE pages before serving. This can extend startup when the files are cold.
+* Omit `--direct-safetensors` to pack and reuse an official-precision H8 image. Use this mode for persistent session restore. The cache needs about 55 GiB of additional space.
+* The official loader serves the target model only. The separate row-scaled image workflow below also supports a draft model.
+
+## Row-scaled H8 with DFlash2
 
 This engine runs Qwen4-35B-A3B and DFlash2 (a small model that drafts several tokens for Qwen4 to check) on a single H100 SXM. It uses FP8 (eight-bit floating point) for large matrix products and for the attention cache (the keys and values stored for previously read tokens). The router (which selects experts), normalization and recurrent state (the running memory of earlier tokens) keep higher precision.
 
