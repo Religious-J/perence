@@ -147,6 +147,30 @@ class ChildTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(target.exists())
 
 
+class TransportLimits(unittest.TestCase):
+    def test_connections_and_headroom_recover_without_inference_ingress(self):
+        _, args = sc.SCENARIOS["transport"]
+        self.assertEqual(args[args.index("--max-http-connections") + 1], "2")
+        self.assertIn("--header-timeout-ms", args)
+        self.assertIn("--write-timeout-ms", args)
+        state = {
+            (name, ()): value
+            for name, value in {
+                "max_http_connections": 2,
+                "http_connections": 1,
+                "http_rejections_total": 1,
+                "http_header_timeouts_total": 1,
+                "http_write_timeouts_total": 0,
+                "requests_in_flight": 0,
+            }.items()
+        }
+        self.assertTrue(sc.transport_recovered(state))
+        for key in state:
+            sample = dict(state)
+            sample[key] += 1
+            self.assertFalse(sc.transport_recovered(sample))
+
+
 class WebsocketLimits(unittest.TestCase):
     def test_scoped_websocket_metrics(self):
         _, options = sc.SCENARIOS["sockets"]

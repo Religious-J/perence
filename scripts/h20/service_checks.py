@@ -371,7 +371,55 @@ async def inputs(p):
     }
 
 
+def transport_recovered(samples):
+    expected = {
+        "max_http_connections": 2,
+        "http_connections": 1,
+        "http_rejections_total": 1,
+        "http_header_timeouts_total": 1,
+        "http_write_timeouts_total": 0,
+        "requests_in_flight": 0,
+    }
+    return all(get(samples, key) == value for key, value in expected.items())
+
+
+async def transport(p):
+    # The scraper keeps one connection. A partial header holds the other.
+    await wait_for(p.metrics, lambda x: get(x, "http_connections") == 1)
+    _, partial = await asyncio.open_connection("127.0.0.1", p.port)
+    try:
+        partial.write(b"GET /health HTTP/1.1\r\nHost: local\r\n")
+        await partial.drain()
+        await wait_for(p.metrics, lambda x: get(x, "http_connections") == 2)
+        r, excess = await asyncio.open_connection("127.0.0.1", p.port)
+        try:
+            check(not await asyncio.wait_for(r.read(1), 1), "unexpected overflow response")
+        finally:
+            excess.close()
+            await excess.wait_closed()
+        await wait_for(p.metrics, transport_recovered, 5)
+    finally:
+        partial.close()
+        await partial.wait_closed()
+    complete(await matrix.request(p.s, p.text[0], 64), 64)
+    check(transport_recovered(await wait_for(p.metrics, idle)), "HTTP leases leaked")
+    return {"closed_before_parse": 1, "header_timeout": 1, "recovered": True}
+
+
 SCENARIOS = {
+    "transport": (
+        transport,
+        [
+            "--slots",
+            "2",
+            "--max-http-connections",
+            "2",
+            "--header-timeout-ms",
+            "1250",
+            "--write-timeout-ms",
+            "3000",
+        ],
+    ),
     "inputs": (
         inputs,
         [
