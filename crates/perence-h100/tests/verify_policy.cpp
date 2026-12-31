@@ -18,6 +18,18 @@ int main() {
                 if(cfg.packed_rows(m,false,stride)!=active ||
                    cfg.packed_rows(m,true,stride)!=(active && (want || stride<=512)))return 4;
             }
+            for(auto model:{cfg,row}) {
+                bool on=want && v==130101;
+                if(model.gdn_width(0,2048,2,1024)!=(on?1024:0) ||
+                   model.gdn_width(7,1024,0,0)!=(on?1024:0) ||
+                   model.gdn_width(512,2048,4,512)!=(on?512:0))return 8;
+                for(auto ignored:{model.gdn_width(0,1024,2,512),model.gdn_width(0,2047,2,1024),
+                         model.gdn_width(0,2050,2,1025),model.gdn_width(0,2046,2,1023),
+                         model.gdn_width(0,2304,2,1152),model.gdn_width(512,768,0,0),
+                         model.gdn_width(128,0,0,0),model.gdn_width(0,2048,0,0),
+                         model.gdn_width(513,2048,0,0)})
+                    if(ignored)return 9;
+            }
             for(int n:{128,239,255,256,272,511,512,1008,1024,1040,2048}) {
                 bool ok=want && v==130101 && n>=256 && n<=1024 && !(n%16);
                 if(cfg.pack_prompt(1,n,0,0,false)!=ok || cfg.pack_prompt(2,n,0,0,false) ||

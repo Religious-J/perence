@@ -13,6 +13,7 @@
 #include "../../perence-h100/kernels/short_verify.cuh"
 #include "../../perence-h100/kernels/h20_verify.cuh"
 #include "../../perence-h100/kernels/prompt_project.cuh"
+#include "../../perence-h100/kernels/packed_prefill.cuh"
 #endif
 
 constexpr int vocab=248320;
@@ -406,7 +407,9 @@ struct Engine:Device {
     // The prompt mix already produced a packed copy for the side projection.
     // Keep QKV and O in BF16 at the two existing rounding boundaries. Neither
     // activation escapes this layer. GDN state and the residual stay FP32.
-    void prompt_block(const Layer &l,int layer,int m,int width,int stride,int bytes) {
+    void prompt_block(const Layer &l,int layer,int batch,int len,int tail,int width,int stride,
+                      int bytes,int span) {
+        int m=batch*len+tail;
         auto *raw=reinterpret_cast<BF*>(buf);
         check(hopper::prompt_project(handle,bf_input+256*m,l.qkv.bf16,raw,m,l.qkv.n,2048));
         if(layer%4==3) {
@@ -422,9 +425,14 @@ struct Engine:Device {
         } else {
             int j=layer-layer/4;
             float *memory=ssm+size_t(j)*state_words,*cv=conv+size_t(j)*slots*conv_words;
-            a100_delta::factors<false,true><<<dim3(16,m/16),256,0,stream>>>(m,raw,ab,l.decay,l.dt,
-                static_cast<a100_delta::Tile*>(workspace),nullptr,rows,l.conv,cv,aux);
-            a100_delta::recur<30>(stream,rows,1,m,aux,memory,mid,workspace);
+            int n=tail?batch*len:0;
+            if(n) {
+                hopper::expand_verify<<<n*12,256,0,stream>>>(raw,gated);
+                transitions.trace(stream,rows,batch,len,gated,l.conv,cv,aux,
+                    convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j);
+            }
+            hopper::packed_gdn<30>(stream,rows+n,(m-n)/span,span,raw+n*12288,ab+n*64,
+                l.decay,l.dt,l.conv,cv,memory,aux+n*8192,mid+n*4096,workspace);
             hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,raw,l.norm,bf_input);
         }
         auto *out=reinterpret_cast<BF*>(y);
@@ -630,6 +638,7 @@ struct Engine:Device {
         q4::experts::Reduction pending{};
 #ifdef PERENCE_HOPPER
         const bool prompt=h20.pack_prompt(batch,len,tail,pack.count,verify) && workspace;
+        const int packed_width=workspace && (!n || verify) ? h20.gdn_width(n,tail,pack.count,pack.width) : 0;
         const int bytes=prompt && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
                                                    : sparse80::short_bytes<BF*,BF>()) : 0;
         if(exchange.use(m,tail,outputs,mode,batch)) {
@@ -675,8 +684,8 @@ struct Engine:Device {
                 a100_project(*this,x,side,output,m,width);
 #ifdef PERENCE_HOPPER
                 round_bf16<<<(m*width+255)/256,256,0,stream>>>(output,m*width);
-                if(prompt && l.out.bf16 && (!sparse || bytes)) {
-                    prompt_block(l,i,m,width,stride,bytes);
+                if(l.out.bf16 && (sparse ? bytes!=0 : (prompt || packed_width))) {
+                    prompt_block(l,i,batch,len,tail,width,stride,bytes,prompt?m:packed_width);
                     moe(l,m,i>0 && i<39 ? &pending : nullptr);
                     continue;
                 }

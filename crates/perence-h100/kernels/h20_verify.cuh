@@ -21,6 +21,13 @@ struct H20Verify {
         // have identical lengths. Nonuniform packs retain per-row KV loads.
         return (enabled || row) && count>1024 && groups>=2 && groups*width==count ? width : 1;
     }
+    int gdn_width(int n,int tail,int groups,int width) const {
+        // n is the verifier prefix. Its expanded QKV uses the 4096*m
+        // float gate workspace. Prompt tiles never cross a slot boundary.
+        if(!split || tail<=0 || n>512 || tail>2048 || n+tail<=1024 || 2*n>tail) return 0;
+        if(!groups) return n && !(tail%16) ? tail : 0;
+        return groups>=2 && groups*width==tail && !(width%16) ? width : 0;
+    }
     bool pack_prompt(int batch,int len,int tail,int groups,bool verify) const {
         // Only these dimensions were validated for BF16 GEMM output and
         // complete 16-row GDN tiles. Other spans keep the materialized path.
