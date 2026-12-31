@@ -95,6 +95,39 @@ template<class F> static cudaGraphExec_t capture(cudaStream_t s,F f){
     check(cudaStreamEndCapture(s,&g));check(cudaGraphInstantiate(&e,g,0));check(cudaGraphDestroy(g));
     return e;
 }
+// Verify dispatch independently of numerical results, including final HC
+// (no injection) and incomplete speculative windows.
+static void check_links(cudaStream_t s,const Weights &w,State z,int m,bool inject) {
+    cudaGraph_t g;
+    check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+    hc80::verify_links(s,w.down,w.up,inject?w.inject:nullptr,z.aux,z.qkv,
+                       inject?z.inj:nullptr,z.raw,m,z.packed,nullptr);
+    check(cudaStreamEndCapture(s,&g));
+    size_t count=0;
+    check(cudaGraphGetNodes(g,nullptr,&count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    check(cudaGraphGetNodes(g,nodes.data(),&count));
+    int down=0,up=0;
+    for(auto node:nodes) {
+        cudaGraphNodeType type;
+        check(cudaGraphNodeGetType(node,&type));
+        if(type!=cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams p{};
+        check(cudaGraphKernelNodeGetParams(node,&p));
+        if(p.gridDim.y==16 && p.gridDim.z==1 && p.gridDim.x==unsigned(inject?33:32)
+           && p.blockDim.x==128) ++down;
+        if(p.gridDim.y!=1 || p.gridDim.z!=1) continue;
+        if(p.gridDim.x==128 && p.blockDim.x==256) ++up;
+    }
+    check(cudaGraphDestroy(g));
+    int expected=m==4 && inject;
+    if(down!=1 || up!=expected) {
+        std::fprintf(stderr,"HC m=%d inject=%d expect_up4=%d down=%d up4=%d\n",
+                     m,int(inject),expected,down,up);
+        std::exit(6);
+    }
+}
+
 int main() {
     Device d;
     check(cudaStreamCreateWithFlags(&d.stream,cudaStreamNonBlocking));
@@ -103,6 +136,7 @@ int main() {
     auto *in=d.alloc<float>(4*8192);
     Weights w(d,71);
     check(cudaStreamSynchronize(s));
+    for(int m:{2,3,4}) for(bool inject:{false,true}) check_links(s,w,got,m,inject);
     for(int m:{4,2,3}) for(int width:{0,64,128,640}) {
         for(bool save:{false,true}) {
             ref.reset(0);got.reset(0);

@@ -140,6 +140,64 @@ __global__ void verify_join(const float *partial,BF *low,float *inj) {
     finish_row(partial,low,inj);
 }
 
+// One warp owns two neighboring channels across all four residual strands.
+// Pack the two independent K stripes into opposite quadrants of m16n8.
+// A diagonal pair then reproduces the original two FP32 partial sums.
+// No cross-warp reduction or intermediate global buffer is required.
+__global__ __launch_bounds__(256)
+void verify_up4(const float *normalized,const BF *low,const BF *w,
+                float *out,BF *packed,BF *tap,int *ready) {
+    int t=threadIdx.x,warp=t/32,lane=t%32,group=lane/4;
+    int strand=group/2,channel=group%2;
+    int first=(blockIdx.x*8+warp)*2,col=first+channel;
+    int k=(lane%4)*8,row=2*(lane%2);
+    const BF *weights=w+(strand*2048+col)*256+k;
+    // Successors may prefetch weights. This grid and its successors must
+    // each wait for the respective producer before accessing live data.
+    cudaTriggerProgrammaticLaunchCompletion();
+    uint4 lo[4],hi[4];
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        lo[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*64));
+        hi[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*64+32));
+    }
+    cudaGridDependencySynchronize();
+    if(ready && !t && !blockIdx.x) *ready=0;
+    const BF *activ=low+(group%4)*256+(group/4)*32+k;
+    auto *norm=normalized+row*8192+strand*2048+col;
+    float gx=fetch1(norm),gy=fetch1(norm+8192);
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto a=fetch16(activ+i*64);
+        mma(d,{lo[i].x,hi[i].x,lo[i].y,hi[i].y},a.x,a.y);
+        mma(d,{lo[i].z,hi[i].z,lo[i].w,hi[i].w},a.z,a.w);
+    }
+    auto take=[](float v,int src){return __shfl_sync(0xffffffff,v,src);};
+    // Keep the product rounded before adding the four strands in order.
+    float x=__fmul_rn(gx,sigmoid(d.x+take(d.z,lane|2)));
+    float y=__fmul_rn(gy,sigmoid(d.y+take(d.w,lane|2)));
+    float a=x,b=y;
+    int home=4*channel+lane%2;
+    #pragma unroll
+    for(int i=1;i<4;i++) {
+        a+=take(x,home+8*i);
+        b+=take(y,home+8*i);
+    }
+    a*=.25f;b*=.25f;
+    float c=take(a,lane|4),e=take(b,lane|4);
+    if(lane>=2) return;
+    auto send=[&](int r,float f,float g) {
+        int i=r*2048+first;
+        *reinterpret_cast<float2*>(out+i)={f,g};
+        auto bits=pair(f,g);
+        *reinterpret_cast<unsigned*>(packed+i)=bits;
+        if(tap) *reinterpret_cast<unsigned*>(tap+r*10240+first)=bits;
+    };
+    send(row,a,c);
+    send(row+1,b,e);
+}
+
 inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inject,
                          float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap,int *ready=nullptr) {
     auto grid=dim3(inject?33:32,16);
@@ -147,8 +205,11 @@ inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
     st=hopper::dependent(s,dim3(inject?5:4,m),64,0,verify_join,buf,scratch,inject?inj:nullptr);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
-    st=hopper::dependent(s,256,256,0,up<false,false,true,true>,aux,scratch,up_w,out,m,
-                         scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),tap,ready);
+    if(m==4 && inject)
+        st=hopper::dependent(s,128,256,0,verify_up4,aux,scratch,up_w,out,scratch+1024,tap,ready);
+    else
+        st=hopper::dependent(s,256,256,0,up<false,false,true,true>,aux,scratch,up_w,out,m,
+                             scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),tap,ready);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
 }
 }

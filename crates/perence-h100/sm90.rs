@@ -48,6 +48,11 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         ("hc804normILb0ELb0ELi0E", "PREEXIT", &[][..]),
         ("hc804normILb1ELb0ELi0E", "PREEXIT", &[][..]),
         ("hc804normILb1ELb0ELi1E", "PREEXIT", &[][..]),
+        (
+            "hc8010verify_up4E",
+            "HMMA.16816.F32.BF16",
+            ["PREEXIT", "ACQBULK"].as_slice(),
+        ),
         ("hc804downILb1E", "PREEXIT", &[][..]),
         ("hc802upILb0ELb0ELb1E", "ACQBULK", &[][..]),
         ("hc802upILb1ELb0ELb1E", "ACQBULK", &[][..]),
