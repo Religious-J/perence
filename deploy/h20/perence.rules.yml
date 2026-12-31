@@ -89,3 +89,45 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Oldest waiting or prefilling request exceeds 20s on {{ $labels.instance }}"
+      - alert: PerenceHttpPressure
+        expr: |
+          increase(perence_http_rejections_total{job="perence-h20"}[5m]) >= 5
+          or increase(perence_websocket_rejections_total{job="perence-h20"}[5m]) >= 5
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Transport connections refused on {{ $labels.instance }}"
+      - alert: PerenceInputPressure
+        expr: |
+          increase(perence_http_body_rejections_total{job="perence-h20"}[5m]) >= 5
+          or (perence_waiting_preparation_requests{job="perence-h20"} > 0
+              and perence_preparing_requests{job="perence-h20"} >= perence_max_preparing{job="perence-h20"})
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "HTTP body limit or sustained preparation backlog on {{ $labels.instance }}"
+      - alert: PerenceSlowConsumers
+        expr: |
+          increase(perence_stalled_responses_total{job="perence-h20"}[5m]) >= 3
+          or increase(perence_http_write_timeouts_total{job="perence-h20"}[5m]) >= 3
+          or increase(perence_websocket_write_timeouts_total{job="perence-h20"}[5m]) >= 3
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Blocked response consumers on {{ $labels.instance }}"
+      - alert: PerenceDescriptorPressure
+        expr: |
+          perence_process_open_fds{job="perence-h20"}
+          / perence_process_max_fds{job="perence-h20"} > 0.85
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Open descriptors exceed 85% of the soft limit on {{ $labels.instance }}"
+      - alert: PerenceProcessSamplerStale
+        expr: |
+          perence_process_sample_age_seconds{job="perence-h20"} > 30
+          or increase(perence_process_sample_errors_total{job="perence-h20"}[5m]) >= 3
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Process samples stale or unavailable on {{ $labels.instance }}"

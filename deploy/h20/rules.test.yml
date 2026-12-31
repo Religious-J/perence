@@ -145,3 +145,96 @@ tests:
         exp_alerts:
           - exp_labels: {job: perence-h20, severity: critical}
             exp_annotations: {summary: "No perence-h20 targets in service discovery"}
+  - interval: 15s
+    input_series:
+      - series: 'perence_http_rejections_total{job="perence-h20",instance="a"}'
+        values: '0+1x40'
+      - series: 'perence_websocket_rejections_total{job="perence-h20",instance="b"}'
+        values: '0+1x40'
+      - series: 'perence_http_body_rejections_total{job="perence-h20",instance="a"}'
+        values: '0+1x40'
+      - series: 'perence_waiting_preparation_requests{job="perence-h20",instance="b"}'
+        values: '2+0x40'
+      - series: 'perence_preparing_requests{job="perence-h20",instance="b"}'
+        values: '4+0x40'
+      - series: 'perence_max_preparing{job="perence-h20",instance="b"}'
+        values: '4+0x40'
+      - series: 'perence_waiting_preparation_requests{job="perence-h20",instance="c"}'
+        values: '1+0x40'
+      - series: 'perence_preparing_requests{job="perence-h20",instance="c"}'
+        values: '1+0x40'
+      - series: 'perence_max_preparing{job="perence-h20",instance="c"}'
+        values: '4+0x40'
+      - series: 'perence_http_header_timeouts_total{job="perence-h20",instance="c"}'
+        values: '0+10x40'
+      - series: 'perence_stalled_responses_total{job="perence-h20",instance="a"}'
+        values: '0+1x40'
+      - series: 'perence_http_write_timeouts_total{job="perence-h20",instance="b"}'
+        values: '0+1x40'
+      - series: 'perence_websocket_write_timeouts_total{job="perence-h20",instance="d"}'
+        values: '0+1x40'
+      - series: 'perence_process_open_fds{job="perence-h20",instance="b"}'
+        values: '900+0x40'
+      - series: 'perence_process_max_fds{job="perence-h20",instance="b"}'
+        values: '1024+0x40'
+      - series: 'perence_process_open_fds{job="perence-h20",instance="c"}'
+        values: '700+0x40'
+      - series: 'perence_process_max_fds{job="perence-h20",instance="c"}'
+        values: '1024+0x40'
+      - series: 'perence_process_sample_age_seconds{job="perence-h20",instance="a"}'
+        values: '33+0x40'
+      - series: 'perence_process_sample_errors_total{job="perence-h20",instance="b"}'
+        values: '0+1x40'
+      - series: 'perence_process_sample_age_seconds{job="perence-h20",instance="c"}'
+        values: '5+0x40'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PerenceHttpPressure
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: warning}
+            exp_annotations: {summary: "Transport connections refused on a"}
+          - exp_labels: {job: perence-h20, instance: b, severity: warning}
+            exp_annotations: {summary: "Transport connections refused on b"}
+      - eval_time: 30s
+        alertname: PerenceHttpPressure
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PerenceInputPressure
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: warning}
+            exp_annotations: {summary: "HTTP body limit or sustained preparation backlog on a"}
+          - exp_labels: {job: perence-h20, instance: b, severity: warning}
+            exp_annotations: {summary: "HTTP body limit or sustained preparation backlog on b"}
+      - eval_time: 30s
+        alertname: PerenceInputPressure
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PerenceSlowConsumers
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: warning}
+            exp_annotations: {summary: "Blocked response consumers on a"}
+          - exp_labels: {job: perence-h20, instance: b, severity: warning}
+            exp_annotations: {summary: "Blocked response consumers on b"}
+          - exp_labels: {job: perence-h20, instance: d, severity: warning}
+            exp_annotations: {summary: "Blocked response consumers on d"}
+      - eval_time: 30s
+        alertname: PerenceSlowConsumers
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PerenceDescriptorPressure
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: b, severity: warning}
+            exp_annotations: {summary: "Open descriptors exceed 85% of the soft limit on b"}
+      - eval_time: 30s
+        alertname: PerenceDescriptorPressure
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PerenceProcessSamplerStale
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: warning}
+            exp_annotations: {summary: "Process samples stale or unavailable on a"}
+          - exp_labels: {job: perence-h20, instance: b, severity: warning}
+            exp_annotations: {summary: "Process samples stale or unavailable on b"}
+      - eval_time: 30s
+        alertname: PerenceProcessSamplerStale
+        exp_alerts: []

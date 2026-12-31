@@ -75,12 +75,17 @@ class TestSoak(unittest.TestCase):
             soak.scrape_config("bad example", 1)
 
     def test_prometheus_health_rejects_missing_series_and_failed_evaluations(self):
-        rules = [{"health": "ok"} for _ in range(15)]
+        rules = [{"health": "ok", "name": name} for name in sorted(soak.rule_names())]
+        self.assertEqual(len(rules), 20)
+        self.assertIn("PerenceSlowConsumers", soak.rule_names())
+        self.assertIn("PerenceDescriptorPressure", soak.rule_names())
         soak.verify_group(rules, 1, 1)
         for args in [
             (rules, 0, 1),
             (rules, 1, 0),
             (rules[:-1], 1, 1),
+            ([*rules[:-1], rules[0]], 1, 1),
+            ([*rules[:-1], {"health": "ok", "name": "unrelated"}], 1, 1),
             ([*rules[:-1], {"health": "err"}], 1, 1),
         ]:
             with self.assertRaises(ValueError):

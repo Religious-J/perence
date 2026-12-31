@@ -102,10 +102,23 @@ def scrape_config(template, port):
     )
 
 
+def rule_names():
+    # The shipped file has one literal record/alert name per line.
+    lines = (DEPLOY / "perence.rules.yml").read_text().splitlines()
+    return {
+        line.split(maxsplit=2)[-1]
+        for line in lines
+        if line.lstrip().startswith(("- alert: ", "- record: "))
+    }
+
+
 def verify_group(rules, up, worker):
     ap.check(up == worker == 1, "Prometheus could not observe a live worker")
     ap.check(
-        len(rules) == 15 and all(r.get("health") == "ok" for r in rules),
+        rules
+        and len(rules) == len(rule_names())
+        and {r.get("name") for r in rules} == rule_names()
+        and all(r.get("health") == "ok" for r in rules),
         "missing or unhealthy Prometheus rules",
     )
 
