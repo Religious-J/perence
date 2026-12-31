@@ -390,3 +390,25 @@ fn h20_decode_head_start_is_bounded_by_both_steps_and_wall_time() {
     assert!(!H20.can_wait(16, 1024, false));
     assert!(!Legacy.can_wait(0, 1024, false));
 }
+
+#[test]
+fn h20_keeps_short_and_visual_work_on_the_small_prefill_path() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    for n in [0, 128, 256, 257, 511, 512] {
+        assert_eq!(H20.with_prompt(n, false), Legacy);
+        assert!(!H20.can_wait(0, n, false));
+    }
+    for n in [513, 1023, 1024, 1536, 2048, 8192] {
+        assert_eq!(H20.with_prompt(n, false), H20);
+        assert_eq!(H20.with_prompt(n, true), Legacy);
+        assert_eq!(Legacy.with_prompt(n, false), Legacy);
+    }
+    for prompts in [[512, 1024], [2048, 80]] {
+        let mode = prompts
+            .into_iter()
+            .fold(H20, |mode, n| mode.with_prompt(n, false));
+        assert_eq!(mode, Legacy);
+        assert_eq!(mode.window(8192, 64), 960);
+        assert_eq!(mode.piece(0, 128, 512, None, 1024), None);
+    }
+}

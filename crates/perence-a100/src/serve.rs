@@ -307,11 +307,14 @@ impl Worker {
             .enumerate()
             .filter(|(_, s)| !s.decoding() && !s.done && !s.cancelled())
             .collect();
+        let schedule = pending.iter().fold(self.schedule, |schedule, (_, s)| {
+            schedule.with_prompt(s.prompt, s.job.visual.is_some() || !s.job.images.is_empty())
+        });
         let hopper = active
             && self.cfg.format == crate::weights::Format::Fp8
             && self.cfg.active_chunk.is_none();
         let budget = if hopper {
-            self.schedule.window(space, self.dev.chunk - space)
+            schedule.window(space, self.dev.chunk - space)
         } else if active {
             let shortest = pending
                 .iter()
@@ -323,8 +326,7 @@ impl Worker {
             space
         };
         pending.sort_by_key(|(_, s)| {
-            self.schedule
-                .priority(s.due, self.dev.position(s.slot), s.prompt, budget)
+            schedule.priority(s.due, self.dev.position(s.slot), s.prompt, budget)
         });
         for (index, s) in pending {
             let start = self.dev.position(s.slot);
@@ -334,7 +336,7 @@ impl Worker {
             } else {
                 room
             };
-            let Some(end) = self.schedule.piece(
+            let Some(end) = schedule.piece(
                 start,
                 s.prompt,
                 limit,
@@ -552,7 +554,7 @@ impl Worker {
                 || !self.schedule.can_wait(
                     self.dev.position(s.slot),
                     s.prompt,
-                    s.job.visual.is_some(),
+                    s.job.visual.is_some() || !s.job.images.is_empty(),
                 )
             {
                 return false;

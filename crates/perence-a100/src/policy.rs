@@ -277,6 +277,17 @@ impl PrefillSchedule {
         }
     }
 
+    /// A 1024-row window already fits two short prompts. Increasing it
+    /// changes the HC reduction tree and KV tiling without helping a long
+    /// prompt finish. Keep the smaller window for a whole such dispatch.
+    pub fn with_prompt(self, prompt: usize, visual: bool) -> Self {
+        if visual || prompt <= 512 {
+            Self::Legacy
+        } else {
+            self
+        }
+    }
+
     pub fn window(self, available: usize, verifying: usize) -> usize {
         match self {
             Self::H20 => available.min(2048),
@@ -315,7 +326,7 @@ impl PrefillSchedule {
     }
 
     pub fn can_wait(self, start: usize, end: usize, visual: bool) -> bool {
-        self == Self::H20 && !visual && start == 0 && (257..=2048).contains(&end)
+        self.with_prompt(end, visual) == Self::H20 && start == 0 && end <= 2048
     }
 
     /// Defer a small burst by one decode step. A full pack, an old request,
