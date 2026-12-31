@@ -43,24 +43,24 @@ Function : _ZN4hc802upILb0ELb0ELb1EEEv
 /*0178*/ ACQBULK ;
 Function : _ZN4hc802upILb1ELb0ELb1EEEv
 /*0180*/ ACQBULK ;
-Function : _ZN6hopper13slice_productILi8E
+Function : _ZN6hopper13slice_productILi8ELb0E
 /*0190*/ LDGSTS.E.BYPASS.128 ;
 /*0191*/ ACQBULK ;
 /*0192*/ LDGSTS.E.BYPASS.128 ;
-Function : _ZN6hopper13slice_productILi16E
+Function : _ZN6hopper13slice_productILi16ELb0E
 /*0193*/ LDGSTS.E.BYPASS.128 ;
 /*0194*/ ACQBULK ;
 /*0195*/ LDGSTS.E.BYPASS.128 ;
-Function : _ZN6hopper13slice_productILi32E
+Function : _ZN6hopper13slice_productILi32ELb0E
 /*0196*/ LDGSTS.E.BYPASS.128 ;
 /*0197*/ ACQBULK ;
 /*0198*/ LDGSTS.E.BYPASS.128 ;
-Function : _ZN6hopper13slice_productILi48E
+Function : _ZN6hopper13slice_productILi48ELb0E
 /*01d0*/ LDGSTS.E.BYPASS.128 ;
 /*01d1*/ ACQBULK ;
 /*01d2*/ LDGSTS.E.BYPASS.128 ;
 /*01d3*/ QGMMA.64x96x32.F32.E4M3.E4M3 R0, gdesc[UR4], gdesc[UR6], R0 ;
-Function : _ZN6hopper13slice_productILi64E
+Function : _ZN6hopper13slice_productILi64ELb0E
 /*01d4*/ LDGSTS.E.BYPASS.128 ;
 /*01d5*/ ACQBULK ;
 /*01d6*/ LDGSTS.E.BYPASS.128 ;
@@ -202,6 +202,21 @@ Function : _ZN4hc8010verify_up4E
 /*0348*/ LDG.E.128.STRONG.SM ;
 /*0349*/ LDG.E.STRONG.SM ;
 /*0282*/ HMMA.16816.F32.BF16 ;
+Function : _ZN4hc808row_sideE
+/*0410*/ ACQBULK ;
+/*0411*/ PREEXIT ;
+/*0412*/ LDG.E.128.STRONG.GPU ;
+/*0413*/ LDG.E.EF.128 ;
+/*0414*/ ACQBULK ;
+/*0415*/ PREEXIT ;
+/*0416*/ LDG.E.128.STRONG.SM ;
+/*0417*/ HMMA.16816.F32.BF16 ;
+Function : _ZN6hopper13slice_productILi8ELb1E
+/*0420*/ LDGSTS.E.BYPASS.128 ;
+/*0421*/ ACQBULK ;
+/*0422*/ LDGSTS.E.BYPASS.128 ;
+/*0423*/ PREEXIT ;
+/*0424*/ QGMMA.64x16x32.F32.E4M3.E4M3 ;
 Function : _ZN6hopper7experts7verify47gate_upE
 /*02a0*/ ACQBULK ;
 /*02a1*/ PREEXIT ;
@@ -218,6 +233,28 @@ Function : _ZN6hopper7experts7verify44downE
 /*02c2*/ LDGSTS.E.BYPASS.128 ;
 /*02c3*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;";
 const REPORT: &str = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads";
+
+#[test]
+fn row_fp8_waits_for_hc_and_publishes_the_activations_to_gdn_in_order() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for op in [
+        "/*0413*/ LDG.E.EF.128",
+        "/*0414*/ ACQBULK",
+        "/*0415*/ PREEXIT",
+        "/*0416*/ LDG.E.128.STRONG.SM",
+        "/*0420*/ LDGSTS.E.BYPASS.128",
+        "/*0421*/ ACQBULK",
+        "/*0422*/ LDGSTS.E.BYPASS.128",
+        "/*0423*/ PREEXIT",
+    ] {
+        assert!(sm90::verify(&CODE.replace(op, ""), REPORT).is_err(), "{op}");
+    }
+    let early = CODE.replace("/*0423*/ PREEXIT ;", "").replace(
+        "/*0421*/ ACQBULK ;",
+        "/*0423*/ PREEXIT ;\n/*0421*/ ACQBULK ;",
+    );
+    assert!(sm90::verify(&early, REPORT).is_err());
+}
 
 #[test]
 fn four_row_head_keeps_bf16_weights_and_fp32_accumulation() {

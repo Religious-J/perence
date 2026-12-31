@@ -704,9 +704,19 @@ struct Engine:Device {
 #endif
                 linear(x,l.qkv,buf,m);
             } else if(hc80::combined_projection(m,width)) {
-                hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,
-                    tap?taps+2048*(i/4-5):nullptr,m,width);
-                check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));
+                auto *saved=tap?taps+2048*(i/4-5):nullptr;
+#ifdef PERENCE_HOPPER
+                if(h20.row && (m==1 || m==4))
+                    check(hc80::linked_side(stream,x,bf_input+256*m,side,output,xq,xs,saved,m,width));
+                else
+#endif
+                    hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,saved,m,width);
+#ifdef PERENCE_HOPPER
+                pipeline=h20.row && verify && m==4 && !sparse && batch==1 && !tail && !pack.count;
+                if(pipeline) check(hopper::row_qkv(stream,xq,xs,l.qkv.w,l.qkv.scale,buf));
+                else
+#endif
+                    check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));
             } else {
                 if(tap) save_tap<<<dim3(2,m),256,0,stream>>>(x,taps,i/4-5);
                 linear(x,l.qkv,buf,m);
@@ -727,7 +737,7 @@ struct Engine:Device {
                 else
 #endif
                 linear(gated,l.out,y,m);
-            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && packed_out && m==4);
+            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && m==4 && (packed_out || !l.qkv.bf16));
 #ifdef PERENCE_HOPPER
             // Reduce the output projection and round once at its only consumer.
             if(packed_out) {

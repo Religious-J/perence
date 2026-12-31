@@ -165,7 +165,8 @@ static void row_chain(Device& d,const Weights& w,State a,State b,float *input) {
                 auto *add=inject?w.inject:nullptr;
                 if(!a100_mix(s,input,w.norm,w.down,w.up,add,z.aux,nullptr,z.qkv,z.inj,z.raw,m,z.packed,
                              nullptr,{},fast && cfg.row,fast && cfg.row_links(m,inject)))std::exit(23);
-                hc80::project_quant(s,z.raw,z.packed+256*m,w.side,z.side,q,scale,z.tap+2048,m,width);
+                if(fast) check(hc80::linked_side(s,z.raw,z.packed+256*m,w.side,z.side,q,scale,z.tap+2048,m,width));
+                else hc80::project_quant(s,z.raw,z.packed+256*m,w.side,z.side,q,scale,z.tap+2048,m,width);
             };
             proj(a,false,qa,xa);
             proj(b,true,qb,xb);

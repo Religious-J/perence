@@ -260,9 +260,39 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     }) {
         return Err("expected both output partials after the HC dependency".into());
     }
+    // The native FP8 side projection may issue read-only weight loads
+    // early. The preceding HC still owns both live activation views.
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|n| n.contains("hc808row_sideE"))
+            && !f.contains("LDG.E.128.CONSTANT")
+            && f.split_once("LDG.E.EF.128")
+                .and_then(|(_, body)| body.split_once("ACQBULK"))
+                .is_some_and(|(before, after)| {
+                    !before.contains("LDG.E.128.STRONG.SM")
+                        && after.contains("PREEXIT")
+                        && after.contains("LDG.E.128.STRONG.SM")
+                })
+    }) {
+        return Err("expected current HC rows after the side projection wait".into());
+    }
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|n| n.contains("hopper13slice_productILi8ELb1E"))
+            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                !before.contains("PREEXIT")
+                    && before.contains("LDGSTS")
+                    && after.contains("LDGSTS")
+                    && after.contains("PREEXIT")
+            })
+    }) {
+        return Err("expected row FP8 input dependency before the GDN signal".into());
+    }
     let slices = [8, 16, 32, 48, 64]
         .into_iter()
-        .map(|w| format!("hopper13slice_productILi{w}E"));
+        .map(|w| format!("hopper13slice_productILi{w}ELb0E"));
     for symbol in slices.chain([
         "hopper7experts7verify44downE".to_owned(),
         "hopper11verify_out4E".to_owned(),

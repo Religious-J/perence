@@ -177,6 +177,49 @@ __global__ void side_quant(const BF *__restrict__ x,const BF *__restrict__ w,flo
     y[row*n+r+(t/(rows*8))*8+t%8]=v;
 }
 
+#ifdef PERENCE_HOPPER
+__device__ __forceinline__ uint4 fetch16(const BF *p);
+
+// HC produces both views of each row. Prefetch the independent 16-warp
+// BF16 dot weights, then wait before using either live activation. Match
+// side_quant<false> including its sequential reduction of the 16 partials.
+__global__ void row_side(const float *__restrict__ raw,const BF *__restrict__ packed,
+                         const BF *__restrict__ w,float *__restrict__ y,
+                         int8_t *q,float *xs,BF *tap,int m,int n) {
+    int tile=blockIdx.x;
+    if(tile>=n/8) {
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
+        quantize_row(raw,q,xs,tap,tile-n/8);
+        return;
+    }
+    int t=threadIdx.x,warp=t/32,lane=t%32,group=lane/4;
+    int k=warp*32+(lane%4)*8,col=tile*8;
+    auto weights=w+(col+group)*2048+k;
+    uint4 b[4];
+    #pragma unroll
+    for(int i=0;i<4;i++) b[i]=__ldcs(reinterpret_cast<const uint4*>(weights+512*i));
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    auto row=packed+min(m-1,group)*2048+k;
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto a=fetch16(row+512*i);
+        mma(d,{a.x,0,a.y,0},b[i].x,b[i].y);
+        mma(d,{a.z,0,a.w,0},b[i].z,b[i].w);
+    }
+    d=reduce<16>(d,lane,warp);
+    if(!warp && group<m) *reinterpret_cast<float2*>(y+group*n+col+2*(lane%4))={d.x,d.y};
+}
+
+inline cudaError_t linked_side(cudaStream_t s,const float *raw,const BF *packed,const BF *w,
+                               float *y,int8_t *q,float *xs,BF *tap,int m,int n) {
+    if(m<1 || m>8 || n<=0 || n%8) return cudaErrorInvalidValue;
+    return hopper::dependent(s,n/8+m,512,0,row_side,raw,packed,w,y,q,xs,tap,m,n);
+}
+#endif
+
 inline bool combined_projection(int m,int width) {
 #ifdef PERENCE_HOPPER
     return m<=128 || (m<=256 && width<=128) || (m<=512 && width==64);
