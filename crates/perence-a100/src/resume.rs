@@ -289,11 +289,11 @@ use crate::device::Device;
 #[cfg(feature = "native")]
 impl Vault {
     pub fn for_device(dev: &Device, dir: &Path, key: &Path) -> Result<Self> {
-        let (image, cache, draft) = dev.session_format();
+        let (image, cache, draft) = dev.session_format()?;
         Self::open(dir, key, image, cache, draft)
     }
     fn check(&self, dev: &Device) -> Result<()> {
-        let (image, cache, draft) = dev.session_format();
+        let (image, cache, draft) = dev.session_format()?;
         ensure!(
             self.binding[..32] == image
                 && self.binding[34] == cache.bytes_per_element() as u8

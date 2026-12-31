@@ -6,14 +6,14 @@ const CHECKPOINT: (&str, &str, Format) = ("A100_CHECKPOINT", "qwen.a8", Format::
 use anyhow::{Context, Result, bail, ensure};
 use qwen4_core::{KvCacheDType, VOCAB_SIZE};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::os::fd::AsRawFd;
+use crate::weights::hf::direct::{self, Host, Input, Transfer};
 use std::path::Path;
 use zeroize::Zeroize;
 
 use crate::cache::{NgramTable, Ngrams, PAGE, Pool, Row, Update, WORDS, fp8_ngram_lut};
 use crate::policy::Ranked;
 use crate::rules::{Filter, Rules};
-use crate::weights::{Format, Image, Kind, PLE_TABLE};
+use crate::weights::{Format, Kind, PLE_TABLE};
 
 #[repr(C)]
 struct FrameView {
@@ -56,6 +56,8 @@ unsafe extern "C" {
         graphs: i32,
         memory: *mut usize,
         reserved: *mut usize,
+        jobs: *const Transfer,
+        transfers: usize,
     ) -> i32;
     fn q4_native_shortlist(dev: *mut c_void, ids: *const i32, count: i32, bytes: *mut usize)
     -> i32;
@@ -246,7 +248,7 @@ pub struct Device {
     saved: Vec<bool>,
     verified: usize,
     dev: *mut c_void,
-    image: Image,
+    image: Host,
     kv_format: KvCacheDType,
     pub(crate) capacity: usize,
     table_offset: usize,
@@ -281,15 +283,14 @@ impl Drop for Device {
     }
 }
 
-fn values<const N: usize>(image: &Image, name: &str) -> Result<[i64; N]> {
-    let item = image.tensor(&format!(
-        "model.language_model.layers.1.ple.ple_embedding.{name}"
-    ))?;
+fn values<const N: usize>(image: &Input, name: &str) -> Result<[i64; N]> {
+    let key = format!("model.language_model.layers.1.ple.ple_embedding.{name}");
+    let item = image.tensor(&key)?;
     ensure!(
         item.kind == Kind::I64 && item.bytes == N * 8,
         "bad metadata {name}"
     );
-    let data = &image.data()[item.offset..item.offset + item.bytes];
+    let data = image.bytes(&key)?;
     Ok(std::array::from_fn(|i| {
         i64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap())
     }))
@@ -337,7 +338,7 @@ impl Device {
         };
         ensure!((slots..=8192).contains(&chunk), "invalid batch size");
         ensure!(!drafting || chunk >= 8, "DFlash2 requires at least 8 rows");
-        let image = format.open(path)?;
+        let image = Input::open(format, path)?;
         let table = image.tensor(PLE_TABLE)?;
         let table_offset = table.offset;
         let ngram_lut = if table.kind == Kind::E4M3 {
@@ -387,7 +388,7 @@ impl Device {
                 },
             })
             .collect();
-        let (file, offset) = image.source();
+        let (fd, offset, jobs) = image.source();
         let mut dev = std::ptr::null_mut();
         let mut bytes = 0;
         let mut reserved = [0; 2];
@@ -395,7 +396,7 @@ impl Device {
             check(unsafe {
                 q4_native_create(
                     &mut dev,
-                    file.as_raw_fd(),
+                    fd,
                     offset,
                     table_offset,
                     entries.as_ptr(),
@@ -408,16 +409,14 @@ impl Device {
                         | (i32::from(cache == KvCacheDType::FP8E4M3) << 2),
                     &mut bytes,
                     reserved.as_mut_ptr(),
+                    jobs.as_ptr(),
+                    jobs.len(),
                 )
             })
         };
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::MetadataExt;
-            let owned = format == Format::Fp8
-                && file
-                    .metadata()
-                    .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() });
+            let owned = format == Format::Fp8 && image.owned();
             let enabled = |key: &str| {
                 std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"))
             };
@@ -426,8 +425,21 @@ impl Device {
                 !lock || (owned && ngram_lut.is_some()),
                 "PERENCE_LOCK_PLE needs a user-owned official FP8 PLE mapping"
             );
-            if owned {
-                let data = &image.data()[table_offset..];
+            if let Input::Direct(plan) = &image {
+                if lock {
+                    for map in &plan.tables {
+                        crate::resident::lock_table(map)?;
+                    }
+                    eprintln!("ple_locked_bytes={}", table.bytes);
+                    create()?;
+                } else if owned && enabled("PERENCE_WARM_PLE") {
+                    let views: Vec<&[u8]> = plan.tables.iter().map(AsRef::as_ref).collect();
+                    crate::resident::overlap_many(&views, true, create)?;
+                } else {
+                    create()?;
+                }
+            } else if let Input::Packed(packed) = &image && owned {
+                let data = &packed.data()[table_offset..];
                 // mlock is opt-in: the H8 table occupies about 19 GiB on this
                 // model. The Image owns the mapping and munmap releases the lock.
                 if lock {
@@ -444,7 +456,8 @@ impl Device {
         }
         #[cfg(not(target_os = "linux"))]
         create()?;
-        Ok(Self {
+        let (image, stamp) = image.finish();
+        let device = Self {
             dev,
             drafting,
             images: 0,
@@ -469,7 +482,11 @@ impl Device {
             bytes,
             kv_reserved: reserved[0],
             index_reserved: reserved[1],
-        })
+        };
+        if let Some(stamp) = stamp {
+            direct::check_snapshot(path, stamp)?;
+        }
+        Ok(device)
     }
 
     pub fn position(&self, slot: usize) -> usize {
@@ -835,11 +852,16 @@ impl Device {
             batch
         };
         ensure!(outputs <= 64.max(self.slots * 8), "too many logit rows");
-        let src = &self.image.data()[self.table_offset..];
-        let table = match &self.ngram_lut {
-            Some(lut) => NgramTable::Fp8(src, lut),
-            None => NgramTable::Bf16(bytemuck::try_cast_slice(src)
-                .ok().context("unaligned lexical table")?),
+        let table = match &self.image {
+            Host::Split(maps) => NgramTable::Split(maps, self.ngram_lut.as_ref().context("missing FP8 LUT")?),
+            Host::Packed(image) => {
+                let src = &image.data()[self.table_offset..];
+                match &self.ngram_lut {
+                    Some(lut) => NgramTable::Fp8(src, lut),
+                    None => NgramTable::Bf16(bytemuck::try_cast_slice(src)
+                        .ok().context("unaligned lexical table")?),
+                }
+            }
         };
         if !self.ngrams.gather_table(
             rows,
@@ -942,8 +964,11 @@ impl Device {
 }
 
 impl Device {
-    pub(crate) fn session_format(&self) -> ([u8; 32], KvCacheDType, bool) {
-        (self.image.digest(), self.kv_format, self.drafting)
+    pub(crate) fn session_format(&self) -> Result<([u8; 32], KvCacheDType, bool)> {
+        let Host::Packed(image) = &self.image else {
+            bail!("session restart requires a packed weight image");
+        };
+        Ok((image.digest(), self.kv_format, self.drafting))
     }
 }
 

@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--shortlist N] [--no-graphs] [--timings] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--shortlist N] [--no-graphs] [--timings] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -38,6 +38,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         PathBuf::from(args.next().context("missing tokenizer directory")?)
     };
     let mut cache_dir = None;
+    let mut direct = false;
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 8000u16;
     let mut chunk = 8192;
@@ -63,6 +64,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         };
         match flag.as_str() {
             "--h8-cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--direct-safetensors" => direct = true,
             "--kv-dtype" => cache = format.cache(Some(&value()?))?,
             "--host" => host = value()?.parse()?,
             "--port" => port = value()?.parse()?,
@@ -99,8 +101,11 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let draft = cfg.steps != Some(0);
     ensure!(!official || !draft, "official FP8 image contains only the target, use --draft 0");
     // Reject a missing tokenizer or an incompatible CLI before starting a large pack.
-    let loaded = directory.then(|| hf::tokenizer(&dir)).transpose()?;
-    let image = hf::resolve(&input, cache_dir)?;
+    ensure!(!direct || (directory && cache_dir.is_none()),
+            "--direct-safetensors requires HF_DIR without --h8-cache-dir");
+    ensure!(!direct || dir_resume.is_none(), "session restart requires a packed weight image");
+    let loaded = (directory && !direct).then(|| hf::tokenizer(&dir)).transpose()?;
+    let image = if direct { input } else { hf::resolve(&input, cache_dir)? };
     let resume = dir_resume
         .zip(key_resume)
         .map(|(dir, key)| (dir, key, image.clone()));

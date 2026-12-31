@@ -322,6 +322,11 @@ impl SafetensorsIndex {
         &self.report
     }
 
+    /// Borrow the same open file used to validate the header, if retained for packing.
+    pub fn shard_file(&self, index: usize) -> Option<&File> {
+        self.shards.get(index)?.1.as_ref()
+    }
+
     pub fn shard_paths(&self) -> &[PathBuf] {
         &self.shard_paths
     }

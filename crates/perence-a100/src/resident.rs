@@ -32,6 +32,10 @@ pub(crate) fn lock_table(data: &[u8]) -> anyhow::Result<()> {
 }
 
 pub(crate) fn overlap<T>(data: &[u8], warm: bool, upload: impl FnOnce() -> T) -> T {
+    overlap_many(&[data], warm, upload)
+}
+
+pub(crate) fn overlap_many<T>(maps: &[&[u8]], warm: bool, upload: impl FnOnce() -> T) -> T {
     const SPAN: usize = 32 << 20;
     let Ok(page) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) else {
         return upload();
@@ -39,21 +43,25 @@ pub(crate) fn overlap<T>(data: &[u8], warm: bool, upload: impl FnOnce() -> T) ->
     if !page.is_power_of_two() || page > SPAN {
         return upload();
     }
-    let skip = data.as_ptr().align_offset(page).min(data.len());
-    if warm && skip != 0 {
-        std::hint::black_box(data[0]);
+    let mut blocks = Vec::new();
+    for data in maps {
+        let skip = data.as_ptr().align_offset(page).min(data.len());
+        if warm && skip != 0 {
+            std::hint::black_box(data[0]);
+        }
+        blocks.extend(data[skip..].chunks(SPAN));
     }
-    let data = &data[skip..];
     let workers = thread::available_parallelism()
         .map_or(0, |n| n.get().saturating_sub(14))
         .clamp(usize::from(warm), if warm { 4 } else { 10 })
-        .min(data.len().div_ceil(SPAN));
+        .min(blocks.len());
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         for lane in 0..workers {
             let done = &done;
+            let blocks = &blocks;
             let prepare = move || {
-                for block in data.chunks(SPAN).skip(lane).step_by(workers) {
+                for &block in blocks.iter().skip(lane).step_by(workers) {
                     if !warm && done.load(Ordering::Relaxed) {
                         break;
                     }
@@ -126,6 +134,16 @@ mod tests {
                 assert!(message.contains(&(page * 2 - 1).to_string()));
             }
         }
+    }
+
+    #[test]
+    fn warm_split_tables_visit_unaligned_heads_and_tails() {
+        let a = MmapMut::map_anon(8193).unwrap().make_read_only().unwrap();
+        let b = MmapMut::map_anon(12289).unwrap().make_read_only().unwrap();
+        let result = super::overlap_many(&[&a[11..], &b[17..]], true, || 42);
+        assert_eq!(result, 42);
+        assert!(super::resident(&a));
+        assert!(super::resident(&b));
     }
 
     #[test]
