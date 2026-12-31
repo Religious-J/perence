@@ -1111,3 +1111,6 @@ async fn visual_identity_distinguishes_order_and_honors_bypass() {
     assert_ne!(keys[0], keys[1]);
     assert_eq!(keys[0], keys[3]);
 }
+
+#[path = "http/observations.rs"]
+mod observations;

@@ -1,3 +1,4 @@
+use crate::metrics::{Operation, Outcome};
 use crate::weights::Format;
 use std::time::Duration;
 
@@ -208,12 +209,16 @@ pub fn router_for(
         max_seq_len,
         max_concurrent_slots,
         local_cache: bind.is_loopback(),
+        metrics: Arc::default(),
         fence: Default::default(),
         masks: Default::default(),
     });
     Router::new()
         .route("/health",get(health))
         .route("/ping",get(health))
+        .route("/livez",get(health))
+        .route("/readyz",get(health))
+        .route("/metrics",get(metrics))
         .route("/v1/models",get(async|State(s):State<Arc<Server>>|Json(json!({"object":"list","data":[{"id":s.model,"object":"model","owned_by":"perence"}]}))))
         .route("/v1/chat/completions",post(chat))
         .route("/v1/realtime",get(realtime::upgrade))
@@ -226,6 +231,24 @@ pub fn router_for(
             r
         }))
         .with_state(server)
+}
+
+async fn metrics(State(s): State<Arc<Server>>) -> Response {
+    let capacity = s.tx.max_capacity();
+    let output = s.metrics.render(
+        !s.tx.is_closed(),
+        s.max_concurrent_slots,
+        capacity,
+        capacity - s.tx.capacity(),
+    );
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        output,
+    )
+        .into_response()
 }
 
 async fn health(State(s): State<Arc<Server>>) -> Response {
@@ -264,7 +287,14 @@ async fn prewarm(State(s): State<Arc<Server>>, headers: HeaderMap, body: Bytes) 
 }
 
 async fn dispatch(s: Arc<Server>, headers: HeaderMap, body: Bytes, action: Action) -> Response {
+    let op = if action == Action::Prewarm {
+        Operation::Prewarm
+    } else {
+        Operation::Chat
+    };
+    let request = s.metrics.begin(op);
     let Ok(permit) = s.tx.reserve().await else {
+        request.finish(Outcome::Unavailable);
         return unavailable();
     };
     let state = s.clone();
@@ -278,8 +308,12 @@ async fn dispatch(s: Arc<Server>, headers: HeaderMap, body: Bytes, action: Actio
     .await
     {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return fail(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => {
+            request.finish(Outcome::Invalid);
+            return fail(StatusCode::BAD_REQUEST, e);
+        }
         Err(_) => {
+            request.finish(Outcome::Error);
             return fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "prompt preparation failed",
@@ -287,6 +321,7 @@ async fn dispatch(s: Arc<Server>, headers: HeaderMap, body: Bytes, action: Actio
         }
     };
     if action == Action::Prewarm && !prepared.job.cache_write {
+        request.finish(Outcome::Invalid);
         return fail(StatusCode::BAD_REQUEST, "prewarm requires cache writes");
     }
     s.submit(permit, prepared);
@@ -294,17 +329,27 @@ async fn dispatch(s: Arc<Server>, headers: HeaderMap, body: Bytes, action: Actio
         loop {
             match output.rx.recv().await {
                 Some(Event::Done { cached_tokens, .. }) => {
+                    request.finish(Outcome::Success);
                     break Ok(Json(json!({"cached_tokens":cached_tokens})).into_response());
                 }
-                Some(Event::Error(msg)) => break Err(msg),
+                Some(Event::Error(msg)) => {
+                    request.finish(Outcome::Error);
+                    break Err(msg);
+                }
                 Some(_) => {}
-                None => return unavailable(),
+                None => {
+                    request.finish(Outcome::Unavailable);
+                    return unavailable();
+                }
             }
         }
-    } else if output.stream {
-        output.sse().await
     } else {
-        output.complete().await
+        output.request = Some(request);
+        if output.stream {
+            output.sse().await
+        } else {
+            output.complete().await
+        }
     };
     result.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
@@ -314,17 +359,24 @@ async fn delete_run(
     Path(run): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    let request = s.metrics.begin(Operation::Delete);
     let (tx, mut rx) = responses();
     let job = match s.delete_job(&headers, &run, tx) {
         Ok(job) => job,
-        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+        Err(e) => {
+            request.finish(Outcome::Invalid);
+            return fail(StatusCode::BAD_REQUEST, e);
+        }
     };
     if s.enqueue(job).await.is_err() {
+        request.finish(Outcome::Unavailable);
         return unavailable();
     }
-    match rx.recv().await {
-        Some(Event::Done { .. }) => StatusCode::NO_CONTENT.into_response(),
-        Some(Event::Error(msg)) => fail(StatusCode::INTERNAL_SERVER_ERROR, msg),
-        _ => unavailable(),
-    }
+    let (status, response) = match rx.recv().await {
+        Some(Event::Done { .. }) => (Outcome::Success, StatusCode::NO_CONTENT.into_response()),
+        Some(Event::Error(msg)) => (Outcome::Error, fail(StatusCode::INTERNAL_SERVER_ERROR, msg)),
+        _ => (Outcome::Unavailable, unavailable()),
+    };
+    request.finish(status);
+    response
 }

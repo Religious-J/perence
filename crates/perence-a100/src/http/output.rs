@@ -34,6 +34,7 @@ pub(super) fn next_id() -> u64 {
 
 pub(super) struct Generation {
     pub rx: Inbox,
+    pub request: Option<crate::metrics::Request>,
     model: &'static str,
     pub id: String,
     pub stream: bool,
@@ -104,6 +105,7 @@ impl Generation {
         Self {
             model,
             rx,
+            request: None,
             stream,
             include_usage,
             consumer,
@@ -163,7 +165,11 @@ impl Generation {
                 None
             }
             Some(Event::Token(id)) => {
-                self.first.get_or_insert_with(Instant::now);
+                let now = Instant::now();
+                self.first.get_or_insert(now);
+                if let Some(request) = &mut self.request {
+                    request.token(now);
+                }
                 self.tokens += 1;
                 if self.close == Some(id) {
                     self.thinking = false;
@@ -222,7 +228,22 @@ impl Generation {
 
     pub async fn next(&mut self) -> Result<Step, String> {
         let event = self.rx.recv().await;
-        self.parse(event)
+        let result = self.parse(event);
+        if let Err(_)
+        | Ok(Step {
+            finish: Some(_), ..
+        }) = &result
+            && let Some(request) = self.request.take()
+        {
+            match &result {
+                Err(_) => request.finish(crate::metrics::Outcome::Error),
+                Ok(step) if step.finish == Some("cancelled") => {
+                    request.finish(crate::metrics::Outcome::Cancelled)
+                }
+                Ok(_) => request.generated(self.prompt, self.cached, self.tokens, self.stats),
+            }
+        }
+        result
     }
 
     pub async fn complete(mut self) -> Result<Response, String> {

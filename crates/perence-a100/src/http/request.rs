@@ -77,6 +77,7 @@ pub(super) struct Server {
     pub tx: mpsc::Sender<Job>,
     pub max_seq_len: usize,
     pub max_concurrent_slots: usize,
+    pub metrics: Arc<crate::metrics::Metrics>,
     pub local_cache: bool,
     pub fence: RunDeletionFence,
     pub masks: Mutex<Masks>,

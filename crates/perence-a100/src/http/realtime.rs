@@ -18,6 +18,7 @@ use super::{
     output::{Message, next_id},
     request::{Server, retention},
 };
+use crate::metrics::{Operation, Outcome};
 
 type Writer = SplitSink<WebSocket, Frame>;
 type Draft = BoxFuture<'static, Option<usize>>;
@@ -141,16 +142,23 @@ impl Session {
             let count = job.tokens.iter().rposition(|&id| id == end)?;
             job.tokens[count..].zeroize();
             job.tokens.truncate(count);
-            s.submit(s.tx.try_reserve().ok()?, prepared);
+            let permit = s.tx.try_reserve().ok()?;
+            let request = s.metrics.begin(Operation::Prewarm);
+            s.submit(permit, prepared);
             while let Some(ev) = output.rx.recv().await {
                 match ev {
                     Event::Done { cached_tokens, .. } => {
+                        request.finish(Outcome::Success);
                         return Some(count.saturating_sub(cached_tokens));
                     }
-                    Event::Error(_) => break,
+                    Event::Error(_) => {
+                        request.finish(Outcome::Error);
+                        return None;
+                    }
                     _ => {}
                 }
             }
+            request.finish(Outcome::Unavailable);
             None
         }));
     }
@@ -206,14 +214,29 @@ async fn respond(
     body: Value,
     id: &str,
 ) -> Result<Value, String> {
+    let request = s.metrics.begin(Operation::Realtime);
     let state = s.clone();
-    let (job, mut generation) = tokio::task::spawn_blocking(move || {
+    let (job, mut generation) = match tokio::task::spawn_blocking(move || {
         let raw = Zeroizing::new(serde_json::to_vec(&body).map_err(|e| e.to_string())?);
         state.prepare(&headers, &raw, Action::Generate)
     })
     .await
-    .map_err(|e| e.to_string())??;
-    s.enqueue(job).await?;
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(message)) => {
+            request.finish(Outcome::Invalid);
+            return Err(message);
+        }
+        Err(e) => {
+            request.finish(Outcome::Error);
+            return Err(e.to_string());
+        }
+    };
+    if let Err(message) = s.enqueue(job).await {
+        request.finish(Outcome::Unavailable);
+        return Err(message);
+    }
+    generation.request = Some(request);
     let mut result = Message::default();
     loop {
         let step = generation.next().await?;
