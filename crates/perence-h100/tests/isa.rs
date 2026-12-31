@@ -96,11 +96,19 @@ Function : _ZN4hc804normILb1ELb0ELi1ELb0EEEv
 /*01f2*/ PREEXIT ;
 Function : _ZN6hopper12verify_head4E
 /*0230*/ HMMA.16816.F32.BF16 ;
-Function : _ZN6hopper15verify_four_qkvILi3EE
+Function : _ZN6hopper15verify_four_qkvILi3ELb1EE
 /*0240*/ PREEXIT ;
+/*0243*/ LDG.E.NA.LTC128B.128 ;
+/*0244*/ LDG.E.NA.LTC128B.128 ;
+/*0245*/ LDG.E.NA.LTC128B.128 ;
+/*0246*/ LDG.E.NA.LTC128B.128 ;
+/*0247*/ LDG.E.NA.LTC128B.128 ;
+/*0248*/ LDG.E.NA.LTC128B.128 ;
 /*0241*/ ACQBULK ;
+/*0249*/ LDG.E.128.STRONG.SM ;
+/*024a*/ LDG.E.NA.LTC128B.128 ;
 /*0242*/ HMMA.16816.F32.BF16 ;
-Function : _ZN6hopper15verify_four_qkvILi4EE
+Function : _ZN6hopper15verify_four_qkvILi4ELb0EE
 /*0250*/ PREEXIT ;
 /*0251*/ ACQBULK ;
 /*0252*/ HMMA.16816.F32.BF16 ;
@@ -230,6 +238,38 @@ fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+}
+
+#[test]
+fn gdn_streams_three_weight_pairs_before_consuming_hc() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in [
+        "0243", "0244", "0245", "0246", "0247", "0248", "0249", "024a",
+    ] {
+        let changed = CODE
+            .lines()
+            .filter(|s| !s.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    let early = CODE.replace(
+        "/*0241*/ ACQBULK",
+        "LDG.E.128.STRONG.SM ;\n/*0241*/ ACQBULK",
+    );
+    assert!(sm90::verify(&early, REPORT).is_err());
+    for wrong in ["ILi3ELb0E", "ILi4ELb1E"] {
+        let symbol = if wrong.starts_with("ILi3") {
+            "ILi3ELb1E"
+        } else {
+            "ILi4ELb0E"
+        };
+        let bad = CODE.replace(
+            &format!("verify_four_qkv{symbol}"),
+            &format!("verify_four_qkv{wrong}"),
+        );
+        assert!(sm90::verify(&bad, REPORT).is_err());
     }
 }
 

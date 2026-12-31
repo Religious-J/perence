@@ -229,7 +229,7 @@ __global__ __launch_bounds__(256,4) void verify_pipeline_qkv(const BF *x,const B
 // Four tokens leave half of a conventional 8-row MMA unused. Pair two
 // adjacent K stripes on the diagonal of m16n8 instead. Four warps cover
 // all eight stripes without combining them before the ordered reduction.
-template<int Early,bool Head>
+template<int Early,bool Head,bool Stream=false>
 __device__ __forceinline__
 void four_product(const BF *x,const BF *main_w,const BF *side_w,
                   float *out,float *aux,int n,int width) {
@@ -241,9 +241,19 @@ void four_product(const BF *x,const BF *main_w,const BF *side_w,
     auto *a=(side?side_w:main_w)+(col+r)*2048+k;
     auto *b=x+(r%4)*2048+k+(r/4)*32;
     uint4 lo[8],hi[8];
+    // The GDN pairs consume a whole 128-byte line once. Keep L1 for
+    // the four HC input rows reused by every CTA on the same SM.
+    auto weight=[](const BF *p) {
+        if constexpr(Stream) {
+            uint4 v;
+            asm volatile("ld.global.L1::no_allocate.L2::128B.v4.b32 {%0,%1,%2,%3},[%4];"
+                         :"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(p):"memory");
+            return v;
+        } else return __ldcs(reinterpret_cast<const uint4*>(p));
+    };
     auto load=[&](int i) {
-        lo[i]=__ldcs(reinterpret_cast<const uint4*>(a+i*256));
-        hi[i]=__ldcs(reinterpret_cast<const uint4*>(a+i*256+32));
+        lo[i]=weight(a+i*256);
+        hi[i]=weight(a+i*256+32);
     };
     #pragma unroll
     for(int i=0;i<Early;i++) load(i);
@@ -288,11 +298,11 @@ void four_product(const BF *x,const BF *main_w,const BF *side_w,
     (side?aux:out)[col+(t%4)*stride+t/4]=Head?v:float(BF(v));
 }
 
-template<int Early>
+template<int Early,bool Stream>
 __global__ __launch_bounds__(128)
 void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
                      float *out,float *aux,int n,int width) {
-    four_product<Early,false>(x,main_w,side_w,out,aux,n,width);
+    four_product<Early,false,Stream>(x,main_w,side_w,out,aux,n,width);
 }
 
 // Final HC has already finished. Stream all eight fragments and leave
@@ -306,9 +316,9 @@ inline cudaError_t verify_pipeline(cudaStream_t s,const BF *x,const BF *w,const 
                                    float *aux,int m,int n,int width) {
     // Limit the shorter grid to the H20 verifier's known GDN and QSA shapes.
     if(m==4 && n==12288 && width==64)
-        return dependent(s,(n+width)/8,128,0,verify_four_qkv<3>,x,w,side,out,aux,n,width);
+        return dependent(s,(n+width)/8,128,0,verify_four_qkv<3,true>,x,w,side,out,aux,n,width);
     if(m==4 && n==9216 && (width==128 || width==640))
-        return dependent(s,(n+width)/8,128,0,verify_four_qkv<4>,x,w,side,out,aux,n,width);
+        return dependent(s,(n+width)/8,128,0,verify_four_qkv<4,false>,x,w,side,out,aux,n,width);
     return dependent(s,(n+width)/8,256,0,verify_pipeline_qkv,x,w,side,out,aux,m,n,width);
 }
 }

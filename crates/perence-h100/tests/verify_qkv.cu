@@ -34,6 +34,13 @@ static void check_launch(cudaStream_t s,const BF *x,const BF *w,const BF *side,
     cudaKernelNodeParams p{};
     check(cudaGraphKernelNodeGetParams(node,&p));
     check(cudaGraphDestroy(g));
+    if(four) {
+        auto expected=width==64 ? hopper::verify_four_qkv<3,true> : hopper::verify_four_qkv<4,false>;
+        if(p.func!=reinterpret_cast<void*>(expected)) {
+            std::fprintf(stderr,"unexpected QKV weight policy for n=%d width=%d\n",n,width);
+            std::exit(6);
+        }
+    }
     if(p.gridDim.x!=unsigned((n+width)/8) || p.blockDim.x!=(four?128u:256u)) {
         std::fprintf(stderr,"m=%d n=%d width=%d grid=%u threads=%u\n",m,n,width,p.gridDim.x,p.blockDim.x);
         std::exit(5);
