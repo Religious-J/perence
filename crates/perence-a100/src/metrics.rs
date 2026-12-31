@@ -17,7 +17,7 @@ mod sockets;
 mod transport;
 pub(crate) use progress::Progress;
 pub(crate) use sockets::Sockets;
-pub(crate) use transport::BodyLease;
+pub(crate) use transport::{BodyLease, HttpLease};
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
 const OUTCOMES: [&str; 7] = [

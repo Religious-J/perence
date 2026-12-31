@@ -27,16 +27,16 @@ pub(super) struct WriteGuard<T> {
     stream: T,
     timeout: Duration,
     pending: Option<Pin<Box<Sleep>>>,
-    metrics: Arc<Metrics>,
+    lease: crate::metrics::HttpLease,
 }
 
 impl<T> WriteGuard<T> {
-    pub(super) fn new(stream: T, timeout: Duration, metrics: Arc<Metrics>) -> Self {
+    pub(super) fn new(stream: T, timeout: Duration, lease: crate::metrics::HttpLease) -> Self {
         Self {
             stream,
             timeout,
             pending: None,
-            metrics,
+            lease,
         }
     }
 
@@ -56,7 +56,7 @@ impl<T> WriteGuard<T> {
             return Poll::Pending;
         }
         self.pending = None;
-        self.metrics.transport.blocked();
+        self.lease.blocked();
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
@@ -127,8 +127,9 @@ pub(super) async fn serve(
         let service = TowerToHyperService::new(router.clone());
         let state = tracker.clone();
         clients.spawn(async move {
-            let _lease = lease;
-            let io = TokioIo::new(WriteGuard::new(stream, limits.write_idle, state.clone()));
+            // Keep the lease with the socket, including after Hyper hands
+            // the upgraded stream off to a realtime task.
+            let io = TokioIo::new(WriteGuard::new(stream, limits.write_idle, lease));
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(limits.headers)

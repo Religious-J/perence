@@ -109,7 +109,11 @@ async fn cap_partial_headers_then_release_and_allow_slow_generation() {
 async fn blocked_writes_have_an_idle_deadline_and_reset_after_progress() {
     let (stream, mut reader) = tokio::io::duplex(3);
     let tracker = Arc::new(Metrics::default());
-    let mut writer = transport::WriteGuard::new(stream, Duration::from_millis(75), tracker.clone());
+    let mut writer = transport::WriteGuard::new(
+        stream,
+        Duration::from_millis(75),
+        tracker.open_http(1).unwrap(),
+    );
     writer.write_all(b"123").await.unwrap();
     assert!(
         timeout(Duration::from_millis(12), writer.write_all(b"4"))
@@ -130,4 +134,45 @@ async fn blocked_writes_have_an_idle_deadline_and_reset_after_progress() {
         .unwrap_err();
     assert_eq!(result.kind(), std::io::ErrorKind::TimedOut);
     observe(&tracker, "perence_http_write_timeouts_total 1").await;
+}
+
+#[tokio::test]
+async fn upgraded_websocket_still_counts_against_the_fd_budget() {
+    use axum::extract::WebSocketUpgrade;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tracker = Arc::new(Metrics::default());
+    let limits = Limits::new(20, 1000)
+        .unwrap()
+        .with_http(1, 1000, 1000)
+        .unwrap();
+    let router = Router::new().route(
+        "/",
+        get(async |ws: WebSocketUpgrade| {
+            ws.on_upgrade(async |mut socket| {
+                let _ = socket.recv().await;
+            })
+        }),
+    );
+    let task = tokio::spawn(transport::serve(listener, router, tracker.clone(), limits));
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let mut excess = TcpStream::connect(addr).await.unwrap();
+    let mut data = Vec::new();
+    let eof = timeout(Duration::from_millis(300), excess.read_to_end(&mut data)).await;
+    assert!(
+        matches!(eof, Ok(Ok(0) | Err(_))),
+        "a WebSocket upgrade released its transport lease"
+    );
+    observe(&tracker, "perence_http_rejections_total 1").await;
+    observe(&tracker, "perence_http_connections 1").await;
+    ws.close(None).await.unwrap();
+    observe(&tracker, "perence_http_connections 0").await;
+    tracker.begin_drain();
+    timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

@@ -1,5 +1,5 @@
-//! Transport leases start with accept and end when HTTP closes or upgrades.
-//! WebSocket upgrades have an independent session lease.
+//! One transport lease per accepted connection, up to descriptor close.
+//! A WebSocket keeps the lease and also needs a realtime session slot.
 use super::{Metrics, counter, gauge};
 use std::sync::{
     Arc,
@@ -60,10 +60,13 @@ impl Metrics {
     }
 }
 
-impl Transport {
+impl HttpLease {
     pub(crate) fn blocked(&self) {
-        self.stalled.fetch_add(1, Relaxed);
+        self.0.transport.stalled.fetch_add(1, Relaxed);
     }
+}
+
+impl Transport {
     pub(crate) fn header_timeout(&self) {
         self.expired.fetch_add(1, Relaxed);
     }
@@ -96,13 +99,13 @@ impl Transport {
         gauge(
             t,
             "http_connections",
-            "HTTP connections including keep-alive, excluding upgraded sockets.",
+            "Open HTTP transports including keep-alive and upgraded sockets.",
             self.active.load(Relaxed),
         );
         gauge(
             t,
             "max_http_connections",
-            "HTTP connection limit before upgrades.",
+            "Total HTTP transport limit including upgraded sockets.",
             limit as u64,
         );
         for (name, help, value) in [
