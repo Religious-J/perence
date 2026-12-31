@@ -156,8 +156,8 @@ __global__ void overlap_delta(const float *raw,const float *x,const BF *norm,BF 
     reinterpret_cast<uint2*>(packed)[row*1024+t]={
         hc80::pair(f.x*w.x*z.x,f.y*w.y*z.y),hc80::pair(f.z*w.z*z.z,f.w*w.w*z.w)};
 }
-inline cudaError_t linked_pack(cudaStream_t s,const float *raw,const float *x,const BF *norm,BF *packed) {
-    return dependent(s,dim3(8,4),128,0,overlap_delta,raw,x,norm,packed);
+inline cudaError_t linked_pack(cudaStream_t s,const float *raw,const float *x,const BF *norm,BF *packed,int rows=4) {
+    return dependent(s,dim3(8,rows),128,0,overlap_delta,raw,x,norm,packed);
 }
 
 // The hyper-connection produces x and uses the output buffer as scratch.

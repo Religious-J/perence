@@ -320,8 +320,8 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
 
 #ifdef PERENCE_HOPPER
 inline cudaError_t linked_out_norm(cudaStream_t s,float *res,const BF *w,float *aux,
-                                   BF *packed,const float *parts,const float *inj) {
-    return hopper::dependent(s,dim3(4,4),512,0,norm<true,false,0,false,true,false,false,true>,
+                                   BF *packed,const float *parts,const float *inj,int rows=4) {
+    return hopper::dependent(s,dim3(4,rows),512,0,norm<true,false,0,false,true,false,false,true>,
                              res,w,aux,packed,parts,inj,q4::experts::Reduction{});
 }
 #endif

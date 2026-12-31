@@ -455,8 +455,8 @@ struct Engine:Device {
     // of each 4096-wide weight row. Keep their FP32 results in mid so
     // the following residual norm can reduce them before BF16 rounding.
     void out_parts(const BF *w,int m=1,bool linked=false) {
-        if(linked && m==4 && h20.split) {
-            check(hopper::project_out4(stream,bf_input,w,mid));
+        if(linked && m>=1 && m<=4 && h20.split) {
+            check(hopper::project_out4(stream,bf_input,w,mid,m));
             return;
         }
         constexpr int n=2048,k=2048;
@@ -492,15 +492,16 @@ struct Engine:Device {
         }
 #ifdef PERENCE_HOPPER
         if(packed_out) {
-            if(linked) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input));
+            if(linked) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input,m));
             else hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,bf_input);
             if(h20.split) out_parts(l.out.bf16,m,linked);
             else gemm_bf(bf_input,l.out.bf16,y,m,l.out.n,l.out.k);
             return;
         }
         if(m==1 && l.out.bf16) {
-            hopper::delta_pack<<<8,128,0,stream>>>(mid,buf,l.norm,bf_input);
-            out_parts(l.out.bf16);
+            if(h20.split) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input,1));
+            else hopper::delta_pack<<<8,128,0,stream>>>(mid,buf,l.norm,bf_input);
+            out_parts(l.out.bf16,1,h20.split);
             return;
         }
         if(!l.out.bf16) {
@@ -737,11 +738,11 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
                 if(packed_out && h20.split) out_parts(l.out.bf16,m,pipeline);
                 else if(packed_out) gemm_bf(bf_input,l.out.bf16,y,m,l.out.n,l.out.k);
-                else if(m==1 && l.out.bf16) out_parts(l.out.bf16);
+                else if(m==1 && l.out.bf16) out_parts(l.out.bf16,1,h20.split);
                 else
 #endif
                 linear(gated,l.out,y,m);
-            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && m==4 && (packed_out || !l.qkv.bf16));
+            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && (packed_out || !l.qkv.bf16));
             int *row_ready=nullptr;
 #ifdef PERENCE_HOPPER
             if(h20.row && (m==1 || m==4) && !l.gu.block128 && !l.shared_gu.bf16 &&
@@ -750,8 +751,8 @@ struct Engine:Device {
             // Reduce the output projection and round once at its only consumer.
             if(packed_out) {
                 auto &h=l.mlp;
-                if(m==4 && pipeline && h20.split)
-                    check(hc80::linked_out_norm(stream,res,h.norm,aux,bf_input,mid,inj));
+                if(pipeline && h20.split)
+                    check(hc80::linked_out_norm(stream,res,h.norm,aux,bf_input,mid,inj,m));
                 else if(h20.split)
                     hc80::norm<true,false,0,false,true><<<dim3(4,m),512,0,stream>>>(
                         res,h.norm,aux,bf_input,mid,inj);
@@ -765,7 +766,8 @@ struct Engine:Device {
                 } else hc80::apply<false>(stream,h.down,h.up,h.inject,aux,buf,inj,x,m,bf_input);
             } else if(m==1 && l.out.bf16) {
                 auto &h=l.mlp;
-                hc80::norm<true,false,0,false,true><<<4,512,0,stream>>>(res,h.norm,aux,bf_input,mid,inj);
+                if(h20.split) check(hc80::linked_out_norm(stream,res,h.norm,aux,bf_input,mid,inj,1));
+                else hc80::norm<true,false,0,false,true><<<4,512,0,stream>>>(res,h.norm,aux,bf_input,mid,inj);
                 auto *ready=l.shared_gu.bf16 && l.gu.block128 && shared_schedule.mode==hopper::Schedule::Down
                     ? &hopper::experts::layout(workspace,1,true).tiles[0].x : nullptr;
                 hc80::single(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
