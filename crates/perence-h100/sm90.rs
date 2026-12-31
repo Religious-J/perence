@@ -53,12 +53,12 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         ),
         ("hc804normILb1ELb0ELi1E", "PREEXIT", &[][..]),
         (
-            "hopper15verify_four_qkvILi3ELb1E",
+            "hopper15verify_four_qkvILi3EE",
             "HMMA.16816.F32.BF16",
             ["PREEXIT", "ACQBULK"].as_slice(),
         ),
         (
-            "hopper15verify_four_qkvILi4ELb0E",
+            "hopper15verify_four_qkvILi4EE",
             "HMMA.16816.F32.BF16",
             ["PREEXIT", "ACQBULK"].as_slice(),
         ),
@@ -154,19 +154,33 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     }) {
         return Err("expected separate HC pair weight and input loads".into());
     }
-    // Three paired GDN weight reads may run early. HC activations must wait.
+    // Only immutable BF16 weights can be staged before the HC dependency.
+    for (symbol, early) in [
+        ("hopper15verify_four_qkvILi3EE", 6),
+        ("hopper15verify_four_qkvILi4EE", 8),
+    ] {
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    before.matches("LDG.E.NA.LTC128B.128").count() == early
+                        && !before.contains("LDG.E.128.STRONG.SM")
+                        && after.contains("LDG.E.128.STRONG.SM")
+                        && after.contains("LDG.E.NA.LTC128B.128")
+                })
+        }) {
+            return Err(format!(
+                "expected streaming BF16 weights and ordered HC loads in {symbol}"
+            ));
+        }
+    }
     if !code.split("Function :").skip(1).any(|f| {
         f.lines()
             .next()
-            .is_some_and(|n| n.contains("hopper15verify_four_qkvILi3ELb1E"))
-            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
-                before.matches("LDG.E.NA.LTC128B.128").count() == 6
-                    && !before.contains("LDG.E.128.STRONG.SM")
-                    && after.contains("LDG.E.128.STRONG.SM")
-                    && after.contains("LDG.E.NA.LTC128B.128")
-            })
+            .is_some_and(|n| n.contains("hopper12verify_head4E"))
+            && f.matches("LDG.E.NA.LTC128B.128").count() == 16
+            && f.contains("LDG.E.128.STRONG.SM")
     }) {
-        return Err("expected separate GDN streaming weight and HC loads".into());
+        return Err("expected streaming BF16 LM head and coherent input reads".into());
     }
     // QSA may stage V or read the gate in parallel with its predecessor,
     // but scores and partition outputs are not valid until the PDL wait.

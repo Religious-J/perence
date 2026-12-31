@@ -20,6 +20,19 @@ static void exact(const char *name,const Buffer<float> &ref,const Buffer<float> 
     }
 }
 
+// Each load by eight consecutive lanes must address one aligned 128 B
+// line. Across all four warps the two loads cover all eight output columns.
+template<bool Head> static void weight_lines() {
+    bool seen[8*2048/8]={};
+    for(int i=0;i<8;i++) for(int t=0;t<128;t++) for(int half=0;half<2;half++) {
+        int k=hopper::four_weight<Head>(t,half)+i*256;
+        int line=hopper::four_weight<Head>(t&~7,half)+i*256;
+        if(line%64 || k!=line+t%8*8 || k<0 || k>=8*2048 || seen[k/8])std::exit(7);
+        seen[k/8]=true;
+    }
+    for(bool b:seen) if(!b)std::exit(8);
+}
+
 static void check_launch(cudaStream_t s,const BF *x,const BF *w,const BF *side,
                          float *out,float *aux,int m,int n,int width,bool four) {
     cudaGraph_t g;
@@ -35,7 +48,7 @@ static void check_launch(cudaStream_t s,const BF *x,const BF *w,const BF *side,
     check(cudaGraphKernelNodeGetParams(node,&p));
     check(cudaGraphDestroy(g));
     if(four) {
-        auto expected=width==64 ? hopper::verify_four_qkv<3,true> : hopper::verify_four_qkv<4,false>;
+        auto expected=width==64 ? hopper::verify_four_qkv<3> : hopper::verify_four_qkv<4>;
         if(p.func!=reinterpret_cast<void*>(expected)) {
             std::fprintf(stderr,"unexpected QKV weight policy for n=%d width=%d\n",n,width);
             std::exit(6);
@@ -49,6 +62,7 @@ static void check_launch(cudaStream_t s,const BF *x,const BF *w,const BF *side,
 
 int main() {
     constexpr int k=2048;
+    weight_lines<true>();weight_lines<false>();
     Device d;
     Buffer<BF> w(12288*k),side(640*k);
     for(size_t i=0;i<w.n;i++) w[i]=BF(sample(7*i+3));

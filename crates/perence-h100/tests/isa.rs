@@ -96,7 +96,24 @@ Function : _ZN4hc804normILb1ELb0ELi1ELb0EEEv
 /*01f2*/ PREEXIT ;
 Function : _ZN6hopper12verify_head4E
 /*0230*/ HMMA.16816.F32.BF16 ;
-Function : _ZN6hopper15verify_four_qkvILi3ELb1EE
+/*0300*/ LDG.E.NA.LTC128B.128 ;
+/*0301*/ LDG.E.NA.LTC128B.128 ;
+/*0302*/ LDG.E.NA.LTC128B.128 ;
+/*0303*/ LDG.E.NA.LTC128B.128 ;
+/*0304*/ LDG.E.NA.LTC128B.128 ;
+/*0305*/ LDG.E.NA.LTC128B.128 ;
+/*0306*/ LDG.E.NA.LTC128B.128 ;
+/*0307*/ LDG.E.NA.LTC128B.128 ;
+/*0308*/ LDG.E.NA.LTC128B.128 ;
+/*0309*/ LDG.E.NA.LTC128B.128 ;
+/*030a*/ LDG.E.NA.LTC128B.128 ;
+/*030b*/ LDG.E.NA.LTC128B.128 ;
+/*030c*/ LDG.E.NA.LTC128B.128 ;
+/*030d*/ LDG.E.NA.LTC128B.128 ;
+/*030e*/ LDG.E.NA.LTC128B.128 ;
+/*030f*/ LDG.E.NA.LTC128B.128 ;
+/*0310*/ LDG.E.128.STRONG.SM ;
+Function : _ZN6hopper15verify_four_qkvILi3EE
 /*0240*/ PREEXIT ;
 /*0243*/ LDG.E.NA.LTC128B.128 ;
 /*0244*/ LDG.E.NA.LTC128B.128 ;
@@ -108,9 +125,19 @@ Function : _ZN6hopper15verify_four_qkvILi3ELb1EE
 /*0249*/ LDG.E.128.STRONG.SM ;
 /*024a*/ LDG.E.NA.LTC128B.128 ;
 /*0242*/ HMMA.16816.F32.BF16 ;
-Function : _ZN6hopper15verify_four_qkvILi4ELb0EE
+Function : _ZN6hopper15verify_four_qkvILi4EE
 /*0250*/ PREEXIT ;
+/*0320*/ LDG.E.NA.LTC128B.128 ;
+/*0321*/ LDG.E.NA.LTC128B.128 ;
+/*0322*/ LDG.E.NA.LTC128B.128 ;
+/*0323*/ LDG.E.NA.LTC128B.128 ;
+/*0324*/ LDG.E.NA.LTC128B.128 ;
+/*0325*/ LDG.E.NA.LTC128B.128 ;
+/*0326*/ LDG.E.NA.LTC128B.128 ;
+/*0327*/ LDG.E.NA.LTC128B.128 ;
 /*0251*/ ACQBULK ;
+/*0328*/ LDG.E.128.STRONG.SM ;
+/*0329*/ LDG.E.NA.LTC128B.128 ;
 /*0252*/ HMMA.16816.F32.BF16 ;
 Function : _ZN12verification6singleILi30ELb1EEEv
 /*0253*/ LDG.E.EF.128 R16 ;
@@ -259,18 +286,29 @@ fn gdn_streams_three_weight_pairs_before_consuming_hc() {
         "LDG.E.128.STRONG.SM ;\n/*0241*/ ACQBULK",
     );
     assert!(sm90::verify(&early, REPORT).is_err());
-    for wrong in ["ILi3ELb0E", "ILi4ELb1E"] {
-        let symbol = if wrong.starts_with("ILi3") {
-            "ILi3ELb1E"
-        } else {
-            "ILi4ELb0E"
-        };
-        let bad = CODE.replace(
-            &format!("verify_four_qkv{symbol}"),
-            &format!("verify_four_qkv{wrong}"),
-        );
+    for key in ["ILi3EE", "ILi4EE"] {
+        let bad = CODE.replace(&format!("verify_four_qkv{key}"), "verify_four_qkvILi2EE");
         assert!(sm90::verify(&bad, REPORT).is_err());
     }
+}
+
+#[test]
+fn qsa_and_lm_head_stream_weight_lines_and_keep_coherent_activation_reads() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for offset in (0x300..=0x310).chain(0x320..=0x329) {
+        let marker = format!("/*{offset:04x}*/");
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(&marker))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{marker}");
+    }
+    let early = CODE.replace(
+        "/*0251*/ ACQBULK",
+        "LDG.E.128.STRONG.SM ;\n/*0251*/ ACQBULK",
+    );
+    assert!(sm90::verify(&early, REPORT).is_err());
 }
 
 #[test]
