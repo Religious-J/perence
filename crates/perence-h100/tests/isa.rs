@@ -90,7 +90,7 @@ Function : _ZN6hopper7experts7groupedILb0ELi16EEE
 /*01b5*/ ACQBULK ;
 Function : _ZN4hc804normILb0ELb0ELi0ELb0EEEv
 /*01f0*/ PREEXIT ;
-Function : _ZN4hc804normILb1ELb0ELi0ELb0EEEv
+Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb0ELb0ELb0ELb0EEEv
 /*01f1*/ PREEXIT ;
 Function : _ZN4hc804normILb1ELb0ELi1ELb0EEEv
 /*01f2*/ PREEXIT ;
@@ -109,6 +109,13 @@ Function : _ZN6hopper11verify_out4E
 /*0261*/ ACQBULK ;
 /*0262*/ LDGSTS.E.BYPASS.128 ;
 /*0263*/ HGMMA.64x8x16.F32.BF16 ;
+/*0264*/ PREEXIT ;
+Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1EEEv
+/*0270*/ PREEXIT ;
+/*0271*/ LDG.E.128 R4 ;
+/*0272*/ ACQBULK ;
+/*0273*/ LDG.E.128.STRONG.SM R8 ;
+/*0274*/ LDG.E.128.STRONG.SM R12 ;
 Function : _ZN4hc8010verify_up4E
 /*0280*/ PREEXIT ;
 /*0281*/ ACQBULK ;
@@ -134,6 +141,32 @@ const REPORT: &str = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill l
 fn four_row_head_keeps_bf16_weights_and_fp32_accumulation() {
     let no_head = CODE.replace("/*0230*/ HMMA.16816.F32.BF16", "/*0230*/ FFMA");
     assert!(sm90::verify(&no_head, REPORT).is_err());
+}
+
+#[test]
+fn output_chain_reads_both_fp32_parts_only_after_the_wait() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in ["0264", "0270", "0272", "0273", "0274"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    // A plain const vector read used to move above the dependency.
+    let early = CODE.replace(
+        "ACQBULK ;\n/*0273*/ LDG.E.128.STRONG.SM R8 ;",
+        "LDG.E.128.CONSTANT R8 ;\n/*0273*/ ACQBULK ;",
+    );
+    assert!(sm90::verify(&early, REPORT).is_err());
+    let stale = CODE.replace("LDG.E.128.STRONG.SM R12", "LDG.E.128.CONSTANT R12");
+    assert!(sm90::verify(&stale, REPORT).is_err());
+    let signal = CODE.replace("/*0264*/ PREEXIT ;", "").replace(
+        "/*0261*/ ACQBULK ;",
+        "/*0264*/ PREEXIT ;\n/*0261*/ ACQBULK ;",
+    );
+    assert!(sm90::verify(&signal, REPORT).is_err());
 }
 
 #[test]

@@ -49,6 +49,9 @@ void verify_out4(const BF *x,const BF *w,float *y) {
     asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
     #pragma unroll 4
     for(int i=0;i<16;i++) {
+        // During the last four panels HC can fetch the independent
+        // residual and gate. It waits for both halves before reading y.
+        if(i==12) cudaTriggerProgrammaticLaunchCompletion();
         asm volatile("cp.async.wait_group %0;"::"n"(lookahead-1):"memory");
         __syncthreads();
         if(i+lookahead<16) {

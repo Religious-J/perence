@@ -46,7 +46,11 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         ("hc8010side_quantILb1ELi1E", "PREEXIT", &[][..]),
         ("hc8010side_quantILb1ELi2E", "PREEXIT", &[][..]),
         ("hc804normILb0ELb0ELi0E", "PREEXIT", &[][..]),
-        ("hc804normILb1ELb0ELi0E", "PREEXIT", &[][..]),
+        (
+            "hc804normILb1ELb0ELi0ELb0ELb0ELb0ELb0ELb0E",
+            "PREEXIT",
+            &[][..],
+        ),
         ("hc804normILb1ELb0ELi1E", "PREEXIT", &[][..]),
         (
             "hopper15verify_four_qkvILi3E",
@@ -118,6 +122,7 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         "hc804joinE",
         "hopper9quant_vecILi1ELb1E",
         "hopper7experts7verify47gate_upE",
+        "hopper11verify_out4E",
     ] {
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(symbol))
@@ -129,6 +134,19 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
                 "expected wait before issuing next projection in {symbol}"
             ));
         }
+    }
+    // The compiler can hoist ordinary const loads across a PDL wait.
+    // Both FP32 halves must use ordered reads in the linked HC consumer.
+    let consumer = "hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1E";
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines().next().is_some_and(|n| n.contains(consumer))
+            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                before.contains("PREEXIT")
+                    && !before.contains("LDG.E.128.CONSTANT")
+                    && after.matches("LDG.E.128.STRONG.SM").count() == 2
+            })
+    }) {
+        return Err("expected both output partials after the HC dependency".into());
     }
     let slices = [8, 16, 32, 48, 64]
         .into_iter()

@@ -101,10 +101,13 @@ int main() {
             hopper::delta_pack_rows<<<dim3(8,4),128,0,d.stream>>>(raw.p,qkv.p,norm.p,x.p);
             d.bf_input=x.p;d.mid=original.p;
             d.out_parts(w.p,4);
+            hc80::norm<true,false,0,false,true><<<dim3(4,4),512,0,d.stream>>>(
+                a.p,norm.p,y.p,bf.p,original.p,inj.p);
             check(cudaMemcpyAsync(part.p,raw.p,raw.n*sizeof(float),cudaMemcpyDeviceToDevice,d.stream));
             check(hopper::linked_pack(d.stream,part.p,qkv.p,norm.p,linked.p));
             d.bf_input=linked.p;d.mid=part.p;
             d.out_parts(w.p,4,true);
+            check(hc80::linked_out_norm(d.stream,b.p,norm.p,z.p,test.p,part.p,inj.p));
         };
         check(cudaStreamBeginCapture(d.stream,cudaStreamCaptureModeThreadLocal));
         chained();
@@ -112,14 +115,18 @@ int main() {
         for(int seed=0;seed<10;++seed) {
             for(size_t i=0;i<qkv.n;i++) qkv[i]=sample(i+73*seed);
             for(size_t i=0;i<raw.n;i++) raw[i]=sample(17*i+103*seed);
+            for(size_t i=0;i<inj.n;i++) inj[i]=sample(i+211*seed);
+            for(size_t i=0;i<a.n;i++) a[i]=b[i]=sample(3*i+79*seed);
             if(!seed) chained();
             else check(cudaGraphLaunch(exec,d.stream));
             check(cudaStreamSynchronize(d.stream));
-            if(std::memcmp(x.p,linked.p,x.n*sizeof(BF)) ||
+            if(std::memcmp(a.p,b.p,a.n*sizeof(float)) || std::memcmp(y.p,z.p,y.n*sizeof(float)) ||
+               std::memcmp(bf.p,test.p,bf.n*sizeof(BF)) || std::memcmp(x.p,linked.p,x.n*sizeof(BF)) ||
                std::memcmp(original.p,part.p,part.n*sizeof(float))) {
                 std::fprintf(stderr,"FAIL linked producer/consumer seed=%d\n",seed);return 7;
             }
         }
         check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(g));
+        std::printf("PASS linked GDN pack, projection and HC norm, eager + 9 replays\n");
     }
 }

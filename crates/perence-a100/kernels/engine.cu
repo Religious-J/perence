@@ -685,7 +685,9 @@ struct Engine:Device {
             // Reduce the output projection and round once at its only consumer.
             if(packed_out) {
                 auto &h=l.mlp;
-                if(h20.split)
+                if(m==4 && pipeline && h20.split)
+                    check(hc80::linked_out_norm(stream,res,h.norm,aux,bf_input,mid,inj));
+                else if(h20.split)
                     hc80::norm<true,false,0,false,true><<<dim3(4,m),512,0,stream>>>(
                         res,h.norm,aux,bf_input,mid,inj);
                 else
