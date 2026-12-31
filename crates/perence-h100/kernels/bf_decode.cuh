@@ -226,8 +226,75 @@ __global__ __launch_bounds__(256,4) void verify_pipeline_qkv(const BF *x,const B
     reinterpret_cast<float2*>(out+row*n+col)[lane%4]={float(BF(d.x)),float(BF(d.y))};
 }
 
+// Four tokens leave half of a conventional 8-row MMA unused. Pair two
+// adjacent K stripes on the diagonal of m16n8 instead. Four warps cover
+// all eight stripes without combining them before the ordered reduction.
+template<int Early>
+__global__ __launch_bounds__(128)
+void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
+                     float *out,float *aux,int n,int width) {
+    cudaTriggerProgrammaticLaunchCompletion();
+    int t=threadIdx.x,warp=t/32,lane=t%32,r=lane/4,col=blockIdx.x*8;
+    bool side=col<width;
+    if(!side) col-=width;
+    int k=warp*64+(lane%4)*8;
+    auto *a=(side?side_w:main_w)+(col+r)*2048+k;
+    auto *b=x+(r%4)*2048+k+(r/4)*32;
+    uint4 lo[8],hi[8];
+    auto load=[&](int i) {
+        lo[i]=__ldcs(reinterpret_cast<const uint4*>(a+i*256));
+        hi[i]=__ldcs(reinterpret_cast<const uint4*>(a+i*256+32));
+    };
+    #pragma unroll
+    for(int i=0;i<Early;i++) load(i);
+    cudaGridDependencySynchronize();
+    float4 d[2]{};
+    auto dot=[&](int j,int p) {
+        auto v=read_activation(b+j*256);
+        if(j>=Early) load(j);
+        auto l=lo[j],h=hi[j];
+        hc80::mma(d[p],{l.x,h.x,l.y,h.y},v.x,v.y);
+        hc80::mma(d[p],{l.z,h.z,l.w,h.w},v.z,v.w);
+    };
+    if(side) {
+        #pragma unroll
+        for(int j=0;j<8;j++) dot(j,j%2);
+    } else {
+        #pragma unroll
+        for(int j=0;j<8;j++) dot(j,0);
+    }
+
+    // Each lane writes exactly one diagonal pair. The side matrix uses
+    // alternating groups of eight stripes at stride 512, not stride 256.
+    __shared__ float partial[16][32];
+    auto put=[&](int j) {
+        auto v=d[j];
+        int high=(lane%4)/2,p=2*warp+high+8*j,idx=r*4+2*(lane%2);
+        partial[p][idx]=high?v.z:v.x;
+        partial[p][idx+1]=high?v.w:v.y;
+    };
+    put(0);
+    if(side) put(1);
+    __syncthreads();
+    if(t>=32) return;
+    float v=partial[0][t];
+    #pragma unroll
+    for(int i=1;i<8;i++) v+=partial[i][t];
+    if(side) {
+        #pragma unroll 2
+        for(int i=8;i<16;i++) v+=partial[i][t];
+    }
+    int stride=side?width:n;
+    (side?aux:out)[col+(t%4)*stride+t/4]=float(BF(v));
+}
+
 inline cudaError_t verify_pipeline(cudaStream_t s,const BF *x,const BF *w,const BF *side,float *out,
                                    float *aux,int m,int n,int width) {
+    // Limit the shorter grid to the H20 verifier's known GDN and QSA shapes.
+    if(m==4 && n==12288 && width==64)
+        return dependent(s,(n+width)/8,128,0,verify_four_qkv<3>,x,w,side,out,aux,n,width);
+    if(m==4 && n==9216 && (width==128 || width==640))
+        return dependent(s,(n+width)/8,128,0,verify_four_qkv<4>,x,w,side,out,aux,n,width);
     return dependent(s,(n+width)/8,256,0,verify_pipeline_qkv,x,w,side,out,aux,m,n,width);
 }
 }

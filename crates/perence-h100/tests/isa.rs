@@ -94,6 +94,14 @@ Function : _ZN4hc804normILb1ELb0ELi0ELb0EEEv
 /*01f1*/ PREEXIT ;
 Function : _ZN4hc804normILb1ELb0ELi1ELb0EEEv
 /*01f2*/ PREEXIT ;
+Function : _ZN6hopper15verify_four_qkvILi3EE
+/*0240*/ PREEXIT ;
+/*0241*/ ACQBULK ;
+/*0242*/ HMMA.16816.F32.BF16 ;
+Function : _ZN6hopper15verify_four_qkvILi4EE
+/*0250*/ PREEXIT ;
+/*0251*/ ACQBULK ;
+/*0252*/ HMMA.16816.F32.BF16 ;
 Function : _ZN6hopper11verify_out4E
 /*0260*/ LDGSTS.E.BYPASS.128 ;
 /*0261*/ ACQBULK ;
@@ -133,8 +141,10 @@ fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {
 }
 
 #[test]
-fn four_row_links_keep_bf16_products_and_programmatic_launch() {
-    for label in ["0280", "0281", "0282"] {
+fn four_row_links_and_qkv_keep_bf16_products_and_programmatic_launch() {
+    for label in [
+        "0240", "0241", "0242", "0250", "0251", "0252", "0280", "0281", "0282",
+    ] {
         let changed = CODE
             .lines()
             .filter(|line| !line.contains(label))
