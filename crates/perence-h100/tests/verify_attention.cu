@@ -23,6 +23,7 @@ template<class T> bool exact(const T *a,const T *b,size_t n,const char *which){
 }
 // Compare all persisted KV/index state and the input to the BF16 output
 // projection. The optimized path stores the two BF16 query parts once.
+template<class Out>
 static void projection_chain(cudaStream_t s) {
     constexpr int raw_size=Pages*256*raw_width,key_size=Pages*256*32;
     Buffer<int> pages(4096);
@@ -31,7 +32,7 @@ static void projection_chain(cudaStream_t s) {
     Buffer<BF> qn(256),kn(256),ikn(128),cache(Stride),test(Stride);
     Buffer<BF> raw(raw_size),other_raw(raw_size),keys(key_size),other_keys(key_size);
     Buffer<float> a(Words+256),b(Words+256);
-    Buffer<BF> ref(4*4096+32),got(4*4096+32);
+    Buffer<Out> ref(4*4096+32),got(4*4096+32);
     for(int i=0;i<Pages;i++)pages[i]=(i*7+4)%Pages;
     for(int i=0;i<256;i++){qn[i]=BF(sample(i+5));kn[i]=BF(sample(i+7));}
     for(int i=0;i<128;i++)ikn[i]=BF(sample(i+103));
@@ -83,7 +84,8 @@ int main(int argc,char**){
         if(sparse80::window_key(i,true)==sparse80::window_key(i+1,false))return 8;
     }
     cudaStream_t s;check_cuda(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
-    projection_chain(s);
+    projection_chain<BF>(s);
+    projection_chain<float>(s);
     Buffer<Row> rows(Max);
     Buffer<int> pages(Slots*4096),top(Max*512);
     Buffer<float> qkv(Max*9216),query(Max*4096),a(Words+256),b(Words+256);
@@ -93,6 +95,9 @@ int main(int argc,char**){
     for(size_t i=0;i<query.n;i++)query[i]=sample(i+633)*3.f;
     for(int j=0;j<Slots;++j)for(int i=0;i<Pages;++i)pages[j*4096+i]=(i*7+4*j)%Pages;
     std::fill_n(top.p,top.n,0);
+    // Row-quantized projection consumes FP32. Comparing just the rounded
+    // BF16 output would miss a change in the dynamic FP8 row scale.
+    Buffer<float> reference(Max*4096+32),actual(Max*4096+32);
     auto run=[&](int m,int mode,int layer){
         auto k=kv.p+layer*Stride;
         if(!mode)sparse80::split_grouped(s,rows.p,pages.p,qkv.p,query.p,k,top.p,ref.p,m,a.p,4);
@@ -102,15 +107,21 @@ int main(int argc,char**){
     constexpr int modes=2;
     for(int m:{4,3,2,1}) {
         for(int mode=1;mode<modes;++mode){
-            auto pair=[&]{run(m,0,0);run(m,mode,0);};
+            auto pair=[&]{
+                run(m,0,0);run(m,mode,0);
+                sparse80::split_grouped(s,rows.p,pages.p,qkv.p,query.p,kv.p,top.p,reference.p,m,a.p,4);
+                check_cuda(sparse80::short_verify(s,rows.p,pages.p,qkv.p,query.p,kv.p,actual.p,m,b.p));
+            };
             Graph g=make_graph(s,pair);
             for(int count:{1,2,15,16,17,49,64,65,128,255,256,257,511,513,800,1023,1024,1025,1087,1152,2047,2048,2051}) {
                 for(int j=0;j<m;++j)rows[j]={1,std::max(0,count-m+j),0,0,0,0,-1,0};
                 std::fill_n(ref.p,ref.n,BF(-37));std::fill_n(got.p,got.n,BF(-37));
                 std::fill_n(a.p,a.n,0.f);std::fill_n(b.p,b.n,0.f);
+                std::fill_n(reference.p,reference.n,-37.f);std::fill_n(actual.p,actual.n,-37.f);
                 if(count==128)pair();else check_cuda(cudaGraphLaunch(g,s));
                 check_cuda(cudaStreamSynchronize(s));
-                if(!exact(ref.p,got.p,got.n,"BF16")||!exact(a.p,b.p,m*16*4*258,"FP32 states")) {
+                if(!exact(reference.p,actual.p,actual.n,"FP32 before row quantization") ||
+                   !exact(ref.p,got.p,got.n,"BF16")||!exact(a.p,b.p,m*16*4*258,"FP32 states")) {
                     std::fprintf(stderr,"m=%d count=%d mode=%d\n",m,count,mode);return 4;
                 }
                 for(size_t i=Words;i<b.n;++i)if(b[i]!=0.f)return 5;

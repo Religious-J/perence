@@ -174,6 +174,11 @@ Function : _ZN8sparse8013verify_merge4E
 /*02e2*/ ACQBULK ;
 /*02e3*/ LDG.E.STRONG.SM ;
 /*02e4*/ LDG.E.64.STRONG.SM ;
+Function : _ZN8sparse8010row_merge4E
+/*02f1*/ PREEXIT ;
+/*02f2*/ ACQBULK ;
+/*02f3*/ LDG.E.STRONG.SM ;
+/*02f4*/ LDG.E.64.STRONG.SM ;
 Function : _ZN4hc8012verify_pair4E
 /*0290*/ LDG.E.EF.128 ;
 /*0291*/ ACQBULK ;
@@ -511,6 +516,20 @@ fn hopper_waits_before_reading_dependent_results() {
     }
     let reversed = CODE.replace("ACQBULK ;\n/*0170*/ PREEXIT", "PREEXIT ;\n/*0170*/ ACQBULK");
     assert!(sm90::verify(&reversed, REPORT).is_err());
+}
+
+#[test]
+fn row_attention_merge_waits_for_fp32_partitions() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for instruction in [
+        "/*02f1*/ PREEXIT",
+        "/*02f2*/ ACQBULK",
+        "/*02f3*/ LDG.E.STRONG.SM",
+        "/*02f4*/ LDG.E.64.STRONG.SM",
+    ] {
+        let missing = CODE.replace(instruction, "NOP");
+        assert!(sm90::verify(&missing, REPORT).is_err(), "{instruction}");
+    }
 }
 
 #[test]

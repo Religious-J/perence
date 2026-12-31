@@ -9,7 +9,7 @@ inline constexpr unsigned commit_key(int len,int count) {
 }
 
 struct H20Verify {
-    bool enabled=false,split=false;
+    bool enabled=false,split=false,row=false;
     bool packed_rows(int rows,bool sparse,int stride) const {
         return rows>=2 && rows<=4 && (!sparse || stride<=512 || enabled);
     }
@@ -18,14 +18,15 @@ struct H20Verify {
         // complete 16-row GDN tiles. Other spans keep the materialized path.
         return split && !verify && batch==1 && !tail && !groups && len>=256 && len<=1024 && !(len%16);
     }
-    static H20Verify select(const char *flag,int sms,bool official,int version) {
+    static H20Verify select(const char *flag,int sms,bool official,int version,bool row_weights=false) {
         if(flag && std::strcmp(flag,"0") && std::strcmp(flag,"1"))
             throw std::invalid_argument("PERENCE_H20_VERIFY must be 0 or 1");
         // Device::init already checks the exact GPU name and SM count.
-        bool use=sms==78 && official && (!flag || *flag=='1');
+        bool h20=sms==78 && (!flag || *flag=='1');
+        bool use=h20 && official;
         // The default GEMM reduction tree can vary by cuBLAS release.
         // Only split the 4096-wide GEMM on a validated implementation.
-        return {use,use && version==130101};
+        return {use,use && version==130101,h20 && !official && row_weights};
     }
 };
 }

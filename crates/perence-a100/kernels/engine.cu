@@ -327,7 +327,8 @@ struct Engine:Device {
         check(cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,0));
         check(cublasGetVersion(handle,&version));
         h20=hopper::H20Verify::select(std::getenv("PERENCE_H20_VERIFY"),sms,
-                                     head.bf16 && layers[0].gu.block128,version);
+                                     head.bf16 && layers[0].gu.block128,version,
+                                     !head.bf16 && !layers[0].gu.block128 && !layers[0].qkv.bf16);
         if(drafting) {
             draft.h20_compact=h20.enabled;
             if(h20.enabled && use_graphs) exchange.setup(stream,true);
@@ -506,12 +507,17 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
             if constexpr(std::is_pointer_v<Cache>) {
+                if(m==4 && h20.row && window && !l.out.bf16)
+                    return check(sparse80::project_short4(stream,rows,pages,buf,l.qn,l.kn,aux,
+                                cache,ix,l.ikn,raw,blocks,gated,scores));
                 if(m==4 && packed_out && window && h20.split)
                     return check(sparse80::project_short4(stream,rows,pages,buf,l.qn,l.kn,aux,
                                 cache,ix,l.ikn,raw,blocks,bf_input,scores));
             }
             save_heads<<<dim3(19,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,ix,l.ikn,raw,blocks,len);
             if constexpr(std::is_pointer_v<Cache>) {
+                if(window && h20.row && !l.out.bf16)
+                    return check(sparse80::short_verify(stream,rows,pages,buf,aux,cache,gated,m,scores));
                 if(window && (packed_out || (m==1 && l.out.bf16)))
                     return check(sparse80::short_verify(stream,rows,pages,buf,aux,cache,bf_input,m,scores));
             }
@@ -835,7 +841,7 @@ struct Engine:Device {
         // A tail can change arrange()'s scratch offsets. Never capture it
         // in a graph keyed only by verification and accepted lengths.
         prefix_commit=h20.enabled && (mode&8) && batch==1 && !tail && len<=4;
-        window=h20.enabled && !arena.scales() && (len==1 || ((mode&8) && verify_output))
+        window=(h20.enabled || h20.row) && !arena.scales() && (len==1 || ((mode&8) && verify_output))
             && sparse80::verify_window(batch,len,tail,max_pos);
 #endif
         if(job) {

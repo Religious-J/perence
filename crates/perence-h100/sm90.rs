@@ -204,6 +204,7 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     for (symbol, pv) in [
         ("sparse809verify_pvILb1E", true),
         ("sparse8013verify_merge4E", false),
+        ("sparse8010row_merge4E", false),
     ] {
         let data = if pv {
             "LDG.E.128.STRONG.SM"

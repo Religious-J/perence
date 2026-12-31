@@ -165,7 +165,7 @@ __global__ void verify_pv(const Row *rows,const int *pages,const BF *cache,const
 
 // Every row in the four-row window has four live partitions. Prefetch the
 // gate from QKV, then consume the partition results in the original order.
-__global__ void verify_merge4(const float *qkv,const float *partial,const float2 *stats,BF *out) {
+__device__ __forceinline__ float merged4(const float *qkv,const float *partial,const float2 *stats) {
     int t=threadIdx.x,r=blockIdx.x;
     cudaTriggerProgrammaticLaunchCompletion();
     auto z=logistic(qkv[(r/16)*9216+(r%16)*512+256+t]);
@@ -188,12 +188,22 @@ __global__ void verify_merge4(const float *qkv,const float *partial,const float2
     float x=0;
     #pragma unroll
     for(int j=0;j<4;j++)x=fmaf(scales[j],a[j],x);
-    out[r*256+t]=x*z;
+    return x*z;
 }
 
+__global__ void verify_merge4(const float *qkv,const float *partial,const float2 *stats,BF *out) {
+    out[blockIdx.x*256+threadIdx.x]=merged4(qkv,partial,stats);
+}
+
+// Do not round the gate output before the per-token activation scale is computed.
+__global__ void row_merge4(const float *qkv,const float *partial,const float2 *stats,float *out) {
+    out[blockIdx.x*256+threadIdx.x]=merged4(qkv,partial,stats);
+}
+
+template<class Out>
 inline cudaError_t project_short4(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
         const BF *qn,const BF *kn,float *query,BF *cache,const float *ix,const BF *ikn,
-        BF *raw,BF *blocks,BF *out,float *scratch) {
+        BF *raw,BF *blocks,Out *out,float *scratch) {
     auto *stats=reinterpret_cast<float2*>(scratch+4*16*4*256);
     auto *tiles=reinterpret_cast<float4*>(stats+4*16*4);
     auto *peak=reinterpret_cast<float2*>(tiles+8*score_tiles*32);
@@ -201,11 +211,15 @@ inline cudaError_t project_short4(cudaStream_t s,const Row *rows,const int *page
     verify_qk<true><<<dim3(8,score_tiles),32,0,s>>>(rows,pages,query,cache,tiles,peak);
     auto rc=hopper::dependent(s,dim3(8,4,16),32,0,verify_pv<true>,rows,pages,cache,tiles,peak,scratch,stats);
     if(rc!=cudaSuccess)return rc;
-    return hopper::dependent(s,64,256,0,verify_merge4,qkv,scratch,stats,out);
+    if constexpr(std::is_same_v<Out,BF>)
+        return hopper::dependent(s,64,256,0,verify_merge4,qkv,scratch,stats,out);
+    else
+        return hopper::dependent(s,64,256,0,row_merge4,qkv,scratch,stats,out);
 }
 
+template<class Out>
 inline cudaError_t short_verify(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
-                         const float *query,const BF *cache,BF *out,int m,float *scratch) {
+                         const float *query,const BF *cache,Out *out,int m,float *scratch) {
     auto *stats=reinterpret_cast<float2*>(scratch+m*16*4*256);
     auto *tiles=reinterpret_cast<float4*>(stats+m*16*4);
     auto *peak=reinterpret_cast<float2*>(tiles+m*2*score_tiles*32);
