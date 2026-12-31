@@ -12,6 +12,10 @@ use std::{
 };
 
 mod engine;
+#[cfg(target_os = "linux")]
+mod process;
+#[cfg(all(target_os = "linux", test))]
+mod process_tests;
 mod progress;
 mod sockets;
 mod transport;
@@ -133,6 +137,8 @@ pub(crate) struct Metrics {
     pub(crate) sockets: Arc<Sockets>,
     pub(crate) transport: transport::Transport,
     pub(crate) progress: Progress,
+    #[cfg(target_os = "linux")]
+    pub(crate) process: process::Process,
     stalled: AtomicU64,
     emitted: AtomicU64,
     preparing: AtomicU64,
@@ -383,6 +389,8 @@ impl Metrics {
             &self.image_tokens,
         );
         self.engine.render(t);
+        #[cfg(target_os = "linux")]
+        self.process.render(t);
         counter(
             t,
             "stalled_responses_total",

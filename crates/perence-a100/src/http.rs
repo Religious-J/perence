@@ -246,6 +246,12 @@ pub(crate) async fn serve_observed(
         format,
         observations,
     );
+    #[cfg(target_os = "linux")]
+    tokio::select! {
+        result=transport::serve(listener,router,tracker.clone(),limits)=>result,
+        exit=tracker.process.collect()=>match exit {},
+    }
+    #[cfg(not(target_os = "linux"))]
     transport::serve(listener, router, tracker, limits).await
 }
 

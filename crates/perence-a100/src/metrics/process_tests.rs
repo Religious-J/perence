@@ -1,0 +1,74 @@
+use super::{Metrics, process::Snapshot};
+use std::{sync::Arc, time::Duration};
+
+#[test]
+fn proc_status_uses_rss_in_bytes_and_the_soft_fd_limit() {
+    let status = "Name:\tprivate-name\nVmSize:\t 433613936 kB\nVmRSS:\t43376 kB\nThreads:\t9\n";
+    let limits = "Max locked memory 4096 4096 bytes\nMax open files      1024   1048576 files\n";
+    let sample = Snapshot::parse(status, limits, 73, 2.5).unwrap();
+    assert_eq!(sample.rss, 43376 * 1024);
+    assert_eq!(sample.limit, Some(1024));
+    assert_eq!(sample.threads, 9);
+    assert_eq!(sample.fds, 73);
+    assert_eq!(sample.cpu, 2.5);
+    let unbounded = Snapshot::parse(status, &limits.replace("1024", "unlimited"), 73, 2.5).unwrap();
+    assert_eq!(unbounded.limit, None);
+    for invalid in [
+        status.replace("kB", "MB"),
+        status.replace("43376", "18446744073709551615"),
+        status.replace("Threads:", "Other:"),
+        String::new(),
+    ] {
+        assert!(Snapshot::parse(&invalid, limits, 73, 2.5).is_none());
+    }
+    assert!(Snapshot::parse(status, "", 73, 2.5).is_none());
+    assert!(Snapshot::parse(status, limits, 73, f64::NAN).is_none());
+}
+
+#[tokio::test]
+async fn live_process_sampling_is_cached_and_failure_keeps_the_last_snapshot() {
+    let tracker = Arc::new(Metrics::default());
+    let sink = tracker.clone();
+    let task = tokio::spawn(async move { sink.process.collect().await });
+    let mut text = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            text = tracker.render(true, 2, 4, 0, 6, Duration::from_secs(60));
+            if text.contains("perence_process_open_fds ") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let _ = task.await;
+    let before = text;
+    tracker.process.publish(None);
+    let after = tracker.render(true, 2, 4, 0, 6, Duration::from_secs(60));
+    let sample = |s: &str, k: &str| {
+        s.lines()
+            .find_map(|line| line.strip_prefix(k))
+            .unwrap()
+            .trim()
+            .parse::<f64>()
+            .unwrap()
+    };
+    for name in [
+        "resident_memory_bytes",
+        "threads",
+        "open_fds",
+        "cpu_seconds_total",
+    ] {
+        let prefix = format!("perence_process_{name} ");
+        assert!(sample(&before, &prefix) > 0.);
+        assert_eq!(sample(&after, &prefix), sample(&before, &prefix));
+    }
+    assert_eq!(sample(&after, "perence_process_sample_errors_total "), 1.);
+    assert!(
+        sample(&after, "perence_process_sample_age_seconds ")
+            >= sample(&before, "perence_process_sample_age_seconds ")
+    );
+    assert!(!after.contains("/proc/"));
+}

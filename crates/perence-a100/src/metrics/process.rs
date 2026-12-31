@@ -1,0 +1,156 @@
+//! Periodic Linux process counters. Scrapes use a cached value. No GPU
+//! work, directory traversal or kernel queries on the request path.
+use super::{counter, family, gauge};
+use std::{
+    fmt::Write,
+    fs,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Snapshot {
+    pub(super) rss: u64,
+    pub(super) threads: u64,
+    pub(super) fds: u64,
+    pub(super) limit: Option<u64>,
+    pub(super) cpu: f64,
+}
+
+impl Snapshot {
+    pub(super) fn parse(status: &str, limits: &str, fds: u64, cpu: f64) -> Option<Self> {
+        if !cpu.is_finite() || cpu < 0. {
+            return None;
+        }
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+        };
+        let rss = field("VmRSS:")?
+            .strip_suffix("kB")?
+            .trim()
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)?;
+        let threads = field("Threads:")?.parse().ok()?;
+        let soft = limits
+            .lines()
+            .find_map(|s| s.strip_prefix("Max open files"))?
+            .split_whitespace()
+            .next()?;
+        let limit = match soft {
+            "unlimited" => None,
+            n => Some(n.parse().ok()?),
+        };
+        Some(Self {
+            rss,
+            threads,
+            fds,
+            limit,
+            cpu,
+        })
+    }
+
+    fn read() -> Option<Self> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let limits = fs::read_to_string("/proc/self/limits").ok()?;
+        // Exclude the descriptor used to enumerate this directory.
+        let fds = fs::read_dir("/proc/self/fd")
+            .ok()?
+            .try_fold(0_u64, |n, e| e.map(|_| n + 1))
+            .ok()?
+            .saturating_sub(1);
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: t points to one initialized and writable timespec.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) } != 0 {
+            return None;
+        }
+        Self::parse(
+            &status,
+            &limits,
+            fds,
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9,
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Process {
+    last: Mutex<Option<(Instant, Snapshot)>>,
+    errors: AtomicU64,
+}
+
+impl Process {
+    pub(super) fn publish(&self, sample: Option<Snapshot>) {
+        if let Some(value) = sample {
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), value));
+        } else {
+            self.errors.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) async fn collect(&self) -> std::convert::Infallible {
+        loop {
+            self.publish(
+                tokio::task::spawn_blocking(Snapshot::read)
+                    .await
+                    .ok()
+                    .flatten(),
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    pub(super) fn render(&self, t: &mut String) {
+        counter(
+            t,
+            "process_sample_errors_total",
+            "Failed Linux process snapshots.",
+            &self.errors,
+        );
+        let snapshot = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((at, s)) = snapshot else { return };
+        gauge(
+            t,
+            "process_resident_memory_bytes",
+            "Linux resident memory including mapped file pages.",
+            s.rss,
+        );
+        gauge(t, "process_threads", "Threads in this process.", s.threads);
+        gauge(t, "process_open_fds", "Open file descriptors.", s.fds);
+        if let Some(value) = s.limit {
+            gauge(
+                t,
+                "process_max_fds",
+                "Finite soft limit for open file descriptors.",
+                value,
+            );
+        }
+        family(
+            t,
+            "process_cpu_seconds_total",
+            "Process CPU time across all threads.",
+            "counter",
+        );
+        let _ = writeln!(t, "perence_process_cpu_seconds_total {}", s.cpu);
+        family(
+            t,
+            "process_sample_age_seconds",
+            "Time since the most recent successful process sample.",
+            "gauge",
+        );
+        let _ = writeln!(
+            t,
+            "perence_process_sample_age_seconds {}",
+            at.elapsed().as_secs_f64()
+        );
+    }
+}
