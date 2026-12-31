@@ -250,11 +250,16 @@ async fn slow_consumer_terminates_once_and_is_observable() {
     for _ in 0..1024 {
         job.response.send(Event::Token(45)).unwrap();
     }
+    let pending = scrape(&app).await;
+    assert_eq!(value(&pending, "perence_emitted_tokens_total"), 1024.);
+    assert_eq!(value(&pending, "perence_generation_tokens_total"), 0.);
     assert!(job.response.send(Event::Token(45)).is_err());
     assert!(job.response.send(Event::Token(45)).is_err());
     assert!(body(response).await.contains("response reader fell behind"));
     let text = scrape(&app).await;
     assert_eq!(value(&text, "perence_stalled_responses_total"), 1.);
+    assert_eq!(value(&text, "perence_emitted_tokens_total"), 1024.);
+    assert_eq!(value(&text, "perence_generation_tokens_total"), 0.);
     assert_eq!(count(&text, "chat", "error"), 1.);
 }
 

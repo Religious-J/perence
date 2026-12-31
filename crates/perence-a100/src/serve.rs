@@ -201,6 +201,7 @@ impl Worker {
     fn admit(&mut self) -> Result<()> {
         let mut available = self.idle.len();
         let mut queued = self.waiting.len();
+        let (mut blocked_kv, mut blocked_vision) = (0, 0);
         while available > 0 && queued > 0 {
             queued -= 1;
             let job = self.waiting.pop_front().unwrap();
@@ -208,6 +209,7 @@ impl Worker {
                 continue;
             }
             if !job.images.is_empty() && self.active.iter().any(|s| !s.job.images.is_empty()) {
+                blocked_vision += 1;
                 self.waiting.push_back(job);
                 continue;
             }
@@ -232,6 +234,7 @@ impl Worker {
                 }
             };
             let Some(found) = found else {
+                blocked_kv += 1;
                 self.waiting.push_back(job);
                 continue;
             };
@@ -284,6 +287,7 @@ impl Worker {
             self.active.push(s);
             available -= 1;
         }
+        self.metrics.engine.blocked(blocked_kv, blocked_vision);
         Ok(())
     }
 

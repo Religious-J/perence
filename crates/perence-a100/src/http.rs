@@ -130,7 +130,12 @@ impl Replies {
             Progress::Stalled => return Err(TrySendError::Closed(event)),
             Progress::Admitted => {}
         }
-        self.tx.try_send(event).inspect_err(|e| {
+        let token = matches!(event, Event::Token(_));
+        let result = self.tx.try_send(event);
+        if token && result.is_ok() {
+            self.metrics.emitted();
+        }
+        result.inspect_err(|e| {
             if matches!(e, TrySendError::Full(_))
                 && self.status.send_replace(Progress::Stalled) != Progress::Stalled
             {

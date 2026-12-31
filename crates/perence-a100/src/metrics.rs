@@ -131,6 +131,7 @@ pub(crate) struct Metrics {
     pub(crate) sockets: Arc<Sockets>,
     pub(crate) progress: Progress,
     stalled: AtomicU64,
+    emitted: AtomicU64,
     preparing: AtomicU64,
     preparation_wait: Histogram,
     waiting_preparation: AtomicU64,
@@ -192,6 +193,10 @@ impl Metrics {
             "Cumulative source pixel limit per prepared request.",
             pixels,
         );
+    }
+
+    pub(crate) fn emitted(&self) {
+        self.emitted.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn stalled(&self) {
@@ -309,6 +314,12 @@ impl Metrics {
             "cached_tokens_total",
             "Reused input tokens in successful generations.",
             &self.cached,
+        );
+        counter(
+            t,
+            "emitted_tokens_total",
+            "Non-EOS tokens sent to response queues, including ongoing or later cancelled requests.",
+            &self.emitted,
         );
         counter(
             t,
@@ -535,6 +546,7 @@ mod tests {
         let elapsed = Duration::from_millis(27);
         m.engine.capacity(16384, 8000, 2000, 1200);
         m.engine.state(7, 2, 3, 11008, 4096);
+        m.engine.blocked(3, 2);
         m.engine.admitted(Duration::from_millis(300));
         m.engine.dispatch(true, Duration::from_millis(413));
         m.engine.dispatch(false, Duration::from_millis(2750));
@@ -556,6 +568,9 @@ mod tests {
         let text = m.render(true, 16, 64, 1, 80, Duration::from_secs(120));
         for item in [
             "waiting_requests 7",
+            "blocked_kv_requests 3",
+            "blocked_vision_requests 2",
+            "kv_headroom_tokens 6912",
             "waiting_vision_requests 2",
             "oldest_waiting_seconds 0.057",
             "oldest_prefill_seconds 1.2",
@@ -604,6 +619,11 @@ mod tests {
         assert!(text.contains("perence_waiting_vision_requests 0\n"));
         assert!(text.contains("perence_oldest_prefill_seconds 0\n"));
         assert!(text.contains("perence_kv_free_tokens 16384\n"));
+        assert!(text.contains("perence_blocked_kv_requests 0\n"));
+        assert!(text.contains("perence_blocked_vision_requests 0\n"));
+        m.engine.state(0, 0, 0, 1, 2);
+        let text = m.render(true, 16, 64, 0, 80, Duration::from_secs(120));
+        assert!(text.contains("perence_kv_headroom_tokens 0\n"));
     }
 
     #[test]

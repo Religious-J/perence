@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub(crate) struct Engine {
     waiting: AtomicU64,
     waiting_vision: AtomicU64,
+    blocked_kv: AtomicU64,
+    blocked_vision: AtomicU64,
     oldest_waiting_us: AtomicU64,
     oldest_prefill_us: AtomicU64,
     images: AtomicU64,
@@ -50,11 +52,19 @@ impl Engine {
         free: usize,
         reserved: usize,
     ) {
+        if waiting == 0 {
+            self.blocked(0, 0);
+        }
         self.waiting.store(waiting as u64, Relaxed);
         self.prefill.store(prefill as u64, Relaxed);
         self.decode.store(decode as u64, Relaxed);
         self.free.store(free as u64, Relaxed);
         self.reserved.store(reserved as u64, Relaxed);
+    }
+
+    pub(crate) fn blocked(&self, kv: usize, vision: usize) {
+        self.blocked_kv.store(kv as u64, Relaxed);
+        self.blocked_vision.store(vision as u64, Relaxed);
     }
 
     pub(crate) fn backlog(
@@ -126,6 +136,8 @@ impl Engine {
 
 impl Engine {
     pub(super) fn render(&self, t: &mut String) {
+        let free = self.free.load(Relaxed);
+        let reserved = self.reserved.load(Relaxed);
         let prefill = self.prefill.load(Relaxed);
         let decode = self.decode.load(Relaxed);
         for (key, help, n) in [
@@ -138,6 +150,16 @@ impl Engine {
                 "waiting_vision_requests",
                 "Requests with images inside the worker waiting for a slot.",
                 self.waiting_vision.load(Relaxed),
+            ),
+            (
+                "blocked_kv_requests",
+                "Waiting jobs skipped in the last admission pass for insufficient unreserved KV.",
+                self.blocked_kv.load(Relaxed),
+            ),
+            (
+                "blocked_vision_requests",
+                "Waiting jobs skipped in the last admission pass because image storage was busy.",
+                self.blocked_vision.load(Relaxed),
             ),
             (
                 "running_requests",
@@ -162,12 +184,17 @@ impl Engine {
             (
                 "kv_free_tokens",
                 "Unallocated attention pool tokens, including future reservations.",
-                self.free.load(Relaxed),
+                free,
             ),
             (
                 "kv_reserved_tokens",
                 "Unallocated tokens reserved for active requests.",
-                self.reserved.load(Relaxed),
+                reserved,
+            ),
+            (
+                "kv_headroom_tokens",
+                "Unallocated tokens less active reservations, before prefix eviction.",
+                free.saturating_sub(reserved),
             ),
             (
                 "device_allocated_bytes",
