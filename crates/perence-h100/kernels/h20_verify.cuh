@@ -10,6 +10,9 @@ inline constexpr unsigned commit_key(int len,int count) {
 
 struct H20Verify {
     bool enabled=false,split=false,row=false;
+    bool row_links(int rows,bool injection) const {
+        return row && rows==4 && injection;
+    }
     bool packed_rows(int rows,bool sparse,int stride) const {
         return rows>=2 && rows<=4 && (!sparse || stride<=512 || enabled);
     }

@@ -380,8 +380,15 @@ struct Engine:Device {
     void mix(const HC &h,int m,const float *previous,int start=0,bool packed=false,
              q4::experts::Reduction pending={},bool pipeline=false,BF *tap=nullptr) {
         float *r=packed?mid:res+start*8192,*g=packed?ab:inj+start*4;
+        bool single=head.bf16!=nullptr;
+#ifdef PERENCE_HOPPER
+        // Both the FP32 mixer result and its BF16 copy must stay live for
+        // per-row quantization and the side projection, respectively.
+        single=single || h20.row;
+        pipeline=pipeline || h20.row_links(m,h.inject!=nullptr);
+#endif
         if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending,
-                    head.bf16!=nullptr,pipeline,tap)) return;
+                    single,pipeline,tap)) return;
         a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending);
     }
 

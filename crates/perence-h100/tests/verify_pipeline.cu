@@ -11,6 +11,7 @@
 #include <cstring>
 #include "../../perence-a100/kernels/routing.cuh"
 #include "../kernels/shared_bf16.cuh"
+#include "../kernels/h20_verify.cuh"
 
 struct State {
     float *qkv,*side,*inj,*raw,*aux;
@@ -151,6 +152,42 @@ static void pair_loads() {
     for(bool v:seen) if(!v) std::exit(9);
 }
 
+// Per-row FP8 consumes both the unrounded activation and its BF16 copy.
+// Compare both, plus the resulting FP8 bytes, row scales, side and taps.
+static void row_chain(Device& d,const Weights& w,State a,State b,float *input) {
+    auto s=d.stream;
+    auto cfg=hopper::H20Verify::select(nullptr,78,false,0,true);
+    int8_t *qa=d.alloc<int8_t>(4*2048),*qb=d.alloc<int8_t>(4*2048);
+    float *xa=d.alloc<float>(4),*xb=d.alloc<float>(4);
+    for(int m:{1,4}) for(bool inject:{false,true}) for(int width:{64,128,640}) {
+        auto run=[&]{
+            auto proj=[&](State z,bool fast,int8_t *q,float *scale) {
+                auto *add=inject?w.inject:nullptr;
+                if(!a100_mix(s,input,w.norm,w.down,w.up,add,z.aux,nullptr,z.qkv,z.inj,z.raw,m,z.packed,
+                             nullptr,{},fast && cfg.row,fast && cfg.row_links(m,inject)))std::exit(23);
+                hc80::project_quant(s,z.raw,z.packed+256*m,w.side,z.side,q,scale,z.tap+2048,m,width);
+            };
+            proj(a,false,qa,xa);
+            proj(b,true,qb,xb);
+        };
+        auto graph=capture(s,run);
+        for(int seed=0;seed<9;seed++) {
+            inputs<<<128,256,0,s>>>(input,4*8192,29+seed*131);
+            if(!seed)run();else check(cudaGraphLaunch(graph,s));
+            check(cudaStreamSynchronize(s));
+            same("raw HC",a.raw,b.raw,m*2048);
+            same("rounded HC",a.packed+256*m,b.packed+256*m,m*2048);
+            same("FP8 activation",qa,qb,m*2048);
+            same("FP8 scale",xa,xb,m);
+            same("side projection",a.side,b.side,m*width);
+            if(inject)same("injection",a.inj,b.inj,m*4);
+            for(int i=0;i<m;i++)same("tap",a.tap+2048+i*10240,b.tap+2048+i*10240,2048);
+        }
+        check(cudaGraphExecDestroy(graph));
+    }
+    std::puts("PASS row FP8 HC, activation, scale, projection, injection and taps");
+}
+
 int main() {
     pair_loads();
     Device d;
@@ -160,6 +197,7 @@ int main() {
     auto *in=d.alloc<float>(4*8192);
     Weights w(d,71);
     check(cudaStreamSynchronize(s));
+    row_chain(d,w,ref,got,in);
     for(int m:{2,3,4}) for(bool inject:{false,true}) for(bool route:{false,true})
         check_links(s,w,got,m,inject,route);
     // A fused down projection keeps the low channels in the dead QKV

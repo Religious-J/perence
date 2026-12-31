@@ -11,6 +11,8 @@ int main() {
             bool per_row=sms==78 && !official && (!flag || flag[0]=='1');
             if(row.row!=per_row || row.enabled!=want || row.split!=cfg.split) return 5;
             if(per_row && row.pack_prompt(1,1024,0,0,false)) return 6;
+            for(int k:{1,2,3,4,5,8,32,256}) for(bool inject:{true,false})
+                if(row.row_links(k,inject)!=(per_row && inject && k==4))return 7;
             for(int m:{1,2,3,4,5,8}) for(int stride:{128,512,1024,4096,262144}) {
                 bool active=m>=2 && m<=4;
                 if(cfg.packed_rows(m,false,stride)!=active ||
