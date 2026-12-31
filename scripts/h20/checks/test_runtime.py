@@ -107,3 +107,27 @@ class ChildTests(unittest.IsolatedAsyncioTestCase):
                 async with sc.matrix.server_process(["never-start"], target, 0):
                     self.fail("unexpected service")
             self.assertFalse(target.exists())
+
+
+class WebsocketLimits(unittest.TestCase):
+    def test_scoped_websocket_metrics(self):
+        _, options = sc.SCENARIOS["sockets"]
+        self.assertEqual(options[options.index("--max-websockets") + 1], "1")
+        self.assertIn("--ws-session-bytes", options)
+        self.assertIn("--ws-idle-timeout-ms", options)
+        state = {
+            (name, ()): value
+            for name, value in {
+                "max_websockets": 1,
+                "websocket_connections": 0,
+                "websocket_rejections_total": 1,
+                "websocket_session_limits_total": 1,
+                "websocket_idle_timeouts_total": 1,
+                "websocket_write_timeouts_total": 0,
+            }.items()
+        }
+        self.assertTrue(sc.realtime_recovered(state))
+        for key in state:
+            sample = dict(state)
+            sample[key] += 1
+            self.assertFalse(sc.realtime_recovered(sample))

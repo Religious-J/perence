@@ -23,6 +23,9 @@ pub struct Limits {
     pub(super) max_in_flight: usize,
     pub(super) queue_timeout: Duration,
     pub(super) worker_timeout: Duration,
+    pub(super) max_websockets: usize,
+    pub(super) ws_idle: Duration,
+    pub(super) ws_session_bytes: usize,
 }
 
 impl Limits {
@@ -37,17 +40,38 @@ impl Limits {
         );
         Ok(Self {
             max_in_flight,
+            max_websockets: max_in_flight,
+            ws_idle: Duration::from_secs(300),
+            ws_session_bytes: 64 << 20,
             queue_timeout: Duration::from_millis(queue_timeout_ms),
             worker_timeout: Duration::from_secs(120),
         })
     }
 
     pub(crate) fn for_slots(slots: usize) -> Self {
-        Self {
-            max_in_flight: slots.saturating_mul(5).clamp(1, 65536),
-            queue_timeout: Duration::from_secs(30),
-            worker_timeout: Duration::from_secs(120),
-        }
+        Self::new(slots.saturating_mul(5).clamp(1, 65536), 30_000)
+            .expect("bounded slot limit and default timeout")
+    }
+
+    pub fn with_websockets(
+        mut self,
+        connections: usize,
+        idle_ms: u64,
+        session_bytes: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(connections <= 65536, "max-websockets must be in 0..=65536");
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&idle_ms),
+            "ws-idle-timeout-ms must be in 1..=86400000"
+        );
+        anyhow::ensure!(
+            (1024..=64 << 20).contains(&session_bytes),
+            "ws-session-bytes must be in 1024..=67108864"
+        );
+        self.max_websockets = connections;
+        self.ws_idle = Duration::from_millis(idle_ms);
+        self.ws_session_bytes = session_bytes;
+        Ok(self)
     }
 
     pub fn with_worker_timeout(mut self, ms: u64) -> anyhow::Result<Self> {

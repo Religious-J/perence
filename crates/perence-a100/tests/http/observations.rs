@@ -353,7 +353,7 @@ async fn queue_deadline_abandons_unadmitted_jobs_but_does_not_cut_generation_sho
 
 #[tokio::test]
 async fn stalled_upload_and_full_worker_channel_share_the_admission_deadline() {
-    let (app, mut rx) = limited(4, 180, 1);
+    let (app, mut rx) = limited(4, 500, 1);
     let pending = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
     let request = Request::post("/v1/chat/completions")
         .body(Body::from_stream(pending))
@@ -364,14 +364,19 @@ async fn stalled_upload_and_full_worker_channel_share_the_admission_deadline() {
         .unwrap();
     assert_eq!(missed.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(rx.capacity(), 1);
-    let first = tokio::spawn(app.clone().oneshot(chat(json!({}), &[])));
-    timeout(Duration::from_millis(120), async {
-        while rx.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
+    // A timed-out job is still in the channel until the worker reaps it.
+    // This makes the full-channel condition deterministic without a race
+    // between the blocking tokenizer and the polling task.
+    let first = timeout(
+        Duration::from_secs(2),
+        app.clone().oneshot(chat(json!({}), &[])),
+    )
     .await
+    .unwrap()
     .unwrap();
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rx.len(), 1);
+    assert_eq!(rx.capacity(), 0);
     let second = timeout(
         Duration::from_secs(1),
         app.clone().oneshot(chat(json!({}), &[])),
@@ -380,10 +385,6 @@ async fn stalled_upload_and_full_worker_channel_share_the_admission_deadline() {
     .unwrap()
     .unwrap();
     assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        first.await.unwrap().unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
     let job = rx.recv().await.unwrap();
     assert!(job.response.is_closed());
     assert!(rx.is_empty());
@@ -447,4 +448,169 @@ fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
         assert_eq!(count(&text, "chat", "cancelled"), 1.);
         assert!(rx.is_empty());
     });
+}
+
+fn ws_app(max: usize, idle: u64, bytes: usize) -> (Router, mpsc::Receiver<Job>) {
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, rx) = mpsc::channel(8);
+    let app = Limits::new(2, 5000)
+        .unwrap()
+        .with_websockets(max, idle, bytes)
+        .unwrap()
+        .router(
+            tokenizer(),
+            tx,
+            65536,
+            1,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Format::Int8,
+        );
+    (app, rx)
+}
+
+async fn dial(app: &Router) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    let (client, peer) = tokio::io::duplex(1 << 16);
+    let target = app.clone();
+    tokio::spawn(async move { axum::serve(InMemory(Some(peer)), target).await.unwrap() });
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/v1/realtime", client).await?;
+    assert_eq!(frame(&mut ws).await["type"], "session.created");
+    Ok(ws)
+}
+
+async fn released(app: &Router) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if value(&scrape(app).await, "perence_websocket_connections") == 0. {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn ws_limits_validate_bounds_and_allow_disabling_realtime() {
+    use perence_a100::http::Limits;
+    let l = Limits::new(2, 1000).unwrap();
+    assert!(l.with_websockets(0, 3000, 1024).is_ok());
+    assert!(l.with_websockets(usize::MAX, 3000, 1024).is_err());
+    assert!(l.with_websockets(1, 0, 1024).is_err());
+    assert!(l.with_websockets(1, u64::MAX, 1024).is_err());
+    assert!(l.with_websockets(1, 3000, 0).is_err());
+    assert!(l.with_websockets(1, 3000, (64 << 20) + 1).is_err());
+}
+
+#[tokio::test]
+async fn ws_connection_limit_is_distinct_from_active_requests_and_released() {
+    use tokio_tungstenite::tungstenite::Error;
+    let (app, _rx) = ws_app(1, 5000, 4096);
+    let ws = dial(&app).await.unwrap();
+    let status = scrape(&app).await;
+    assert_eq!(value(&status, "perence_websocket_connections"), 1.);
+    assert_eq!(value(&status, "perence_requests_in_flight"), 0.);
+    let Err(Error::Http(err)) = dial(&app).await else {
+        panic!("expected HTTP rejection")
+    };
+    assert_eq!(err.status().as_u16(), 429);
+    assert_eq!(err.headers()["retry-after"], "1");
+    assert_eq!(
+        value(&scrape(&app).await, "perence_websocket_rejections_total"),
+        1.
+    );
+    drop(ws);
+    released(&app).await;
+    let second = dial(&app).await.unwrap();
+    drop(second);
+    released(&app).await;
+    let (disabled, _rx) = ws_app(0, 5000, 4096);
+    assert!(matches!(dial(&disabled).await,Err(Error::Http(r)) if r.status().as_u16()==429));
+}
+
+#[tokio::test]
+async fn ws_idle_expiry_closes_and_releases_slots() {
+    use futures_util::StreamExt;
+    let (app, _rx) = ws_app(1, 80, 4096);
+    let mut ws = dial(&app).await.unwrap();
+    let msg = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+    assert!(matches!(
+        msg,
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+    ));
+    released(&app).await;
+    assert_eq!(
+        value(&scrape(&app).await, "perence_websocket_idle_timeouts_total"),
+        1.
+    );
+}
+
+#[tokio::test]
+async fn ws_session_bound_covers_retained_input_history_and_settings() {
+    let (app, mut rx) = ws_app(1, 5000, 1024);
+    for kind in ["buffer", "history", "settings"] {
+        let mut ws = dial(&app).await.unwrap();
+        let text = "a".repeat(600);
+        for i in 0..2 {
+            let event = match kind {
+                "buffer" => json!({"type":"input_buffer.append","delta":text}),
+                "history" => {
+                    json!({"type":"conversation.item.create","item":{"role":"user","content":text}})
+                }
+                _ if i == 0 => json!({"type":"session.update","session":{"instructions":text}}),
+                _ => json!({"type":"session.update","session":{"notes":text}}),
+            };
+            send(&mut ws, event).await;
+            let resp = frame(&mut ws).await;
+            if i == 0 {
+                assert_ne!(resp["type"], "error");
+            } else {
+                assert_eq!(resp["type"], "error");
+                assert_eq!(resp["error"]["code"], "session_limit");
+            }
+        }
+        released(&app).await;
+    }
+    assert!(rx.try_recv().is_err());
+    let status = scrape(&app).await;
+    assert_eq!(value(&status, "perence_websocket_session_limits_total"), 3.);
+    let mut ws = dial(&app).await.unwrap();
+    for _ in 0..3 {
+        send(
+            &mut ws,
+            json!({"type":"input_buffer.append","delta":"x".repeat(600)}),
+        )
+        .await;
+        assert_eq!(frame(&mut ws).await["type"], "input_buffer.ack");
+        send(&mut ws, json!({"type":"input_buffer.clear"})).await;
+        assert_eq!(frame(&mut ws).await["type"], "input_buffer.cleared");
+    }
+    drop(ws);
+    released(&app).await;
+}
+
+#[tokio::test]
+async fn ws_slow_reader_cannot_hold_a_connection_forever() {
+    let (app, _rx) = ws_app(1, 250, 1 << 20);
+    let (client, peer) = tokio::io::duplex(2048);
+    let target = app.clone();
+    tokio::spawn(async move { axum::serve(InMemory(Some(peer)), target).await.unwrap() });
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/v1/realtime", client)
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut ws).await["type"], "session.created");
+    send(
+        &mut ws,
+        json!({"type":"input_buffer.append","delta":"a","revision":"v".repeat(65536)}),
+    )
+    .await;
+    released(&app).await;
+    assert_eq!(
+        value(
+            &scrape(&app).await,
+            "perence_websocket_write_timeouts_total"
+        ),
+        1.
+    );
+    drop(ws);
 }

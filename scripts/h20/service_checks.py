@@ -222,6 +222,50 @@ async def interrupt(p):
     return {"idle_ws": True, "exit": 0}
 
 
+def realtime_recovered(samples):
+    expected = {
+        "max_websockets": 1,
+        "websocket_connections": 0,
+        "websocket_rejections_total": 1,
+        "websocket_session_limits_total": 1,
+        "websocket_idle_timeouts_total": 1,
+        "websocket_write_timeouts_total": 0,
+    }
+    return all(get(samples, key) == value for key, value in expected.items())
+
+
+async def sockets(p):
+    path = "/v1/realtime"
+    async with p.s.ws_connect(path) as ws:
+        check((await ws.receive_json())["type"] == "session.created", "missing WS greeting")
+        online = await p.metrics()
+        check(
+            get(online, "websocket_connections") == 1 and idle(online), "WS took a generation lease"
+        )
+        try:
+            async with p.s.ws_connect(path):
+                raise ValueError("second socket was not rejected")
+        except aiohttp.WSServerHandshakeError as exc:
+            check(
+                exc.status == 429 and exc.headers.get("Retry-After") == "1",
+                "unexpected WS rejection",
+            )
+        event = {"type": "input_buffer.append", "delta": "a" * 600}
+        await ws.send_json(event)
+        check((await ws.receive_json())["type"] == "input_buffer.ack", "first append failed")
+        await ws.send_json(event)
+        check((await ws.receive_json())["error"]["code"] == "session_limit", "missing WS limit")
+        check((await ws.receive(timeout=3)).type == aiohttp.WSMsgType.CLOSE, "expected limit close")
+    await wait_for(p.metrics, lambda m: get(m, "websocket_connections") == 0)
+    async with p.s.ws_connect(path) as ws:
+        check((await ws.receive_json())["type"] == "session.created", "failed replacement")
+        check((await ws.receive(timeout=3)).type == aiohttp.WSMsgType.CLOSE, "expected idle close")
+    await wait_for(p.metrics, realtime_recovered)
+    complete(await matrix.request(p.s, p.text[0], 32), 32)
+    await wait_for(p.metrics, idle)
+    return {"overload": 429, "session_limit": 1, "idle_timeout": 1, "recovered": True}
+
+
 async def timeout_drain(p):
     _, writer = await asyncio.open_connection("127.0.0.1", p.port)
     try:
@@ -242,6 +286,19 @@ async def timeout_drain(p):
 
 
 SCENARIOS = {
+    "sockets": (
+        sockets,
+        [
+            "--slots",
+            "2",
+            "--max-websockets",
+            "1",
+            "--ws-idle-timeout-ms",
+            "600",
+            "--ws-session-bytes",
+            "1024",
+        ],
+    ),
     "overload": (overload, ["--slots", "1", "--max-in-flight", "3", "--queue-timeout-ms", "250"]),
     "drain": (drain, ["--slots", "1", "--drain-timeout-ms", "10000"]),
     "cancellations": (cancellations, ["--slots", "4"]),

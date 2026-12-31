@@ -13,7 +13,9 @@ use std::{
 
 mod engine;
 mod progress;
+mod sockets;
 pub(crate) use progress::Progress;
+pub(crate) use sockets::Sockets;
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
 const OUTCOMES: [&str; 7] = [
@@ -126,6 +128,7 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 #[derive(Default)]
 pub(crate) struct Metrics {
     pub(crate) engine: engine::Engine,
+    pub(crate) sockets: Arc<Sockets>,
     pub(crate) progress: Progress,
     stalled: AtomicU64,
     outcomes: [[AtomicU64; OUTCOMES.len()]; OPERATIONS.len()],
@@ -142,27 +145,31 @@ pub(crate) struct Metrics {
     interval: Histogram,
 }
 
+fn reserve(counter: &AtomicU64, limit: usize) -> bool {
+    let mut seen = counter.load(Relaxed);
+    while seen < limit as u64 {
+        match counter.compare_exchange_weak(
+            seen,
+            seen + 1,
+            std::sync::atomic::Ordering::SeqCst,
+            Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => seen = current,
+        }
+    }
+    false
+}
+
 impl Metrics {
     pub(crate) fn stalled(&self) {
         self.stalled.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn begin(self: &Arc<Self>, op: Operation, limit: usize) -> Result<Request, ()> {
-        let mut seen = self.in_flight.load(Relaxed);
-        loop {
-            if seen >= limit as u64 {
-                self.outcomes[op as usize][Outcome::Overloaded as usize].fetch_add(1, Relaxed);
-                return Err(());
-            }
-            match self.in_flight.compare_exchange_weak(
-                seen,
-                seen + 1,
-                std::sync::atomic::Ordering::SeqCst,
-                Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(current) => seen = current,
-            }
+        if !reserve(&self.in_flight, limit) {
+            self.outcomes[op as usize][Outcome::Overloaded as usize].fetch_add(1, Relaxed);
+            return Err(());
         }
         Ok(Request {
             lease: Arc::new(Lease(self.clone())),

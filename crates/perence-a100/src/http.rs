@@ -327,7 +327,7 @@ fn observed_router(
 
 async fn metrics(State(s): State<Arc<Server>>) -> Response {
     let capacity = s.tx.max_capacity();
-    let output = s.metrics.render(
+    let mut output = s.metrics.render(
         !s.tx.is_closed(),
         s.max_concurrent_slots,
         capacity,
@@ -335,6 +335,9 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         s.limits.max_in_flight,
         s.limits.worker_timeout,
     );
+    s.metrics
+        .sockets
+        .render(&mut output, s.limits.max_websockets);
     (
         [(
             axum::http::header::CONTENT_TYPE,
