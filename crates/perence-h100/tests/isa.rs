@@ -179,6 +179,45 @@ Function : _ZN8sparse8010row_merge4E
 /*02f2*/ ACQBULK ;
 /*02f3*/ LDG.E.STRONG.SM ;
 /*02f4*/ LDG.E.64.STRONG.SM ;
+Function : _ZN4hc805pair1E
+/*c100*/ LDG.E.EF.128 ;
+/*c101*/ ACQBULK ;
+/*c102*/ PREEXIT ;
+/*c103*/ LDG.E.128.STRONG.SM ;
+/*c104*/ HMMA.16816.F32.BF16 ;
+Function : _ZN4hc808pair_up1E
+/*c110*/ PREEXIT ;
+/*c111*/ LDG.E.EF.128 ;
+/*c112*/ LDG.E.EF.128 ;
+/*c113*/ LDG.E.EF.128 ;
+/*c114*/ LDG.E.EF.128 ;
+/*c115*/ LDG.E.EF.128 ;
+/*c116*/ LDG.E.EF.128 ;
+/*c117*/ LDG.E.EF.128 ;
+/*c118*/ LDG.E.EF.128 ;
+/*c119*/ ACQBULK ;
+/*c120*/ LDG.E.128.STRONG.SM ;
+/*c121*/ LDG.E.STRONG.SM ;
+/*c122*/ HMMA.16816.F32.BF16 ;
+Function : _ZN6hopper11decode_convE
+/*d100*/ LDG.E.64 ;
+/*d101*/ ACQBULK ;
+/*d102*/ PREEXIT ;
+/*d103*/ LDG.E.STRONG.SM ;
+Function : _ZN6hopper12decode_stateILi30ELi4E
+/*d110*/ LDG.E.EF.128 ;
+/*d111*/ ACQBULK ;
+/*d112*/ PREEXIT ;
+/*d113*/ LDG.E.128.STRONG.SM ;
+/*d114*/ LDG.E.64.STRONG.SM ;
+Function : _ZN6hopper7experts8row_warpILb1E
+/*e100*/ LDGSTS.E.BYPASS.128 ;
+/*e101*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;
+/*e102*/ PREEXIT ;
+Function : _ZN6hopper7experts8row_warpILb0E
+/*e110*/ LDGSTS.E.BYPASS.128 ;
+/*e111*/ ACQBULK ;
+/*e112*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;
 Function : _ZN4hc8012verify_pair4E
 /*0290*/ LDG.E.EF.128 ;
 /*0291*/ ACQBULK ;
@@ -387,6 +426,30 @@ fn qsa_reads_scores_and_partial_outputs_only_after_their_producers() {
                 "/*early*/ LDG.E.64.STRONG.SM ;\nACQBULK ;",
             );
         assert!(sm90::verify(&changed, REPORT).is_err(), "{read}");
+    }
+}
+
+#[test]
+fn single_row_links_state_and_row_warp_dependencies_cannot_disappear() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for mark in [
+        "c100", "c101", "c102", "c103", "c104", "c110", "c118", "c119", "c120", "c121", "c122",
+        "d100", "d101", "d102", "d103", "d110", "d111", "d112", "d113", "d114", "e100", "e101",
+        "e102", "e110", "e111", "e112",
+    ] {
+        let changed = CODE
+            .lines()
+            .filter(|s| !s.contains(&format!("/*{mark}*/")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{mark}");
+    }
+    for mark in ["c101", "c119", "d111"] {
+        let early = CODE.replace(
+            &format!("/*{mark}*/ ACQBULK"),
+            "LDG.E.128.STRONG.SM ;\nACQBULK",
+        );
+        assert!(sm90::verify(&early, REPORT).is_err(), "{mark}");
     }
 }
 

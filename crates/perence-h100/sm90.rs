@@ -77,6 +77,16 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             "HMMA.16816.F32.BF16",
             ["PREEXIT", "ACQBULK"].as_slice(),
         ),
+        (
+            "hopper7experts8row_warpILb1E",
+            "QGMMA.64x8x32.F32.E4M3.E4M3",
+            ["LDGSTS", "PREEXIT"].as_slice(),
+        ),
+        (
+            "hopper7experts8row_warpILb0E",
+            "QGMMA.64x8x32.F32.E4M3.E4M3",
+            ["LDGSTS", "ACQBULK"].as_slice(),
+        ),
         ("sparse809verify_qkILb1E", "PREEXIT", &[][..]),
         ("hopper12verify_head4E", "HMMA.16816.F32.BF16", &[][..]),
         ("hc804downILb1E", "PREEXIT", &[][..]),
@@ -141,35 +151,42 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             ));
         }
     }
-    if !code.split("Function :").skip(1).any(|f| {
-        f.lines()
-            .next()
-            .is_some_and(|n| n.contains("hc8012verify_pair4E"))
-            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
-                before.contains("LDG.E.EF.128")
-                    && !before.contains("PREEXIT")
-                    && after.contains("PREEXIT")
-                    && after.contains("LDG.E.128.STRONG.SM")
-                    && after.matches("SHFL.").count() <= 3
-            })
-    }) {
-        return Err("expected ordered HC pair loads and at most three shuffles".into());
+    for symbol in ["hc8012verify_pair4E", "hc805pair1E"] {
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    before.contains("LDG.E.EF.128")
+                        && !before.contains("PREEXIT")
+                        && !before.contains(".STRONG.SM")
+                        && after.contains("PREEXIT")
+                        && after.contains("LDG.E.128.STRONG.SM")
+                        && after.contains("HMMA.16816.F32.BF16")
+                        && after.matches("SHFL.").count() <= 3
+                })
+        }) {
+            return Err(format!(
+                "expected ordered HC pair loads and at most three shuffles in {symbol}"
+            ));
+        }
     }
     // HC Up may prefetch all weight pairs. Low channels and normalized
     // strands are not valid until the preceding pair reduction is complete.
-    if !code.split("Function :").skip(1).any(|f| {
-        f.lines()
-            .next()
-            .is_some_and(|n| n.contains("hc8010verify_up4E"))
-            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
-                before.contains("PREEXIT")
-                    && before.matches("LDG.E.EF.128").count() == 8
-                    && !before.contains(".STRONG.SM")
-                    && after.contains("LDG.E.128.STRONG.SM")
-                    && after.contains("LDG.E.STRONG.SM")
-            })
-    }) {
-        return Err("expected streaming HC Up weights before the dependency".into());
+    for symbol in ["hc8010verify_up4E", "hc808pair_up1E"] {
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    before.contains("PREEXIT")
+                        && before.matches("LDG.E.EF.128").count() == 8
+                        && after.contains("HMMA.16816.F32.BF16")
+                        && !before.contains(".STRONG.SM")
+                        && after.contains("LDG.E.128.STRONG.SM")
+                        && after.contains("LDG.E.STRONG.SM")
+                })
+        }) {
+            return Err(format!(
+                "expected streaming HC Up weights before the dependency in {symbol}"
+            ));
+        }
     }
     // Only immutable BF16 weights can be staged before the HC dependency.
     for (symbol, early) in [
@@ -222,6 +239,30 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
                 })
         }) {
             return Err(format!("missing QSA projection dependency in {symbol}"));
+        }
+    }
+    // In single-row GDN only the existing convolution history and recurrent
+    // state may be fetched early. Current tokens require the producer wait.
+    for (symbol, state) in [
+        ("hopper11decode_convE", false),
+        ("hopper12decode_stateILi30ELi4E", true),
+    ] {
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    !before.contains("PREEXIT")
+                        && after.contains("PREEXIT")
+                        && if state {
+                            before.contains("LDG.E.EF.128")
+                                && !before.contains("LDG.E.128.STRONG.SM")
+                                && after.contains("LDG.E.128.STRONG.SM")
+                                && after.contains("LDG.E.64.STRONG.SM")
+                        } else {
+                            before.contains("LDG.E.64") && after.contains("LDG.E.STRONG.SM")
+                        }
+                })
+        }) {
+            return Err(format!("missing single-row state dependency in {symbol}"));
         }
     }
     // The linked four-row GDN kernel consumes both QKV projections.
