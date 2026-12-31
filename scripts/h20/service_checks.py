@@ -23,6 +23,11 @@ ACTIVE = (
     "waiting_requests",
     "running_requests",
     "kv_reserved_tokens",
+    "preparing_requests",
+    "waiting_preparation_requests",
+    "waiting_vision_requests",
+    "oldest_waiting_seconds",
+    "oldest_prefill_seconds",
 )
 CHAT = "/v1/chat/completions"
 
@@ -285,7 +290,101 @@ async def timeout_drain(p):
     return {"exit": 1, "seconds": seconds}
 
 
+def visual(count):
+    """Generate a small solid-color PNG locally so the probe needs no CDN or user data."""
+    import base64
+    import struct
+    import zlib
+
+    check(count in (1, 2), "unsupported number of probe images")
+
+    def chunk(key, data):
+        return struct.pack(">I", len(data)) + key + data + struct.pack(">I", zlib.crc32(key + data))
+
+    raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0))
+    raw += chunk(b"IDAT", zlib.compress((b"\0" + bytes([34, 119, 211]) * 64) * 64)) + chunk(
+        b"IEND", b""
+    )
+    item = {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64," + base64.b64encode(raw).decode("ascii")},
+    }
+    return {
+        "model": matrix.MODEL,
+        "temperature": 0,
+        "max_tokens": 8,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [item] * count
+                + [{"type": "text", "text": "What is the dominant color?"}],
+            }
+        ],
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+async def inputs(p):
+    before = await p.metrics()
+    check(
+        get(before, "max_preparing") == 1
+        and get(before, "max_request_bytes") == 8192
+        and get(before, "max_source_pixels") == 8191,
+        "mismatched input limits",
+    )
+    async with p.s.post(CHAT, data=b"x" * 8193) as resp:
+        check(resp.status == 413 and "error" in await resp.json(), "missing HTTP body rejection")
+    async with p.s.post(CHAT, json=visual(2)) as resp:
+        check(
+            resp.status == 400 and "pixel" in await resp.text(), "missing decoded pixel rejection"
+        )
+
+    async def one():
+        async with p.s.post(CHAT, json=visual(1)) as resp:
+            check(resp.status == 200, "valid image rejected")
+            usage = (await resp.json())["usage"]
+            check(
+                usage["prompt_tokens"] >= 64 and usage["completion_tokens"] > 0,
+                "incomplete image output",
+            )
+
+    await asyncio.gather(*(one() for _ in range(4)))
+    after = await wait_for(p.metrics, idle)
+    for key, n in {
+        "prepared_images_total": 4,
+        "prepared_image_tokens_total": 256,
+        "encoded_images_total": 4,
+        "vision_encode_seconds_count": 4,
+        "prompt_preparation_seconds_count": 5,
+        "preparation_wait_seconds_count": 5,
+    }.items():
+        check(get(after, key) - get(before, key) == n, key)
+    for key, n in {"invalid": 2, "success": 4}.items():
+        check(outcome(after, key) - outcome(before, key) == n, key)
+    return {
+        "encoded_images": 4,
+        "invalid": 2,
+        "kv_recovered": True,
+        "vision_seconds": get(after, "vision_encode_seconds_sum")
+        - get(before, "vision_encode_seconds_sum"),
+    }
+
+
 SCENARIOS = {
+    "inputs": (
+        inputs,
+        [
+            "--slots",
+            "4",
+            "--max-preparing",
+            "1",
+            "--max-request-bytes",
+            "8192",
+            "--max-source-pixels",
+            "8191",
+        ],
+    ),
     "sockets": (
         sockets,
         [

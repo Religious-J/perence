@@ -51,6 +51,44 @@ class TestService(unittest.IsolatedAsyncioTestCase):
             invalid[name, ()] += 1 if name in sc.ACTIVE else -1
             self.assertFalse(sc.idle(invalid))
 
+    def test_input_recovery_requires_no_blocked_or_detached_jobs(self):
+        active = {
+            "preparing_requests",
+            "waiting_preparation_requests",
+            "waiting_vision_requests",
+            "oldest_waiting_seconds",
+            "oldest_prefill_seconds",
+        }
+        self.assertTrue(active.issubset(sc.ACTIVE))
+        self.assertIn("inputs", sc.SCENARIOS)
+        self.assertEqual(sc.SCENARIOS["inputs"][1].count("--max-preparing"), 1)
+
+    def test_pixel_limit_probe_has_one_valid_rgb_frame_and_an_oversize_pair(self):
+        import base64
+        import struct
+        import zlib
+
+        for count in (1, 2):
+            body = sc.visual(count)
+            images = [i for i in body["messages"][0]["content"] if i["type"] == "image_url"]
+            self.assertEqual(len(images), count)
+            self.assertFalse(body["stream"])
+            for i in images:
+                url = i["image_url"]["url"]
+                self.assertTrue(url.startswith("data:image/png;base64,"))
+                raw = base64.b64decode(url.split(",")[1], validate=True)
+                self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(struct.unpack(">II", raw[16:24]), (64, 64))
+                pos = 8
+                while pos < len(raw):
+                    n = struct.unpack(">I", raw[pos : pos + 4])[0]
+                    checksum = struct.unpack(">I", raw[pos + 8 + n : pos + 12 + n])[0]
+                    self.assertEqual(zlib.crc32(raw[pos + 4 : pos + 8 + n]), checksum)
+                    pos += n + 12
+                self.assertEqual(pos, len(raw))
+        with self.assertRaises(ValueError):
+            sc.visual(0)
+
     async def test_waiting_is_bounded_and_checks_predicate(self):
         polls = iter([2, 4, 6])
 
