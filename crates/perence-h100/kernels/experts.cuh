@@ -62,6 +62,7 @@ struct Routes {
     float *warp_mid=nullptr;
     bool verify4_grouped=false;
     bool h20_verify4=false;
+    bool h20_row=false;
 };
 
 struct Workspace {
@@ -611,8 +612,10 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         }
         return launch<32,Block>(stream,x,xs,ids,expert,shared,ws);
     };
-    auto status=plan.block_input && warp_rows(m)
-        ?launch_warp(stream,x,xs,plan.prepared?ws.sorted:plan.ids,expert,shared,ws,plan.warp_mid)
+    if(plan.h20_row && (plan.block_input || !warp_rows(m))) return cudaErrorInvalidValue;
+    const int *direct=plan.prepared?ws.sorted:plan.ids;
+    auto status=plan.h20_row?launch_row_warp(stream,x,xs,direct,expert,shared,ws)
+        :plan.block_input && warp_rows(m)?launch_warp(stream,x,xs,direct,expert,shared,ws,plan.warp_mid)
         :plan.block_input?dispatch(std::true_type{}):dispatch(std::false_type{});
     if(status!=cudaSuccess)return status;
     if(plan.join) {

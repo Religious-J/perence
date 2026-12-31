@@ -7,7 +7,7 @@
 constexpr int warp_stage=(64+8)*128;
 static_assert(hidden==2048 && width==512 && routes==8);
 
-template<bool Gate,bool Local=false>
+template<bool Gate,bool Local=false,bool PerRow=false>
 __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const int *ids,
                                        Panel routed,Panel shared,Workspace ws,int column,float *mid=nullptr) {
     // Gate has four K stripes per output pair. Down uses two stripes
@@ -29,8 +29,9 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     const Panel panel=common?shared:routed;
     const int8_t *mat=(Gate?panel.gu:panel.down)+offset*K;
     const float *scales=(Gate?panel.gs:panel.ds)+(offset/128)*Blocks;
-    const int8_t *vec=Gate?((common?x:routed_input(ws))+token*K):ws.hq+rank*K;
-    const float *act=Gate?(common?xs+token:routed_scales(ws)+token*Blocks):ws.hs+rank*Blocks;
+    const int8_t *vec=Gate?(((PerRow || common)?x:routed_input(ws))+token*K):ws.hq+rank*K;
+    const float *act=Gate?((PerRow || common)?xs+token:routed_scales(ws)+token*Blocks)
+                         :ws.hs+rank*(PerRow?1:Blocks);
     extern __shared__ __align__(1024) int8_t buf[];
     unsigned base=unsigned(__cvta_generic_to_shared(buf));
     // Rotate the loads across CTAs, but save partials by logical K.
@@ -64,10 +65,11 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     int j=lane%Blocks;
-    float scale=common?1.f:scales[j+((Gate && lane>=16)?64:0)]*act[j];
-    const float *ss=Gate?shared.gs:shared.ds;
-    float sg=common?ss[row+lane%8]:1.f, su=common?ss[row+lane%8+Jump]:1.f;
-    float sx=common?act[0]:1.f;
+    float scale=(PerRow || common)?1.f:scales[j+((Gate && lane>=16)?64:0)]*act[j];
+    const float *ss=PerRow?(Gate?panel.gs:panel.ds)+id*N:(Gate?shared.gs:shared.ds);
+    float sg=(PerRow || common)?ss[row+lane%8]:1.f;
+    float su=(PerRow || common)?ss[row+lane%8+Jump]:1.f;
+    float sx=(PerRow || common)?act[0]:1.f;
     __shared__ float2 sums[Stripes][Blocks][8];
 
     float d[Steps][4]={};
@@ -98,8 +100,15 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
     #pragma unroll
     for(int k=0;k<Blocks;k++) {
         float2 v=sums[stripe][k][lane%8];
-        g=fmaf(v.x,__shfl_sync(0xffffffff,scale,k),g);
-        u=fmaf(v.y,__shfl_sync(0xffffffff,scale,(Gate?16:0)+k),u);
+        if constexpr(PerRow) {
+            // The native format has one weight scale per output. Keep the
+            // original ordered FP32 panel sum before either multiplication.
+            g+=v.x;
+            u+=v.y;
+        } else {
+            g=fmaf(v.x,__shfl_sync(0xffffffff,scale,k),g);
+            u=fmaf(v.y,__shfl_sync(0xffffffff,scale,(Gate?16:0)+k),u);
+        }
     }
     if(lane>=8) return;
     g=(g*sg)*sx; u=(u*su)*sx;
@@ -108,6 +117,22 @@ __device__ __forceinline__ void warp_dot(const int8_t *x,const float *xs,const i
         ws.terms[rank*hidden+row+lane]=ws.bf16_shared?rounded(g):g;
         ws.terms[rank*hidden+row+lane+Jump]=ws.bf16_shared?rounded(u):u;
     }
+}
+
+template<bool Gate>
+__global__ void row_warp(const int8_t *x,const float *xs,const int *ids,Panel r,Panel s,Workspace ws) {
+    if constexpr(Gate) cudaTriggerProgrammaticLaunchCompletion();
+    warp_dot<Gate,false,true>(x,xs,ids,r,s,ws,blockIdx.y);
+}
+
+inline cudaError_t launch_row_warp(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
+                                   Panel r,Panel s,Workspace ws) {
+    int count=ws.m*total;
+    row_warp<true><<<dim3(count,width/8),128,4*warp_stage,stream>>>(x,xs,ids,r,s,ws);
+    auto status=dependent(stream,count,128,0,quant_vec<1,true>,reinterpret_cast<float4*>(ws.terms),
+                          reinterpret_cast<int*>(ws.hq),ws.hs);
+    if(status!=cudaSuccess)return status;
+    return dependent(stream,dim3(count,hidden/32),128,2*warp_stage,row_warp<false>,x,xs,ids,r,s,ws);
 }
 
 template<bool Gate,bool Extra>

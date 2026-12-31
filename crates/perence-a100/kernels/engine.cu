@@ -634,8 +634,9 @@ struct Engine:Device {
         } else {
             a100_project(*this,x,l.router,low,m,256);
         }
+        dispatch.h20_row=h20.row && hopper::experts::warp_rows(m) && !l.gu.block128 && !l.shared_gu.bf16;
         if(!dispatch.prepared) dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
-                                                ws,l.gu.block128);
+                                                ws,l.gu.block128,dispatch.h20_row);
         if(l.gu.block128) dispatch.block_input=x;
         if(!dispatch.prepared)
 #else
