@@ -126,6 +126,19 @@ Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1EEEv
 /*0272*/ ACQBULK ;
 /*0273*/ LDG.E.128.STRONG.SM R8 ;
 /*0274*/ LDG.E.128.STRONG.SM R12 ;
+Function : _ZN8sparse809verify_qkILb1EEEv
+/*02d0*/ PREEXIT ;
+Function : _ZN8sparse809verify_pvILb1EEEv
+/*02d1*/ LDGSTS.E.BYPASS.128 ;
+/*02d2*/ PREEXIT ;
+/*02d3*/ ACQBULK ;
+/*02d4*/ LDG.E.128.STRONG.SM ;
+/*02d5*/ LDG.E.64.STRONG.SM ;
+Function : _ZN8sparse8013verify_merge4E
+/*02e1*/ PREEXIT ;
+/*02e2*/ ACQBULK ;
+/*02e3*/ LDG.E.STRONG.SM ;
+/*02e4*/ LDG.E.64.STRONG.SM ;
 Function : _ZN4hc8012verify_pair4E
 /*0290*/ LDG.E.EF.128 ;
 /*0291*/ ACQBULK ;
@@ -217,6 +230,30 @@ fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+}
+
+#[test]
+fn qsa_reads_scores_and_partial_outputs_only_after_their_producers() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in [
+        "02d0", "02d1", "02d2", "02d3", "02d4", "02d5", "02e1", "02e2", "02e3", "02e4",
+    ] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    for (wait, read) in [("02d3", "02d4"), ("02e2", "02e3")] {
+        let changed = CODE
+            .replace(&format!("/*{wait}*/ ACQBULK ;\n"), "")
+            .replace(
+                &format!("/*{read}*/"),
+                "/*early*/ LDG.E.64.STRONG.SM ;\nACQBULK ;",
+            );
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{read}");
     }
 }
 

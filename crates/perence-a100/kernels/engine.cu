@@ -505,6 +505,11 @@ struct Engine:Device {
         BF *blocks=keys+size_t(j)*layer_span*256*32;
 #ifdef PERENCE_HOPPER
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
+            if constexpr(std::is_pointer_v<Cache>) {
+                if(m==4 && packed_out && window && h20.split)
+                    return check(sparse80::project_short4(stream,rows,pages,buf,l.qn,l.kn,aux,
+                                cache,ix,l.ikn,raw,blocks,bf_input,scores));
+            }
             save_heads<<<dim3(19,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,ix,l.ikn,raw,blocks,len);
             if constexpr(std::is_pointer_v<Cache>) {
                 if(window && (packed_out || (m==1 && l.out.bf16)))

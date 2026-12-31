@@ -77,6 +77,7 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             "HMMA.16816.F32.BF16",
             ["PREEXIT", "ACQBULK"].as_slice(),
         ),
+        ("sparse809verify_qkILb1E", "PREEXIT", &[][..]),
         ("hopper12verify_head4E", "HMMA.16816.F32.BF16", &[][..]),
         ("hc804downILb1E", "PREEXIT", &[][..]),
         ("hc802upILb0ELb0ELb1E", "ACQBULK", &[][..]),
@@ -152,6 +153,30 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             })
     }) {
         return Err("expected separate HC pair weight and input loads".into());
+    }
+    // QSA may stage V or read the gate in parallel with its predecessor,
+    // but scores and partition outputs are not valid until the PDL wait.
+    for (symbol, pv) in [
+        ("sparse809verify_pvILb1E", true),
+        ("sparse8013verify_merge4E", false),
+    ] {
+        let data = if pv {
+            "LDG.E.128.STRONG.SM"
+        } else {
+            "LDG.E.STRONG.SM"
+        };
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    before.contains("PREEXIT")
+                        && (!pv || before.contains("LDGSTS.E"))
+                        && !before.contains(".STRONG.SM")
+                        && after.contains(data)
+                        && after.contains("LDG.E.64.STRONG.SM")
+                })
+        }) {
+            return Err(format!("missing QSA projection dependency in {symbol}"));
+        }
     }
     // The linked four-row GDN kernel consumes both QKV projections.
     // The pack can read z while waiting for the recurrent result.

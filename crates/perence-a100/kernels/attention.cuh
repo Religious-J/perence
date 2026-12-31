@@ -29,40 +29,6 @@ __device__ __forceinline__ float rotation(float a,float other,Row r,int col) {
     return fmaf(a,c,col>=32?other*s:-other*s);
 }
 
-template<class Cache,class Raw>
-__device__ __forceinline__ void write_qkv(const Row *rows,const int *pages,const Raw *qkv,
-                          const BF *qn,const BF *kn,float *query,Cache cache) {
-    int head=blockIdx.x,i=blockIdx.y,c=threadIdx.x;
-    Row r=rows[i];
-    int offset=head<16?head*512:8192+(head-16)*256;
-    const auto *p=qkv+i*9216+offset;
-    const BF *w=head<16?qn:kn;
-    float a=p[c], b=p[c+128];
-    float inv=norm_inv(a*a+b*b,256);
-    float y=a*inv*(1.f+float(w[c]));
-    float z=b*inv*(1.f+float(w[c+128]));
-    if(c<64) y=rotation(y,float(p[c^32])*inv*(1.f+float(w[c^32])),r,c);
-    if(head<16) {
-        float *dst=query+i*4096+head*256;
-        dst[c]=y;
-        dst[c+128]=z;
-    } else if constexpr(std::is_pointer_v<Cache>) {
-        BF *dst=cache+size_t(physical(pages,r.slot,r.pos))*1024+(head-16)*256;
-        dst[c]=y;
-        dst[c+128]=z;
-        dst[c+512]=p[512+c];
-        dst[c+640]=p[640+c];
-    } else {
-        cache.store(physical(pages,r.slot,r.pos),head-16,c,y,z,p[512+c],p[640+c]);
-    }
-}
-
-template<class Cache,class Raw>
-__global__ void qkv_store(const Row *rows,const int *pages,const Raw *qkv,
-                          const BF *qn,const BF *kn,float *query,Cache cache) {
-    write_qkv(rows,pages,qkv,qn,kn,query,cache);
-}
-
 namespace sparse80 {
 
 __device__ __forceinline__ uint2 packed(float a,float b) {
@@ -89,6 +55,45 @@ __device__ __forceinline__ void pack_query(float *x,int c,float value) {
     if(!(c&9)) *reinterpret_cast<uint4*>(x+query_column(c))={a.x,h,a.y,l};
 }
 
+}
+
+template<bool Pack=false,class Cache,class Raw>
+__device__ __forceinline__ void write_qkv(const Row *rows,const int *pages,const Raw *qkv,
+                          const BF *qn,const BF *kn,float *query,Cache cache) {
+    int head=blockIdx.x,i=blockIdx.y,c=threadIdx.x;
+    Row r=rows[i];
+    int offset=head<16?head*512:8192+(head-16)*256;
+    const auto *p=qkv+i*9216+offset;
+    const BF *w=head<16?qn:kn;
+    float a=p[c], b=p[c+128];
+    float inv=norm_inv(a*a+b*b,256);
+    float y=a*inv*(1.f+float(w[c]));
+    float z=b*inv*(1.f+float(w[c+128]));
+    if(c<64) y=rotation(y,float(p[c^32])*inv*(1.f+float(w[c^32])),r,c);
+    if(head<16) {
+        float *dst=query+i*4096+head*256;
+        if constexpr(Pack) {
+            sparse80::pack_query(dst,c,y);
+            sparse80::pack_query(dst,c+128,z);
+        } else {
+            dst[c]=y;
+            dst[c+128]=z;
+        }
+    } else if constexpr(std::is_pointer_v<Cache>) {
+        BF *dst=cache+size_t(physical(pages,r.slot,r.pos))*1024+(head-16)*256;
+        dst[c]=y;
+        dst[c+128]=z;
+        dst[c+512]=p[512+c];
+        dst[c+640]=p[640+c];
+    } else {
+        cache.store(physical(pages,r.slot,r.pos),head-16,c,y,z,p[512+c],p[640+c]);
+    }
+}
+
+template<class Cache,class Raw>
+__global__ void qkv_store(const Row *rows,const int *pages,const Raw *qkv,
+                          const BF *qn,const BF *kn,float *query,Cache cache) {
+    write_qkv(rows,pages,qkv,qn,kn,query,cache);
 }
 
 constexpr int raw_width=8;
@@ -143,10 +148,10 @@ __device__ __forceinline__ void store_raw(Row r,const int *pages,const float *x,
     if((r.pos&3)==0 && !c) *reinterpret_cast<int2*>(target+384)={r.rope,r.reserved};
 }
 
-template<class Cache>
+template<bool Pack=false,class Cache>
 __global__ void save_heads(const Row *rows,const int *pages,const float *qkv,const BF *qn,const BF *kn,
                            float *query,Cache cache,const float *ix,const BF *key_norm,BF *raw,BF *keys,int len) {
-    if(blockIdx.x<18) return write_qkv(rows,pages,qkv,qn,kn,query,cache);
+    if(blockIdx.x<18) return write_qkv<Pack>(rows,pages,qkv,qn,kn,query,cache);
     int i=blockIdx.y;
     compress_at(rows,pages,raw,key_norm,keys,ix,len,128,i);
     store_raw(rows[i],pages,ix+i*128,raw);

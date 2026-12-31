@@ -21,6 +21,57 @@ template<class T> bool exact(const T *a,const T *b,size_t n,const char *which){
     return true;
 }
 }
+// Compare all persisted KV/index state and the input to the BF16 output
+// projection. The optimized path stores the two BF16 query parts once.
+static void projection_chain(cudaStream_t s) {
+    constexpr int raw_size=Pages*256*raw_width,key_size=Pages*256*32;
+    Buffer<int> pages(4096);
+    Buffer<Row> rows(4);
+    Buffer<float> qkv(4*9216),ix(4*128),q(4*4096),packed(4*4096);
+    Buffer<BF> qn(256),kn(256),ikn(128),cache(Stride),test(Stride);
+    Buffer<BF> raw(raw_size),other_raw(raw_size),keys(key_size),other_keys(key_size);
+    Buffer<float> a(Words+256),b(Words+256);
+    Buffer<BF> ref(4*4096+32),got(4*4096+32);
+    for(int i=0;i<Pages;i++)pages[i]=(i*7+4)%Pages;
+    for(int i=0;i<256;i++){qn[i]=BF(sample(i+5));kn[i]=BF(sample(i+7));}
+    for(int i=0;i<128;i++)ikn[i]=BF(sample(i+103));
+    for(int i=0;i<Stride;i++)cache[i]=test[i]=BF(sample(i+733)*2.f);
+    // Start with valid metadata for a partial group at a page boundary.
+    for(int i=0;i<raw_size;i++)raw[i]=other_raw[i]=BF(0.f);
+    for(int i=0;i<key_size;i++)keys[i]=other_keys[i]=BF(0.f);
+    auto run=[&]{
+        save_heads<<<dim3(19,4),128,0,s>>>(rows.p,pages.p,qkv.p,qn.p,kn.p,q.p,cache.p,ix.p,
+                                            ikn.p,raw.p,keys.p,4);
+        check_cuda(sparse80::short_verify(s,rows.p,pages.p,qkv.p,q.p,cache.p,ref.p,4,a.p));
+        check_cuda(sparse80::project_short4(s,rows.p,pages.p,qkv.p,qn.p,kn.p,packed.p,test.p,
+                    ix.p,ikn.p,other_raw.p,other_keys.p,got.p,b.p));
+    };
+    auto g=make_graph(s,run);
+    for(int count:{129,130,131,132,255,256,257,258,511,512,513,1023,1024,1025,1152,2047,2048,2049,2050,2051}) {
+        for(int j=0;j<4;j++)rows[j]={0,count-4+j,count+10*j,0,0,0,-1,12345};
+        for(size_t j=0;j<qkv.n;j++)qkv[j]=sample(j+151+count*41)*2.f;
+        for(size_t j=0;j<ix.n;j++)ix[j]=sample(j+count*73);
+        std::fill_n(ref.p,ref.n,BF(-37));std::fill_n(got.p,got.n,BF(-37));
+        std::fill_n(a.p,a.n,0.f);std::fill_n(b.p,b.n,0.f);
+        if(count==129) run(); else check_cuda(cudaGraphLaunch(g,s));
+        check_cuda(cudaStreamSynchronize(s));
+        for(int i=0;i<4*4096;i+=16)for(int j=0;j<16;j++) {
+            int pos=(j%8/2)*8+(j/8)*2+j%2;
+            BF h=BF(q[i+j]),l=BF(q[i+j]-float(h));
+            auto v=reinterpret_cast<BF*>(packed.p+i);
+            if(std::memcmp(&h,v+pos,sizeof(BF)) ||
+               std::memcmp(&l,v+pos+4,sizeof(BF))) std::exit(10);
+        }
+        if(!exact(ref.p,got.p,got.n,"projection input") ||
+           !exact(a.p,b.p,4*16*4*258,"pre-merge") ||
+           std::memcmp(cache.p,test.p,Stride*sizeof(BF)) ||
+           std::memcmp(raw.p,other_raw.p,raw_size*sizeof(BF)) ||
+           std::memcmp(keys.p,other_keys.p,key_size*sizeof(BF))) std::exit(11);
+        for(size_t j=Words;j<b.n;j++)if(b[j]!=0.f) std::exit(12);
+    }
+    check_cuda(cudaGraphExecDestroy(g));
+    std::printf("PASS four-row QSA projection chain, query components, KV and index\n");
+}
 int main(int argc,char**){
     for(int pos:{1,64,128,129,2048,2051,2052,4096})
         for(int batch:{1,2,64})for(int m=1;m<=8;++m)for(int tail:{0,1}) {
@@ -32,6 +83,7 @@ int main(int argc,char**){
         if(sparse80::window_key(i,true)==sparse80::window_key(i+1,false))return 8;
     }
     cudaStream_t s;check_cuda(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
+    projection_chain(s);
     Buffer<Row> rows(Max);
     Buffer<int> pages(Slots*4096),top(Max*512);
     Buffer<float> qkv(Max*9216),query(Max*4096),a(Words+256),b(Words+256);
