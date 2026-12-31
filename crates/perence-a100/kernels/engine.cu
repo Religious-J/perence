@@ -476,7 +476,9 @@ struct Engine:Device {
             transitions.trace(stream,rows,batch,len,buf,l.conv,cv,aux,
                 convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j,linked);
 #ifdef PERENCE_HOPPER
-        } else if(h20.split && m==1 && batch==1 && l.qkv.bf16 && l.out.bf16) {
+        } else if(m==1 && batch==1 &&
+                  ((h20.split && l.qkv.bf16 && l.out.bf16) ||
+                   (linked && h20.row && !l.qkv.bf16 && !l.out.bf16))) {
             check(hopper::decode_gdn<30>(stream,rows,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid));
 #endif
         } else if(batch) {
@@ -509,7 +511,8 @@ struct Engine:Device {
             return;
         }
         if(!l.out.bf16) {
-            hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
+            if(h20.row_gate(m,linked)) check(hopper::linked_gate(stream,mid,buf,l.norm,xq,xs));
+            else hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
             check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
             return;
         }
@@ -727,8 +730,8 @@ struct Engine:Device {
 #endif
                     hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,saved,m,width);
 #ifdef PERENCE_HOPPER
-                pipeline=h20.row && verify && m==4 && !sparse && batch==1 && !tail && !pack.count;
-                if(pipeline) check(hopper::row_qkv(stream,xq,xs,l.qkv.w,l.qkv.scale,buf));
+                pipeline=h20.row_gdn(m,batch,tail,pack.count,verify,sparse,l.out.bf16!=nullptr);
+                if(pipeline) check(hopper::row_qkv(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m));
                 else
 #endif
                     check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));

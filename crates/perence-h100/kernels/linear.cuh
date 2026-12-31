@@ -240,8 +240,9 @@ void slice_product(const int8_t *__restrict__ x,const float *__restrict__ xs,con
 }
 
 inline cudaError_t row_qkv(cudaStream_t s,const int8_t *x,const float *xs,
-                            const int8_t *w,const float *ws,float *y) {
-    return dependent(s,12288/32,128,0,slice_product<8,true>,x,xs,w,ws,y,4,12288,2048);
+                            const int8_t *w,const float *ws,float *y,int rows=4) {
+    if(rows!=4 && rows!=1)return cudaErrorInvalidValue;
+    return dependent(s,12288/32,128,0,slice_product<8,true>,x,xs,w,ws,y,rows,12288,2048);
 }
 
 template<int Rows>

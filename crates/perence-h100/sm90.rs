@@ -293,6 +293,7 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     for (symbol, state) in [
         ("verification6singleILi30ELb1E", true),
         ("hopper13overlap_deltaE", false),
+        ("hopper12overlap_gateE", false),
     ] {
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(symbol))
@@ -305,6 +306,10 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
                         before.contains("PREEXIT")
                             && before.contains("LDG.E.128")
                             && after.contains("LDG.E.128")
+                            && (!symbol.contains("overlap_gate")
+                                || (!before.contains(".STRONG.SM")
+                                    && after.contains("LDG.E.128.STRONG.SM")
+                                    && after.contains("F2FP.SATFINITE.E4M3.F32")))
                     }
                 })
         }) {

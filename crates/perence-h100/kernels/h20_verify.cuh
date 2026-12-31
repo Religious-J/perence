@@ -16,6 +16,15 @@ struct H20Verify {
     bool commit_prefix(int batch,int len,int tail,bool verify) const {
         return (enabled || row) && verify && batch==1 && !tail && len>=2 && len<=4;
     }
+    bool row_gdn(int m,int batch,int tail,int groups,bool verify,bool sparse,bool bf_out) const {
+        return row && !sparse && batch==1 && !tail && !groups &&
+               (verify?m==4:(m==1 && !bf_out));
+    }
+    bool row_gate(int m,bool linked) const {
+        // The 1024-thread E4M3 pack can hide sigmoid latency for one
+        // token. Four such CTAs contend with the recurrent state update.
+        return row && m==1 && linked;
+    }
     bool link_mix(int rows,bool injection) const {
         return injection && ((row && rows==4) || ((enabled || row) && rows==1));
     }

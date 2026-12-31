@@ -14,6 +14,16 @@ int main() {
                 bool mapped=graphs && (per_row || want || (!spec && official));
                 if(row.map_exchange(graphs,spec,official)!=mapped) return 10;
             }
+            for(int m:{1,2,3,4,5,8})for(bool verify:{false,true}) {
+                bool on=per_row && (verify?m==4:m==1);
+                if(row.row_gdn(m,1,0,0,verify,false,false)!=on ||
+                   row.row_gdn(m,2,0,0,verify,false,false) ||
+                   row.row_gdn(m,1,1,0,verify,false,false) ||
+                   row.row_gdn(m,1,0,1,verify,false,false) ||
+                   row.row_gdn(m,1,0,0,verify,true,false) ||
+                   row.row_gdn(m,1,0,0,verify,false,true)!=(on && verify))return 12;
+                if(row.row_gate(m,on)!=(on && m==1) || row.row_gate(m,false))return 13;
+            }
             for(int count:{1,2,3,4,5,8}) {
                 if(row.commit_prefix(1,count,0,true)!=((want || per_row) && count>=2 && count<=4) ||
                    row.commit_prefix(2,count,0,true) || row.commit_prefix(1,count,1,true) ||

@@ -148,6 +148,12 @@ Function : _ZN6hopper13overlap_deltaE
 /*0257*/ LDG.E.128 R12 ;
 /*0258*/ ACQBULK ;
 /*0259*/ LDG.E.128 R4 ;
+Function : _ZN6hopper12overlap_gateE
+/*04c0*/ PREEXIT ;
+/*04c1*/ LDG.E.128 R12 ;
+/*04c2*/ ACQBULK ;
+/*04c3*/ LDG.E.128.STRONG.SM R4 ;
+/*04c4*/ F2FP.SATFINITE.E4M3.F32 R4 ;
 Function : _ZN6hopper11verify_out4E
 /*0260*/ UTMALDG.3D [UR24], [UR4] ;
 /*0261*/ ACQBULK ;
@@ -455,6 +461,21 @@ fn qsa_reads_scores_and_partial_outputs_only_after_their_producers() {
             );
         assert!(sm90::verify(&changed, REPORT).is_err(), "{read}");
     }
+}
+
+#[test]
+fn row_gate_waits_for_recurrent_output_and_converts_to_e4m3() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for marker in ["04c0", "04c1", "04c2", "04c3", "04c4"] {
+        let edited = CODE
+            .lines()
+            .filter(|line| !line.contains(marker))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&edited, REPORT).is_err(), "{marker}");
+    }
+    let early = CODE.replace("/*04c2*/", "/*early*/ LDG.E.128.STRONG.SM R4 ;\n/*04c2*/");
+    assert!(sm90::verify(&early, REPORT).is_err());
 }
 
 #[test]
