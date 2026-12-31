@@ -392,10 +392,10 @@ public:
 }
 
 __global__ void commit_history(const Row *rows,const int *take,int len,int slots,int m,
-                               float *conv,float *ple,const float *trace,const float *lex) {
+                               float *conv,float *ple,const float *trace,const float *lex,int prefix=0) {
     int ch=blockIdx.x*256+threadIdx.x,layer=blockIdx.y-1,b=blockIdx.z;
     int start=b*len,slot=rows[start].slot;
-    int history=layer<0?9:3,n=take[b];
+    int history=layer<0?9:3,n=prefix?prefix:take[b];
     const float *src=layer<0?lex:trace+size_t(layer)*m*8192;
     float *dst=(layer<0?ple+slot*ple_words:conv+size_t(layer*slots+slot)*conv_words)+ch;
     for(int i=0;i<history;i++){

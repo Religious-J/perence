@@ -3,6 +3,11 @@
 #include <stdexcept>
 
 namespace hopper {
+// len is in [2,4], count in [1,len]. Both affect the captured kernels.
+inline constexpr unsigned commit_key(int len,int count) {
+    return len*8+count;
+}
+
 struct H20Verify {
     bool enabled=false,split=false;
     static H20Verify select(const char *flag,int sms,bool official,int version) {

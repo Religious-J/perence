@@ -241,6 +241,8 @@ struct Engine:Device {
     bool verify_projection{};
     bool verify_output{};
     hopper::H20Verify h20;
+    bool prefix_commit{};
+    Graphs<9> commit_plans;
 #endif
     PageMemory arena;
     IndexMemory index;
@@ -830,6 +832,9 @@ struct Engine:Device {
         }
         bool window=false;
 #ifdef PERENCE_HOPPER
+        // A tail can change arrange()'s scratch offsets. Never capture it
+        // in a graph keyed only by verification and accepted lengths.
+        prefix_commit=h20.enabled && (mode&8) && batch==1 && !tail && len<=4;
         window=h20.enabled && !arena.scales() && (len==1 || ((mode&8) && verify_output))
             && sparse80::verify_window(batch,len,tail,max_pos);
 #endif
@@ -1025,6 +1030,22 @@ extern "C" int q4_native_commit(Engine *e,const int *take,int batch,int len) {
             for(int j=0;j<take[i];j++) positions[count++]=i*len+j;
         }
         auto s=e->stream;
+#ifdef PERENCE_HOPPER
+        if(e->prefix_commit && batch==1 && len<=4) {
+            // With one request, positions are exactly 0..count-1. Reuse
+            // the verified rows and taps, and pass count by value.
+            e->transitions.commit(len,1,take);
+            auto prefix=[&] {
+                commit_history<<<dim3(32,31),256,0,s>>>(e->rows,nullptr,len,e->slots,len,
+                    e->conv,e->history,e->convolutions,e->lexical,count);
+                check(e->draft.ingest(*e,e->rows,e->taps,count));
+            };
+            if(e->graphs) e->commit_plans.run(s,hopper::commit_key(len,count),prefix);
+            else prefix();
+            check(cudaStreamSynchronize(s));
+            return;
+        }
+#endif
         check(cudaMemcpyAsync(e->accepted,take,batch*4,cudaMemcpyHostToDevice,s));
         e->transitions.commit(len,batch,take);
         commit_history<<<dim3(32,31,batch),256,0,s>>>(e->rows,e->accepted,len,e->slots,m,
