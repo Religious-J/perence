@@ -192,9 +192,10 @@ inline void project_quant(cudaStream_t s,const float *raw,const BF *packed,const
     else side_quant<true><<<dim3(n/8+(m<16?m:16),(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
 }
 
-template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false,bool RoundAdd=false>
+template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false,bool RoundAdd=false,bool BfAdd=false>
 __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ out,
-                     BF *__restrict__ rounded,const float *__restrict__ prev,const float *__restrict__ inj,
+                     BF *__restrict__ rounded,const std::conditional_t<BfAdd,BF,float> *__restrict__ prev,
+                     const float *__restrict__ inj,
                      q4::experts::Reduction reduced={}) {
 #ifdef PERENCE_HOPPER
     if constexpr(!Stats && Groups<=1) cudaTriggerProgrammaticLaunchCompletion();
@@ -770,14 +771,16 @@ inline void compress(D &d,const BF *down,const BF *inject,const BF *up,float *sc
 #include "../../perence-h100/kernels/compress.cuh"
 #endif
 
-template<class D>
+template<bool BfAdd=false,class D>
 inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const BF *up,const BF *inject,
-                            float *aux,float *,float *buf,float *inj,float *out,int m,const float *previous,
+                            float *aux,float *,float *buf,float *inj,float *out,int m,
+                            const std::conditional_t<BfAdd,BF,float> *previous,
                             q4::experts::Reduction reduced={}) {
     int parts=hc80::contiguous(down,inject,up)?hc80::compression_parts(m):0;
     auto normalized=d.bf_input+(parts?m*256:0);
     if(reduced.terms) hc80::apply_experts(d.stream,res,norm,aux,normalized,inj,reduced,m);
-    else if(previous) hc80::norm<true,true><<<dim3(4,m),512,0,d.stream>>>(res,norm,aux,normalized,previous,inj);
+    else if(previous) hc80::norm<true,true,0,false,false,false,BfAdd><<<dim3(4,m),512,0,d.stream>>>(
+        res,norm,aux,normalized,previous,inj);
     else hc80::norm<false,true><<<dim3(4,m),512,0,d.stream>>>(res,norm,aux,normalized,nullptr,nullptr);
     if(m<=1024) {
         hc80::tiled_down(d.stream,d.bf_input,down,inject,buf,m);

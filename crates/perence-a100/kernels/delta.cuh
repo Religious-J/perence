@@ -89,22 +89,22 @@ inline void tail(cudaStream_t stream,const Row* rows,int batch,int len,const flo
     else step<4,false,false,Layers><<<dim3(8,32,batch),128,0,stream>>>(rows,len,qkv,ab,a_log,bias,state,y);
 }
 
-template<int Span,bool Full,int Stride>
-__device__ __forceinline__ void window(const Row *rows,int len,const float *x,const BF *filter,
+template<int Span,bool Full,int Stride,class Raw>
+__device__ __forceinline__ void window(const Row *rows,int len,const Raw *x,const BF *filter,
                                         float *history,float *dest,int channel,int base) {
     int first=blockIdx.y*Span;
-    const float *src=x+base*12288+channel;
+    const auto *src=x+base*12288+channel;
     float4 w=unpack4(filter+channel*4);
     float a,b,c;
     if(!first) {
         float *slot=history+size_t(rows[base].slot)*24576+channel;
         a=slot[0];b=slot[8192];c=slot[16384];
         if(Full || len>=3) {
-            const float *last=src+(len-3)*12288;
+            const auto *last=src+(len-3)*12288;
             slot[0]=last[0];slot[8192]=last[12288];slot[16384]=last[24576];
         } else {
             slot[0]=len==1?b:c;
-            slot[8192]=len==1?c:src[0];
+            slot[8192]=len==1?c:float(src[0]);
             slot[16384]=src[(len-1)*12288];
         }
     } else {
@@ -167,8 +167,8 @@ __device__ __forceinline__ uint4 pack(const float *x) {
     return split(x[0],x[1],x[8],x[9]);
 }
 
-template<bool Packed=false,bool Filter=false>
-__global__ void factors(int len,const float *__restrict__ qkv,const float *__restrict__ ab,
+template<bool Packed=false,bool Filter=false,class Raw=float>
+__global__ void factors(int len,const Raw *__restrict__ qkv,const float *__restrict__ ab,
                         const BF *__restrict__ a_log,const BF *__restrict__ bias,Tile *__restrict__ tiles,
                         const int2 *spans=nullptr,const Row *rows=nullptr,const BF *filter=nullptr,
                         float *history=nullptr,float *values=nullptr) {
@@ -198,9 +198,13 @@ __global__ void factors(int len,const float *__restrict__ qkv,const float *__res
     }
     #pragma unroll
     for(int t=warp;t<16;t+=8) {
-        const float *x=qkv+(base+t)*8192+kh*128+4*lane;
-        float4 a=load4(Filter ? q+132*t+lane*4 : x);
-        float4 b=load4(Filter ? k+132*t+lane*4 : x+2048);
+        float4 a,b;
+        if constexpr(Filter) {
+            a=load4(q+132*t+lane*4);b=load4(k+132*t+lane*4);
+        } else {
+            const auto *x=qkv+(base+t)*8192+kh*128+4*lane;
+            a=load4(x);b=load4(x+2048);
+        }
         *reinterpret_cast<float4*>(&q[132*t+lane*4])=scaled(a,rsqrtf(warp_sum(dot4(a,a))+1.e-6f)*0.08838834764831845f);
         *reinterpret_cast<float4*>(&k[132*t+lane*4])=scaled(b,rsqrtf(warp_sum(dot4(b,b))+1.e-6f));
     }

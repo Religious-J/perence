@@ -29,19 +29,19 @@ __device__ __forceinline__ float rotation(float a,float other,Row r,int col) {
     return fmaf(a,c,col>=32?other*s:-other*s);
 }
 
-template<class Cache>
-__device__ __forceinline__ void write_qkv(const Row *rows,const int *pages,const float *qkv,
+template<class Cache,class Raw>
+__device__ __forceinline__ void write_qkv(const Row *rows,const int *pages,const Raw *qkv,
                           const BF *qn,const BF *kn,float *query,Cache cache) {
     int head=blockIdx.x,i=blockIdx.y,c=threadIdx.x;
     Row r=rows[i];
     int offset=head<16?head*512:8192+(head-16)*256;
-    const float *p=qkv+i*9216+offset;
+    const auto *p=qkv+i*9216+offset;
     const BF *w=head<16?qn:kn;
     float a=p[c], b=p[c+128];
     float inv=norm_inv(a*a+b*b,256);
     float y=a*inv*(1.f+float(w[c]));
     float z=b*inv*(1.f+float(w[c+128]));
-    if(c<64) y=rotation(y,p[c^32]*inv*(1.f+float(w[c^32])),r,c);
+    if(c<64) y=rotation(y,float(p[c^32])*inv*(1.f+float(w[c^32])),r,c);
     if(head<16) {
         float *dst=query+i*4096+head*256;
         dst[c]=y;
@@ -57,8 +57,8 @@ __device__ __forceinline__ void write_qkv(const Row *rows,const int *pages,const
     }
 }
 
-template<class Cache>
-__global__ void qkv_store(const Row *rows,const int *pages,const float *qkv,
+template<class Cache,class Raw>
+__global__ void qkv_store(const Row *rows,const int *pages,const Raw *qkv,
                           const BF *qn,const BF *kn,float *query,Cache cache) {
     write_qkv(rows,pages,qkv,qn,kn,query,cache);
 }
@@ -958,9 +958,9 @@ __device__ __forceinline__ void fetch_dense(BF *tile,Cache cache,int token,int v
     __pipeline_commit();
 }
 
-template<bool Staged>
+template<bool Staged,class Raw>
 __device__ __forceinline__ void finish_short(float *tile,const float4 (&out)[16],float2 a,float2 b,
-                                             const float *gate,float *dst,int n) {
+                                             const Raw *gate,Raw *dst,int n) {
     __shared__ float2 summary[8][4];
     __shared__ float scales[8][4];
     int t=threadIdx.x,part=t/32,head=t%4*2,g=t%32/4;
@@ -1006,7 +1006,11 @@ __device__ __forceinline__ void finish_short(float *tile,const float4 (&out)[16]
             v.w=fmaf(s,z.w,v.w);
         }
         auto w=load4(gate+h*512+c*4);
-        *reinterpret_cast<float4*>(dst+j*4)={v.x*logistic(w.x),v.y*logistic(w.y),v.z*logistic(w.z),v.w*logistic(w.w)};
+        float4 r={v.x*logistic(w.x),v.y*logistic(w.y),v.z*logistic(w.z),v.w*logistic(w.w)};
+        if constexpr(std::is_same_v<Raw,BF>) {
+            auto *p=reinterpret_cast<__nv_bfloat162*>(dst+j*4);
+            p[0]=__floats2bfloat162_rn(r.x,r.y);p[1]=__floats2bfloat162_rn(r.z,r.w);
+        } else *reinterpret_cast<float4*>(dst+j*4)=r;
     }
 }
 
@@ -1014,11 +1018,12 @@ __device__ __forceinline__ int split_count(int count,int parts) {
     return count/4<=512?min(4,parts):parts;
 }
 
-template<bool Split,int Warps=1,class Cache=const BF*>
+template<bool Split,int Warps=1,class Cache=const BF*,class Raw=float>
 __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pages,
-                        const float *__restrict__ qkv,const float *__restrict__ query,
+                        const Raw *__restrict__ qkv,const float *__restrict__ query,
                         Cache cache,const int *__restrict__ top,
-                        float *__restrict__ output,float2 *__restrict__ stats,int len=1) {
+                        Raw *__restrict__ output,float2 *__restrict__ stats,int len=1) {
+    static_assert(std::is_same_v<Raw,float> || (Split && Warps==4));
     constexpr bool fused=Split && Warps>1,dense=!Split && Warps>1;
     constexpr bool staged=!dense && !std::is_pointer_v<Cache>;
     constexpr int width=dense?8192:4096;
@@ -1202,8 +1207,8 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
     }
     constexpr int gap=staged?1:8;
     int offset=staged?2*g:g;
-    const float *gate=qkv+b*9216+head*512+256+offset;
-    float *dst=output+b*4096+head*256+offset;
+    const auto *gate=qkv+b*9216+head*512+256+offset;
+    auto *dst=output+b*4096+head*256+offset;
     #pragma unroll
     for(int j=0;j<16;j++) {
         float4 o=out[j];
@@ -1246,12 +1251,18 @@ inline void split_grouped(cudaStream_t stream,const Row *rows,const int *pages,c
     merge<<<m*16,256,0,stream>>>(rows,qkv,scratch,stats,out,parts);
 }
 
+template<class Cache,class Raw>
+inline int short_bytes() {
+    constexpr int bytes=4*16384+(std::is_pointer_v<Cache> ? 0 : 4*2048);
+    static const auto setup=cudaFuncSetAttribute(grouped<true,4,Cache,Raw>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
+    return setup==cudaSuccess?bytes:0;
+}
+
 template<class Cache>
 inline void short_attention(cudaStream_t stream,const Row *rows,const int *pages,const float *qkv,
                             const float *query,Cache cache,const int *top,float *out,int m,float *scratch) {
-    constexpr int bytes=4*16384+(std::is_pointer_v<Cache> ? 0 : 4*2048);
-    static const auto setup=cudaFuncSetAttribute(grouped<true,4,Cache>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
-    int full=setup==cudaSuccess && m>96?m:0;
+    int bytes=short_bytes<Cache,float>();
+    int full=bytes && m>96?m:0;
     if(full) grouped<true,4><<<full*2,128,bytes,stream>>>(rows,pages,qkv,query,cache,top,out,nullptr);
     for(int i=full;i<m;i+=120) split_grouped(stream,rows+i,pages,qkv+i*9216,query+i*4096,cache,
         top+i*512,out+i*4096,std::min(m-i,120),scratch,4);

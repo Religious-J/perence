@@ -10,6 +10,11 @@ inline constexpr unsigned commit_key(int len,int count) {
 
 struct H20Verify {
     bool enabled=false,split=false;
+    bool pack_prompt(int batch,int len,int tail,int groups,bool verify) const {
+        // Only these dimensions were validated for BF16 GEMM output and
+        // complete 16-row GDN tiles. Other spans keep the materialized path.
+        return split && !verify && batch==1 && !tail && !groups && len>=256 && len<=1024 && !(len%16);
+    }
     static H20Verify select(const char *flag,int sms,bool official,int version) {
         if(flag && std::strcmp(flag,"0") && std::strcmp(flag,"1"))
             throw std::invalid_argument("PERENCE_H20_VERIFY must be 0 or 1");

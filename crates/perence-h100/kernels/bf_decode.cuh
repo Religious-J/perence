@@ -135,7 +135,8 @@ __global__ void delta_pack(const float *raw,const float *x,const BF *norm,BF *pa
 
 // Verify uses the same delta normalization as delta_norm, packing each row
 // directly for the BF16 GEMM instead of materializing an FP32 activation.
-__global__ void delta_pack_rows(const float *raw,const float *x,const BF *norm,BF *packed) {
+template<class Raw>
+__global__ void delta_pack_rows(const float *raw,const Raw *x,const BF *norm,BF *packed) {
     int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x;
     auto f=delta_values(raw,x,norm,row,4*t);
     reinterpret_cast<uint2*>(packed)[row*1024+t]={hc80::pair(f.x,f.y),hc80::pair(f.z,f.w)};

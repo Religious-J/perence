@@ -11,6 +11,7 @@
 #include "../../perence-h100/kernels/bf_decode.cuh"
 #include "../../perence-h100/kernels/short_verify.cuh"
 #include "../../perence-h100/kernels/h20_verify.cuh"
+#include "../../perence-h100/kernels/prompt_project.cuh"
 #endif
 
 constexpr int vocab=248320;
@@ -393,6 +394,36 @@ struct Engine:Device {
     }
 
 #ifdef PERENCE_HOPPER
+    // The prompt mix already produced a packed copy for the side projection.
+    // Keep QKV and O in BF16 at the two existing rounding boundaries. Neither
+    // activation escapes this layer. GDN state and the residual stay FP32.
+    void prompt_block(const Layer &l,int layer,int m,int width,int stride,int bytes) {
+        auto *raw=reinterpret_cast<BF*>(buf);
+        check(hopper::prompt_project(handle,bf_input+256*m,l.qkv.bf16,raw,m,l.qkv.n,2048));
+        if(layer%4==3) {
+            size_t first=size_t(layer/4)*layer_span*256;
+            auto run=[&](auto cache){
+                qkv_store<<<dim3(18,m),128,0,stream>>>(rows,pages,raw,l.qn,l.kn,aux,cache);
+                launch_index(stream,rows,pages,ix,l.iqn,l.ikn,raw_keys+first*raw_width,keys+first*32,
+                             m,m,stride,scores,top,width);
+                sparse80::grouped<true,4><<<m*2,128,bytes,stream>>>(rows,pages,raw,aux,cache,top,bf_input,nullptr);
+            };
+            if(arena.scales()) run(hopper::History{reinterpret_cast<int8_t*>(kv)+first*1024,arena.scales()+first*4});
+            else run(kv+first*1024);
+        } else {
+            int j=layer-layer/4;
+            float *memory=ssm+size_t(j)*state_words,*cv=conv+size_t(j)*slots*conv_words;
+            a100_delta::factors<false,true><<<dim3(16,m/16),256,0,stream>>>(m,raw,ab,l.decay,l.dt,
+                static_cast<a100_delta::Tile*>(workspace),nullptr,rows,l.conv,cv,aux);
+            a100_delta::recur<30>(stream,rows,1,m,aux,memory,mid,workspace);
+            hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,raw,l.norm,bf_input);
+        }
+        auto *out=reinterpret_cast<BF*>(y);
+        check(hopper::prompt_project(handle,bf_input,l.out.bf16,out,m,2048,4096));
+        const auto &h=l.mlp;
+        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out);
+    }
+
     // BF16 rows, 2048 outputs each. The two batches read disjoint halves
     // of each 4096-wide weight row. Keep their FP32 results in mid so
     // the following residual norm can reduce them before BF16 rounding.
@@ -565,6 +596,9 @@ struct Engine:Device {
         bool verify=mode&8,feed=mode&4;
         q4::experts::Reduction pending{};
 #ifdef PERENCE_HOPPER
+        const bool prompt=h20.pack_prompt(batch,len,tail,pack.count,verify) && workspace;
+        const int bytes=prompt && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
+                                                   : sparse80::short_bytes<BF*,BF>()) : 0;
         if(exchange.use(m,tail,outputs,mode,batch)) {
             decode_embeddings<<<dim3(9,m),256,0,stream>>>(exchange.mapped,embedding,images,rows,ngrams,res);
         } else
@@ -608,6 +642,11 @@ struct Engine:Device {
                 a100_project(*this,x,side,output,m,width);
 #ifdef PERENCE_HOPPER
                 round_bf16<<<(m*width+255)/256,256,0,stream>>>(output,m*width);
+                if(prompt && l.out.bf16 && (!sparse || bytes)) {
+                    prompt_block(l,i,m,width,stride,bytes);
+                    moe(l,m,i>0 && i<39 ? &pending : nullptr);
+                    continue;
+                }
 #endif
                 linear(x,l.qkv,buf,m);
             } else if(hc80::combined_projection(m,width)) {
