@@ -236,7 +236,7 @@ __host__ __device__ constexpr int four_weight(int t,int half) {
     return col*2048+t/32*64+t%8*8;
 }
 
-template<int Early,bool Head>
+template<int Early,bool Head,int Rows=4>
 __device__ __forceinline__
 void four_product(const BF *x,const BF *main_w,const BF *side_w,
                   float *out,float *aux,int n,int width) {
@@ -245,7 +245,10 @@ void four_product(const BF *x,const BF *main_w,const BF *side_w,
     bool side=!Head && col<width;
     if(!side) col-=width;
     auto *w=(side?side_w:main_w)+col*2048;
-    auto *b=x+(lane/4%4)*2048+warp*64+lane%4*8+lane/16*32;
+    static_assert(Rows>=1 && Rows<=4);
+    // Replicate a live row into the unused MMA columns. Never read past
+    // the compact HC input or write the padding columns to user scratch.
+    auto *b=x+min(lane/4%4,Rows-1)*2048+warp*64+lane%4*8+lane/16*32;
     uint4 lo[8],hi[8];
     // Stream weights once. Leave L1 available to the four HC input rows.
     auto weight=[](const BF *p) {
@@ -299,7 +302,7 @@ void four_product(const BF *x,const BF *main_w,const BF *side_w,
         if(side) put(1);
     }
     __syncthreads();
-    if(t>=32) return;
+    if(t>=32 || t%4>=Rows) return;
     float v=partial[0][t];
     #pragma unroll
     for(int i=1;i<8;i++) v+=partial[i][t];
@@ -327,9 +330,38 @@ void verify_head4(const BF *x,const BF *w,float *logits,int vocab) {
     four_product<8,true>(x,w,nullptr,logits,nullptr,vocab,0);
 }
 
+template<int Rows,int Early>
+__global__ __launch_bounds__(128)
+void short_qkv(const BF *x,const BF *main_w,const BF *side_w,
+               float *out,float *aux,int n,int width) {
+    four_product<Early,false,Rows>(x,main_w,side_w,out,aux,n,width);
+}
+
+inline auto short_projection(int rows,int width) {
+    if(rows==1) return width==64?short_qkv<1,3>:short_qkv<1,4>;
+    if(rows==2) return width==64?short_qkv<2,3>:short_qkv<2,4>;
+    return width==64?short_qkv<3,3>:short_qkv<3,4>;
+}
+
+template<int Rows>
+__global__ __launch_bounds__(128,12)
+void short_head(const BF *x,const BF *w,float *logits,int vocab) {
+    four_product<8,true,Rows>(x,w,nullptr,logits,nullptr,vocab,0);
+}
+
+inline cudaError_t project_short_head(cudaStream_t s,const BF *x,const BF *w,float *logits,
+                                      int rows,int vocab) {
+    if((rows!=1 && rows!=3) || vocab%8) return cudaErrorInvalidValue;
+    auto kernel=rows==1?short_head<1>:short_head<3>;
+    kernel<<<vocab/8,128,0,s>>>(x,w,logits,vocab);
+    return cudaGetLastError();
+}
+
 inline cudaError_t verify_pipeline(cudaStream_t s,const BF *x,const BF *w,const BF *side,float *out,
                                    float *aux,int m,int n,int width) {
     // Limit the shorter grid to the H20 verifier's known GDN and QSA shapes.
+    if(m>=1 && m<4 && ((n==12288 && width==64) || (n==9216 && (width==128 || width==640))))
+        return dependent(s,(n+width)/8,128,0,short_projection(m,width),x,w,side,out,aux,n,width);
     if(m==4 && n==12288 && width==64)
         return dependent(s,(n+width)/8,128,0,verify_four_qkv<3>,x,w,side,out,aux,n,width);
     if(m==4 && n==9216 && (width==128 || width==640))

@@ -58,6 +58,7 @@ struct Buffers {
         if(!mode || draft) to_bf16<<<rows*2,256,0,s>>>(x,packed,rows*K);
         if(mode && !draft && rows==4)
             hopper::verify_head4<<<N/8,128,0,s>>>(packed,w,scores,N);
+        else if(mode && !draft) check(hopper::project_short_head(s,packed,w,scores,rows,N));
         else hc80::run<K,8>(s,packed,w,scores,rows,N);
     }
     void select(bool draft,int rows,int mode) {
@@ -171,11 +172,11 @@ int main() {
     Buffers b;
     check(cudaStreamCreateWithFlags(&b.s,cudaStreamNonBlocking));
     init_head<<<N*K/256,256,0,b.s>>>(b.w,b.x);
-    for(int rows: {3,4}) for(bool draft:{false,true}) for(bool edges:{false,true})
-        b.verify(draft,rows,edges);
-    std::puts("PASS m3/m4: FP32 projection bits, draft ids+scores, greedy ids, BF16 ties and invalids");
+    for(int rows: {1,3,4}) for(bool draft:{false,true}) for(bool edges:{false,true})
+        if(!draft || rows!=1) b.verify(draft,rows,edges);
+    std::puts("PASS m1/m3/m4: FP32 projection bits, draft ids+scores, greedy ids, BF16 ties and invalids");
     b.replay_head();
     b.bench(true,3);
-    b.bench(false,4);
+    for(int rows:{1,3,4}) b.bench(false,rows);
     check(cudaStreamDestroy(b.s));
 }

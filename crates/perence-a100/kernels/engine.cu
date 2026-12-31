@@ -683,7 +683,7 @@ struct Engine:Device {
             mix(l.attn,m,i<2?nullptr:y,0,false,pending,pipeline,pipeline && tap?taps+(i/4-5)*2048:nullptr);
             if(tap && l.qkv.bf16 && !pipeline) save_tap<<<dim3(2,m),256,0,stream>>>(x,taps,i/4-5);
 #ifdef PERENCE_HOPPER
-            if(pipeline) {
+            if(pipeline || (m==1 && h20.enabled && l.qkv.bf16)) {
                 check(hopper::verify_pipeline(stream,bf_input+256*m,l.qkv.bf16,side,buf,output,m,l.qkv.n,width));
             } else if(fused) {
                 hopper::verify_qkv<<<(l.qkv.n+width)/8,256,0,stream>>>(
@@ -802,6 +802,8 @@ struct Engine:Device {
            m==outputs && (m==3 || m==4)) {
             if(h20.enabled && m==4)
                 hopper::verify_head4<<<vocab/8,128,0,stream>>>(bf_input+256*m,head.bf16,logits,vocab);
+            else if(h20.enabled)
+                check(hopper::project_short_head(stream,bf_input+256*m,head.bf16,logits,m,vocab));
             else hc80::run<2048,8>(stream,bf_input+256*m,head.bf16,logits,m,vocab);
             greedy_bf16_rows(stream,logits,partial,choice,pick,m);
             return true;
@@ -822,7 +824,8 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         // Cached prefix readout and multi-row prefill have no such scratch guarantee.
         if(packed && outputs==1 && head.bf16) {
-            hc80::run<2048,8>(stream,bf_input+256,head.bf16,logits,1,vocab);
+            if(h20.enabled) check(hopper::project_short_head(stream,bf_input+256,head.bf16,logits,1,vocab));
+            else hc80::run<2048,8>(stream,bf_input+256,head.bf16,logits,1,vocab);
             if((mode&3)==1) {
                 constexpr int tiles=(vocab+1023)/1024;
                 max_word_bf16<1><<<tiles,256,0,stream>>>(reinterpret_cast<float4*>(logits),partial,choice);
