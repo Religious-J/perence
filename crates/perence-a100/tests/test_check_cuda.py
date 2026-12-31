@@ -41,7 +41,11 @@ class CudaSuite(unittest.TestCase):
             binary = Path(args[args.index("-o") + 1])
             self.assertNotIn(self.out, binary.parents)
             self.assertNotIn(binary.stem, self.built)
-            self.assertIn(f"-arch={self.arch}", args)
+            if self.arch == "sm_90a":
+                self.assertIn("-gencode=arch=compute_90a,code=sm_90a", args)
+                self.assertNotIn("-arch=sm_90a", args)
+            else:
+                self.assertIn(f"-arch={self.arch}", args)
             self.assertIn("-Xptxas=-v", args)
             if binary.stem in {"pages", "verify"}:
                 self.assertIn("-lcuda", args)

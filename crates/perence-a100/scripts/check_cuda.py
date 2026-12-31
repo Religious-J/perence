@@ -43,9 +43,11 @@ def image_index(image, metadata, hopper):
 
 
 def build(source, binary, output, hopper):
-    arch = "sm_90a" if hopper else "sm_80"
+    # Match build_cuda.rs. The sm_90a shorthand also generates a generic
+    # compute_90 target on CUDA 13, which cannot assemble Hopper WGMMA.
+    target = "-gencode=arch=compute_90a,code=sm_90a" if hopper else "-arch=sm_80"
     name = source.stem
-    command = ["nvcc", f"-arch={arch}", "-O3", "-std=c++17", "-lineinfo", "-Xptxas=-v",
+    command = ["nvcc", target, "-O3", "-std=c++17", "-lineinfo", "-Xptxas=-v",
                "-Xcompiler=-march=native", str(source), "-o", str(binary)]
     if hopper or name in {"attention_projection", "draft", "hyper_prompt", "loading"} or name.startswith("vision"):
         command.append("-lcublas")
