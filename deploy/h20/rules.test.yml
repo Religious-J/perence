@@ -1,0 +1,147 @@
+rule_files:
+  - perence.rules.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{job="perence-h20",instance="a"}'
+        values: '0+0x40'
+      - series: 'up{job="perence-h20",instance="b"}'
+        values: '1+0x40'
+      - series: 'up{job="perence-h20",instance="c"}'
+        values: '1+0x40'
+      - series: 'perence_worker_live{job="perence-h20",instance="b"}'
+        values: '0+0x40'
+      - series: 'perence_draining{job="perence-h20",instance="b"}'
+        values: '0+0x40'
+      - series: 'perence_worker_live{job="perence-h20",instance="d"}'
+        values: '0+0x40'
+      - series: 'perence_draining{job="perence-h20",instance="d"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PerenceScrapeDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PerenceScrapeDown
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: critical}
+            exp_annotations: {summary: "No successful scrape from a for two minutes"}
+      - eval_time: 3m
+        alertname: PerenceMetricsMissing
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: c, severity: warning}
+            exp_annotations: {summary: "Scrape of c lacks Perence worker metrics"}
+      - eval_time: 1m
+        alertname: PerenceWorkerUnavailable
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: b, severity: critical}
+            exp_annotations: {summary: "Worker b is unavailable outside drain"}
+  - interval: 15s
+    input_series:
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="one",operation="chat",outcome="success"}'
+        values: '0+12x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="one",operation="realtime",outcome="error"}'
+        values: '0+1x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="one",operation="chat",outcome="overloaded"}'
+        values: '0+2x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="one",operation="delete",outcome="error"}'
+        values: '0+60x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="two",operation="chat",outcome="success"}'
+        values: '0+15x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="two",operation="chat",outcome="invalid"}'
+        values: '0+50x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="two",operation="chat",outcome="cancelled"}'
+        values: '0+50x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="quiet",operation="chat",outcome="error"}'
+        values: '0 1+0x40'
+      - series: 'perence_requests_total{job="perence-h20",instance="x",cluster="quiet",operation="chat",outcome="queue_timeout"}'
+        values: '0 1+0x40'
+    promql_expr_test:
+      - expr: 'instance:perence_serving:rate5m{cluster="one"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'instance:perence_serving:rate5m{job="perence-h20",instance="x",cluster="one"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PerenceServerErrors
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: x, cluster: one, severity: critical}
+            exp_annotations: {summary: "Serving errors exceed 2% on x"}
+      - eval_time: 3m
+        alertname: PerenceAdmissionPressure
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: x, cluster: one, severity: warning}
+            exp_annotations: {summary: "Overloads or queue timeouts exceed 2% on x"}
+  - interval: 15s
+    input_series:
+      - series: 'perence_kv_capacity_tokens{job="perence-h20",instance="a"}'
+        values: '1000+0x40'
+      - series: 'perence_kv_headroom_tokens{job="perence-h20",instance="a"}'
+        values: '40+0x40'
+      - series: 'perence_blocked_kv_requests{job="perence-h20",instance="a"}'
+        values: '2+0x40'
+      - series: 'perence_kv_capacity_tokens{job="perence-h20",instance="b"}'
+        values: '1000+0x40'
+      - series: 'perence_kv_headroom_tokens{job="perence-h20",instance="b"}'
+        values: '0+0x40'
+      - series: 'perence_blocked_kv_requests{job="perence-h20",instance="b"}'
+        values: '0+0x40'
+      - series: 'perence_oldest_waiting_seconds{job="perence-h20",instance="b"}'
+        values: '22+0x40'
+      - series: 'perence_oldest_prefill_seconds{job="perence-h20",instance="a"}'
+        values: '21+0x40'
+      - series: 'perence_decoding_requests{job="perence-h20",instance="a"}'
+        values: '12+0x40'
+      - series: 'perence_emitted_tokens_total{job="perence-h20",instance="a"}'
+        values: '5+0x40'
+      - series: 'perence_decoding_requests{job="perence-h20",instance="b"}'
+        values: '12+0x40'
+      - series: 'perence_emitted_tokens_total{job="perence-h20",instance="b"}'
+        values: '0+180x40'
+      - series: 'perence_time_to_first_token_seconds_bucket{job="perence-h20",instance="b",le="1"}'
+        values: '0+10x40'
+      - series: 'perence_time_to_first_token_seconds_bucket{job="perence-h20",instance="b",le="2"}'
+        values: '0+20x40'
+      - series: 'perence_time_to_first_token_seconds_bucket{job="perence-h20",instance="b",le="+Inf"}'
+        values: '0+20x40'
+    promql_expr_test:
+      - expr: 'instance:perence_ttft_seconds:p95_5m'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'instance:perence_ttft_seconds:p95_5m{job="perence-h20",instance="b"}'
+            value: 1.9
+      - expr: 'instance:perence_emitted_tokens:rate5m{instance="b"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'instance:perence_emitted_tokens:rate5m{job="perence-h20",instance="b"}'
+            value: 12
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PerenceKvPressure
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: warning}
+            exp_annotations: {summary: "Waiting work blocked by low KV headroom on a"}
+      - eval_time: 3m
+        alertname: PerenceBacklog
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: warning}
+            exp_annotations: {summary: "Oldest waiting or prefilling request exceeds 20s on a"}
+          - exp_labels: {job: perence-h20, instance: b, severity: warning}
+            exp_annotations: {summary: "Oldest waiting or prefilling request exceeds 20s on b"}
+      - eval_time: 3m
+        alertname: PerenceDecodeStalled
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: critical}
+            exp_annotations: {summary: "Active decoders without token progress on a"}
+  - interval: 15s
+    input_series:
+      - series: 'up{job="other",instance="not-perence"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PerenceJobMissing
+        exp_alerts:
+          - exp_labels: {job: perence-h20, severity: critical}
+            exp_annotations: {summary: "No perence-h20 targets in service discovery"}

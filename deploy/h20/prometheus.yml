@@ -1,0 +1,14 @@
+# Single-node example. Replace the target and configure your Alertmanager.
+# Keep this scrape endpoint inside the inference network.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+rule_files:
+  - perence.rules.yml
+scrape_configs:
+  - job_name: perence-h20
+    metrics_path: /metrics
+    sample_limit: 2048
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
