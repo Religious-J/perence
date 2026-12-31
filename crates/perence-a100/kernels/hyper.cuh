@@ -315,7 +315,8 @@ __global__ void join(const float *partial,BF *low,float *inj) {
 
 template<bool Double,bool Fuse=false,bool Packed=false,bool Early=false>
 __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ low,const BF *__restrict__ w,
-                   float *__restrict__ out,int m,BF *__restrict__ packed=nullptr,const float *partial=nullptr,float *inj=nullptr,BF *tap=nullptr) {
+                   float *__restrict__ out,int m,BF *__restrict__ packed=nullptr,const float *partial=nullptr,float *inj=nullptr,
+                   BF *tap=nullptr,int *ready=nullptr) {
 #ifdef PERENCE_HOPPER
     // Allow a dependent projection to start reading its own weights.
     if constexpr(Fuse) cudaTriggerProgrammaticLaunchCompletion();
@@ -340,8 +341,11 @@ __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ l
         uint4 values[4];
         #pragma unroll
         for(int i=0;i<4;i++) values[i]=vec(weights+i*64);
-        cudaGridDependencySynchronize();
+        // The next projection can prefetch weights while this grid waits
+        // for the reduction. Its activation loads still follow its own wait.
         if constexpr(Early) cudaTriggerProgrammaticLaunchCompletion();
+        cudaGridDependencySynchronize();
+        if constexpr(Early) if(ready && !threadIdx.x && !blockIdx.x) *ready=0;
         #pragma unroll
         for(int i=0;i<4;i++) {
             auto a=vec(input+b*256+k+i*64),v=values[i];
@@ -424,7 +428,8 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
     auto status=hopper::dependent(s,dim3(inject?5:4,m),64,0,join,buf,scratch,inject?inj:nullptr);
     if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     status=hopper::dependent(s,dim3(256,tiles),256,0,up<Double,false,true>,aux,scratch,up_w,out,m,
-                             scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),static_cast<BF*>(nullptr));
+                             scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),static_cast<BF*>(nullptr),
+                             static_cast<int*>(nullptr));
     if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 #else
     finish<<<dim3(inject?5:4,m),64,0,s>>>(buf,scratch,inject?inj:nullptr);

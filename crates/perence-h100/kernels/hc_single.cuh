@@ -134,15 +134,21 @@ __global__ void verify_down(const BF *x,const BF *w,const BF *inject,float *part
     }
 }
 
+__global__ void verify_join(const float *partial,BF *low,float *inj) {
+    cudaTriggerProgrammaticLaunchCompletion();
+    cudaGridDependencySynchronize();
+    finish_row(partial,low,inj);
+}
+
 inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inject,
-                         float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap) {
+                         float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap,int *ready=nullptr) {
     auto grid=dim3(inject?33:32,16);
     auto st=hopper::dependent(s,grid,128,0,verify_down,scratch,down_w,inject,buf,m);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
-    st=hopper::dependent(s,dim3(inject?5:4,m),64,0,join,buf,scratch,inject?inj:nullptr);
+    st=hopper::dependent(s,dim3(inject?5:4,m),64,0,verify_join,buf,scratch,inject?inj:nullptr);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
     st=hopper::dependent(s,256,256,0,up<false,false,true,true>,aux,scratch,up_w,out,m,
-                         scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),tap);
+                         scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),tap,ready);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
 }
 }

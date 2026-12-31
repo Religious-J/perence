@@ -224,15 +224,94 @@ __global__ void shared_prefill(const float *gu,float *low,BF *mid) {
     if(blockIdx.x%2==0) low[i/512*256+threadIdx.x]=float(BF(low[i/512*256+threadIdx.x]));
 }
 
+
+// For four tokens, one warp holds all 4*8 assignments. Compact by
+// first occurrence, writing the original rank so reduction stays Top-8 ordered.
+__device__ __forceinline__ void plan_warp(int id,int lane,int *sorted,int4 *tiles) {
+    unsigned peers=__match_any_sync(0xffffffff,id);
+    int first=__ffs(peers)-1;
+    unsigned leaders=__ballot_sync(0xffffffff,lane==first);
+    unsigned lower=(1u<<lane)-1;
+    int count=__popc(peers);
+    int end=first==lane?count:0;
+    #pragma unroll
+    for(int d=1;d<32;d*=2) {
+        int add=__shfl_up_sync(0xffffffff,end,d);
+        if(lane>=d) end+=add;
+    }
+    int base=__shfl_sync(0xffffffff,end,first)-count;
+    if(first==lane)tiles[1+__popc(leaders&lower)]=make_int4(id,base,count,0);
+    if(!lane)tiles[0]=make_int4(__popc(leaders),0,0,0);
+    sorted[base+__popc(peers&lower)]=lane;
 }
 
-namespace hopper {
+struct VerifyRoute {
+    experts::Workspace ws;
+    const float *x;
+    const BF *gate;
+    float *raw,*scores;
+};
+
+// Four CTAs pack the block-scaled inputs, four compute the BF16 shared gate.
+__device__ __forceinline__ void verify_aux(VerifyRoute plan,int b,int t) {
+    if(b<4) {
+        int i=b*512+t;
+        auto v=reinterpret_cast<const float4*>(plan.x)[i];
+        experts::pack_group(v,reinterpret_cast<int*>(experts::routed_input(plan.ws)),
+                            experts::routed_scales(plan.ws),i,true);
+        return;
+    }
+    __shared__ float partial[8];
+    float z=0;
+    if(t<256) {
+        #pragma unroll
+        for(int i=0;i<8;i++)
+            z=fmaf(float(BF(plan.x[(b-4)*2048+t+i*256])),float(plan.gate[t+i*256]),z);
+        z=warp_sum(z);
+        if(!(t%32)) partial[t/32]=z;
+    }
+    __syncthreads();
+    if(t<32) {
+        z=warp_sum(t<8?partial[t]:0.f);
+        if(!t) plan.raw[b-4]=z;
+    }
+}
+
+// The preceding HC resets tiles[0].x before publishing its activations.
+// Each router CTA publishes 4 rows of 8 keys. Only the last arrival
+// processes the four Top-8s. No CTA spins on another CTA.
+__device__ __forceinline__ void verify_finish(VerifyRoute plan,const float *low,int t) {
+    __shared__ int ticket,ids[32];
+    int lane=t%32,warp=t/32;
+    if(!warp) {
+        __syncwarp();
+        if(!t) {
+            cuda::atomic_ref<int,cuda::thread_scope_device> done(plan.ws.tiles[0].x);
+            ticket=done.fetch_add(1,cuda::memory_order_acq_rel);
+        }
+    }
+    __syncthreads();
+    if(ticket!=31) return;
+    if(warp<4) best_eight<true>(low+warp*256,ids,plan.scores,lane,warp);
+    __syncthreads();
+    if(!warp) plan_warp(ids[lane],lane,plan.ws.sorted,plan.ws.tiles);
+}
+
 // Gate and Up read identical packed activations. Use the preceding mix's
 // BF16 tile and reduce both 16-way partials in the same order as shared_decode.
+template<bool Route>
 __global__ __launch_bounds__(512,2) void shared_verify(const BF *input,const BF *router,const BF *gu,
-                                                        float *low,BF *mid,int m) {
+                                                        float *low,BF *mid,int m,VerifyRoute plan) {
     constexpr int Early=2;
     int t=threadIdx.x,lane=t%32,warp=t/32,row=lane/4;
+    if constexpr(Route) {
+        m=4;
+        cudaTriggerProgrammaticLaunchCompletion();
+        if(blockIdx.x>=96) {
+            cudaGridDependencySynchronize();
+            return verify_aux(plan,blockIdx.x-96,t);
+        }
+    }
     bool route=blockIdx.x<32;
     int col=(route?blockIdx.x:blockIdx.x-32)*8;
     int k=warp*32+(lane%4)*8;
@@ -262,23 +341,37 @@ __global__ __launch_bounds__(512,2) void shared_verify(const BF *input,const BF 
     __shared__ float4 sums[16][16];
     if(row<m) sums[warp][lane]={g.x,g.y,u.x,u.y};
     __syncthreads();
-    if(t>=4*m) return;
-    #pragma unroll
-    for(int i=1;i<16;i++) {
-        float4 v=sums[i][t];
-        g.x+=v.x; g.y+=v.y;
-        u.x+=v.z; u.y+=v.w;
+    if(t<4*m) {
+        #pragma unroll
+        for(int i=1;i<16;i++) {
+            float4 v=sums[i][t];
+            g.x+=v.x; g.y+=v.y;
+            u.x+=v.z; u.y+=v.w;
+        }
+        col+=2*(lane%4);
+        if(route) {
+            float a=float(BF(g.x)),b=float(BF(g.y));
+            if constexpr(Route) {
+                a=__uint_as_float(bf16_key(a,col));
+                b=__uint_as_float(bf16_key(b,col+1));
+            }
+            *reinterpret_cast<float2*>(low+row*256+col)={a,b};
+        } else {
+            mid[row*512+col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
+            mid[row*512+col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+        }
     }
-    col+=2*(lane%4);
-    if(route) {
-        *reinterpret_cast<float2*>(low+row*256+col)={float(BF(g.x)),float(BF(g.y))};
-    } else {
-        mid[row*512+col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
-        mid[row*512+col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
-    }
+    if constexpr(Route) if(route) verify_finish(plan,low,t);
 }
+
 inline cudaError_t project_verify(cudaStream_t s,const BF *input,const BF *router,const BF *gu,
                                    float *low,BF *mid,int m) {
-    return dependent(s,96,512,0,shared_verify,input,router,gu,low,mid,m);
+    return dependent(s,96,512,0,shared_verify<false>,input,router,gu,low,mid,m,VerifyRoute{});
+}
+inline cudaError_t project_route_four(cudaStream_t s,const BF *input,const BF *router,const BF *gu,
+                                      float *low,BF *mid,experts::Workspace ws,const float *x,
+                                      const BF *gate,float *raw,float *scores) {
+    return dependent(s,104,512,0,shared_verify<true>,input,router,gu,low,mid,4,
+                     VerifyRoute{ws,x,gate,raw,scores});
 }
 }

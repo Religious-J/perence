@@ -9,7 +9,7 @@ inline void check(cudaError_t rc) { check_cuda(rc); }
 #include <cstring>
 
 namespace ex=hopper::experts;
-constexpr int m=4, k=2048, cols=512, ranks=8*m, experts=32;
+constexpr int m=4, k=2048, cols=512, ranks=8*m, experts=256;
 
 struct Snapshot {
     std::vector<unsigned char> bytes;
@@ -39,10 +39,14 @@ int main(int argc,char **argv) {
     Buffer<int8_t> dummy(m*k),gu(experts*2*cols*k),down(experts*k*cols);
     Buffer<float> gs(experts*128),ds(experts*64);
     Buffer<int> ids(ranks);
-    Buffer<BF> router(256*k),gate(k),a(2*cols*k),b(k*cols),scratch(m*10240+128);
+    Buffer<BF> packed(m*k),router(256*k),gate(k),a(2*cols*k),b(k*cols),scratch(m*10240+128);
     Buffer<unsigned char> temp(ex::bytes(m)+256);
-    for(size_t j=0;j<gu.n;j++) gu[j]=e4(int(mix_bits(j+71)%31)-15);
-    for(size_t j=0;j<down.n;j++) down[j]=e4(int(mix_bits(j+33)%31)-15);
+    for(size_t j=0;j<gu.n/8;j++) gu[j]=e4(int(mix_bits(j+71)%31)-15);
+    for(size_t j=0;j<down.n/8;j++) down[j]=e4(int(mix_bits(j+33)%31)-15);
+    for(int i=1;i<8;i++) {
+        check_cuda(cudaMemcpy(gu.p+gu.n/8*i,gu.p,gu.n/8,cudaMemcpyDefault));
+        check_cuda(cudaMemcpy(down.p+down.n/8*i,down.p,down.n/8,cudaMemcpyDefault));
+    }
     for(size_t j=0;j<gs.n;j++) gs[j]=(1.25f+sample(j+431))*.002f;
     for(size_t j=0;j<ds.n;j++) ds[j]=(1.25f+sample(j+731))*.004f;
     for(size_t j=0;j<a.n;j++) a[j]=BF(sample(j+913)*.05f);
@@ -57,17 +61,26 @@ int main(int argc,char **argv) {
         sched.configure("down");
         ex::Routes plan{ids.p};
         plan.verify4_grouped=sched.use_grouped(m,true,true);
-        hopper::schedule_decode(sched,s,plan,x.p,router.p,a.p,b.p,low.p,scratch.p,
-            ws.terms+ranks*k,m);
         if(plan.verify4_grouped!=bool(mask)) std::exit(4);
-        plan.prepared=hopper::route_plan(s,low.p,scores.p,x.p,gate.p,raw.p,nullptr,xs.p,ws,true);
+        if(mask==2) {
+            check_cuda(cudaMemsetAsync(&ws.tiles[0].x,0,sizeof(int),s));
+            check_cuda(hopper::project_route_four(s,packed.p,router.p,a.p,low.p,scratch.p,
+                                                  ws,x.p,gate.p,raw.p,scores.p));
+            plan.extra={nullptr,nullptr,b.p,scratch.p};
+            plan.prepared=true;
+            plan.h20_verify4=true;
+        } else {
+            hopper::schedule_decode(sched,s,plan,x.p,router.p,a.p,b.p,low.p,scratch.p,
+                ws.terms+ranks*k,m);
+            plan.prepared=hopper::route_plan(s,low.p,scores.p,x.p,gate.p,raw.p,nullptr,xs.p,ws,true);
+        }
         plan.bf16_shared=true;
         plan.block_input=x.p;
         check_cuda(ex::execute(s,dummy.p,xs.p,plan,scores.p,gu.p,gs.p,down.p,ds.p,
             out.p,m,temp.p,nullptr,nullptr,nullptr,nullptr,raw.p,nullptr));
     };
-    cudaGraphExec_t executable[2];
-    for(int mask=0;mask<2;mask++) {
+    cudaGraphExec_t executable[3];
+    for(int mask=0;mask<3;mask++) {
         cudaGraph_t graph;
         check_cuda(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
         run(mask);
@@ -75,24 +88,45 @@ int main(int argc,char **argv) {
         check_cuda(cudaGraphInstantiate(&executable[mask],graph,0));
         check_cuda(cudaGraphDestroy(graph));
     }
-    for(int kind=0;kind<4;kind++) {
+    for(int kind=0;kind<9;kind++) {
         // One-hot row tags force 8, 17, 8 (tied) or 32 distinct experts.
         for(int j=0;j<m*k;j++)
             x[j]=j%k<m?float(j/k==j%k):sample(j+kind*1231);
+        for(int j=0;j<m*k;j++)packed[j]=BF(x[j]);
         std::fill_n(router.p,router.n,BF(0.f));
         for(int r=0;r<m;r++) for(int i=0;i<8;i++) {
             int id=(kind==3?8:kind==1?3:0)*r+i;
             router[id*k+r]=BF(kind==2?1.f:1.f+i*.125f);
         }
+        // Cover high IDs, negative scores, equal BF16 keys and dense router weights.
+        if(kind==4) for(int j=0;j<256;j++) for(int r=0;r<m;r++)
+            router[j*k+r]=BF(float(j-255)*.125f);
+        if(kind>=5) for(size_t j=0;j<router.n;j++)router[j]=BF(sample(j+kind*1701)*.05f);
         Snapshot ref;
-        for(int mask=0;mask<2;mask++) for(int replay=0;replay<3;replay++) {
+        for(int mask=0;mask<3;mask++) for(int replay=0;replay<3;replay++) {
             check_cuda(cudaMemsetAsync(temp.p,0xcd,temp.n,s));
             check_cuda(cudaMemsetAsync(out.p,0xff,out.n*sizeof(float),s));
             check_cuda(cudaMemsetAsync(scratch.p,0xcd,scratch.n*sizeof(BF),s));
             if(replay) check_cuda(cudaGraphLaunch(executable[mask],s));
             else run(mask);
             check_cuda(cudaStreamSynchronize(s));
-            if(ws.tiles[0].x!=(kind==3?32:kind==1?17:8)) return 5;
+            int groups=ws.tiles[0].x;
+            if(kind<5 && groups!=(kind==3?32:kind==1?17:8)) return 5;
+            if(groups<8 || groups>32) return 12;
+            int by_rank[ranks];
+            std::fill_n(by_rank,ranks,-1);
+            bool seen[256]={};
+            for(int j=1;j<=groups;j++) {
+                int4 tile=ws.tiles[j];
+                if(tile.x<0 || tile.x>=256 || seen[tile.x] || tile.z<1 || tile.z>m ||
+                   tile.y<0 || tile.y>ranks-tile.z) return 13;
+                seen[tile.x]=true;
+                for(int t=0;t<tile.z;t++) {
+                    int rank=ws.sorted[tile.y+t];
+                    if(rank<0 || rank>=ranks || by_rank[rank]!=-1) return 14;
+                    by_rank[rank]=tile.x;
+                }
+            }
             for(size_t i=ex::bytes(m);i<temp.n;i++) if(temp[i]!=0xcd) return 6;
             for(size_t i=m*10240;i<scratch.n;i++) {
                 unsigned short v;
@@ -100,7 +134,17 @@ int main(int argc,char **argv) {
                 if(v!=0xcdcd) return 7;
             }
             Snapshot got;
-            got.add(low.p,m*256);
+            got.add(by_rank,ranks);
+            for(int j=0;j<m*256;j++) {
+                // The fused router encodes the tie-break index alongside the upper 16 bits.
+                unsigned bits;
+                std::memcpy(&bits,&low[j],4);
+                if(mask!=2) {
+                    unsigned key=low[j]==0?0x80000000u:(bits>>31?~bits:bits^0x80000000u);
+                    bits=(key&0xffff0000u)|(0xffffu-j%256);
+                }
+                got.add(&bits,1);
+            }
             got.add(scores.p,ranks);
             got.add(raw.p,m);
             got.add(scratch.p,m*cols);
@@ -126,15 +170,15 @@ int main(int argc,char **argv) {
                 return 11;
             }
         }
-        std::printf("case=%d bitwise pass (%zu bytes, eager + two graph replays, 2 paths)\n",
+        std::printf("case=%d bitwise pass (%zu bytes, eager + two graph replays, 3 paths)\n",
                     kind,ref.bytes.size());
     }
     if(argc>1 && std::strcmp(argv[1],"bench")==0) {
         cudaEvent_t start,end;
         check_cuda(cudaEventCreate(&start));
         check_cuda(cudaEventCreate(&end));
-        for(int round=0;round<8;round++) for(int j=0;j<2;j++) {
-            int mask=(j+round)%2;
+        for(int round=0;round<8;round++) for(int j=0;j<3;j++) {
+            int mask=(j+round)%3;
             for(int i=0;i<20;i++) check_cuda(cudaGraphLaunch(executable[mask],s));
             check_cuda(cudaEventRecord(start,s));
             for(int i=0;i<200;i++) check_cuda(cudaGraphLaunch(executable[mask],s));
@@ -142,7 +186,7 @@ int main(int argc,char **argv) {
             check_cuda(cudaEventSynchronize(end));
             float ms;
             check_cuda(cudaEventElapsedTime(&ms,start,end));
-            std::printf("32 experts round=%d mask=%d us=%.3f\n",round,mask,ms*5.f);
+            std::printf("dense router round=%d mask=%d us=%.3f\n",round,mask,ms*5.f);
         }
         check_cuda(cudaEventDestroy(start));
         check_cuda(cudaEventDestroy(end));

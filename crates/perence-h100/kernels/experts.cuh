@@ -61,6 +61,7 @@ struct Routes {
     // Optional non-aliasing storage for the 8 x 512 BF16-rounded values.
     float *warp_mid=nullptr;
     bool verify4_grouped=false;
+    bool h20_verify4=false;
 };
 
 struct Workspace {
@@ -135,6 +136,7 @@ __global__ void reduce(Reduction pending,float4 *y,int m) {
 
 // The four-stage Gate pipeline is for short block-scaled tiles only.
 constexpr int gate_depth=4;
+constexpr int linked_gate_depth=5;
 constexpr int down_depth=2;
 constexpr int prefill_depth=2;
 
@@ -258,7 +260,7 @@ __device__ __forceinline__ void expert_product(float (&product)[Rows/2],unsigned
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false>
+template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false,bool Linked=false>
 __global__ __launch_bounds__(128)
 void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
@@ -271,6 +273,12 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
     constexpr int Outputs=Gate?2*width:hidden;
     constexpr int Size=(64+Rows)*128;
     if constexpr(Gate && Rows<=16) cudaTriggerProgrammaticLaunchCompletion();
+    // The four-row router publishes both the tiles and the packed input.
+    // The BF16 shared Down also depends on its output. Wait before either.
+    if constexpr(Linked) {
+        static_assert(Verify && Gate);
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
     if constexpr(Extra) {
         static_assert(transposed);
         if(group>=ws.m*routes)
@@ -463,7 +471,7 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
             } else asm volatile("cp.async.commit_group;" ::: "memory");
         }
     } else if constexpr(Block && Gate && (Rows==8 || Rows==32)) {
-        constexpr int Depth=Rows==8?gate_depth:prefill_depth;
+        constexpr int Depth=Linked?linked_gate_depth:Rows==8?gate_depth:prefill_depth;
         #pragma unroll
         for(int i=0;i<Depth-1;i++) {
             stage<true,Rows,true>(base+i*Size,w,src,i*128,tile.z);
@@ -520,13 +528,14 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
     }
 }
 
-template<int Rows,bool Block,bool Extra=false,bool Verify=false>
+template<int Rows,bool Block,bool Extra=false,bool Verify=false,bool Linked=false>
 inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                    Panel routed,Panel common,Workspace ws) {
     constexpr int size=3*(64+Rows)*128;
     constexpr int panel=(64+Rows)*128;
     constexpr int down_size=Block && Rows==8?down_depth*panel:Block && Rows==32?prefill_depth*panel:size;
-    constexpr int gate_size=Block && Rows==8?gate_depth*panel:Block && Rows==32?prefill_depth*panel:size;
+    constexpr int depth=Linked?linked_gate_depth:gate_depth;
+    constexpr int gate_size=Block && Rows==8?depth*panel:Block && Rows==32?prefill_depth*panel:size;
     if constexpr(size>=48*1024) {
         static const auto up=cudaFuncSetAttribute(grouped<true,Rows,Block>,cudaFuncAttributeMaxDynamicSharedMemorySize,size);
         if(up!=cudaSuccess)return up;
@@ -548,7 +557,13 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
         if constexpr(Block && Rows==8) return dim3(groups,columns);
         return dim3(columns,groups);
     };
-    grouped<true,Rows,Block,Extra,Verify><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
+    if constexpr(Linked) {
+        auto first=dependent(stream,grid(width/32),128,gate_size,
+                             grouped<true,Rows,Block,Extra,Verify,true>,x,xs,routed,common,ws,Simple{});
+        if(first!=cudaSuccess) return first;
+    } else {
+        grouped<true,Rows,Block,Extra,Verify><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
+    }
     auto values=reinterpret_cast<float4*>(ws.terms);
     auto quant=reinterpret_cast<int*>(ws.hq);
     if constexpr(Rows<=16) {
@@ -593,8 +608,11 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         constexpr bool Block=decltype(mode)::value;
         const int rows=tile_height(m,Block);
         if constexpr(Block) {
-            if(plan.verify4_grouped && m==4 && plan.bf16_shared && plan.extra.mid && !plan.extra.gu)
+            if(plan.verify4_grouped && m==4 && plan.bf16_shared && plan.extra.mid && !plan.extra.gu) {
+                // The extra 9 KiB panel is only for H20 four-row verification.
+                if(plan.h20_verify4) return launch<8,true,true,true,true>(stream,x,xs,ids,expert,shared,ws);
                 return launch<8,true,true,true>(stream,x,xs,ids,expert,shared,ws);
+            }
             if(plan.extra.mid) return launch<8,true,true>(stream,x,xs,ids,expert,shared,ws);
         }
         if(rows==8) return launch<8,Block>(stream,x,xs,ids,expert,shared,ws);

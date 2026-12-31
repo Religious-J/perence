@@ -15,10 +15,11 @@
 struct State {
     float *qkv,*side,*inj,*raw,*aux;
     BF *packed,*tap;
+    int *ready;
     explicit State(Device &d):
         qkv(d.alloc<float>(12288*4+64)),side(d.alloc<float>(640*4+64)),inj(d.alloc<float>(4*4)),
         raw(d.alloc<float>(2048*4)),aux(d.alloc<float>(8192*4)),
-        packed(d.alloc<BF>(8192*4)),tap(d.alloc<BF>(10240*4)){}
+        packed(d.alloc<BF>(8192*4)),tap(d.alloc<BF>(10240*4)),ready(d.alloc<int>(1)){}
     void reset(int sentinel){
         check(cudaMemset(qkv,sentinel,(12288*4+64)*sizeof(float)));
         check(cudaMemset(side,sentinel,(640*4+64)*sizeof(float)));
@@ -71,7 +72,8 @@ static void chain(cudaStream_t s,const Weights &w,State z,float *input,int m,int
     int n=width==64?12288:9216;
     BF *tap=save?z.tap+3*2048:nullptr;
     hc80::norm<false><<<dim3(4,m),512,0,s>>>(input,w.norm,z.aux,z.packed,nullptr,nullptr);
-    if(fast) hc80::verify_links(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed,tap);
+    if(fast) check(cudaMemsetAsync(z.ready,0xab,sizeof(int),s));
+    if(fast) hc80::verify_links(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed,tap,z.ready);
     else {
         hc80::apply<false>(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed);
         if(tap) tap_ref<<<dim3(8,m),256,0,s>>>(z.raw,tap);
@@ -115,6 +117,9 @@ int main() {
                 if(seed==1) run();
                 else check(cudaGraphLaunch(e,s));
                 check(cudaStreamSynchronize(s));
+                int ready;
+                check(cudaMemcpy(&ready,got.ready,sizeof(int),cudaMemcpyDeviceToHost));
+                if(ready) return 2;
                 same("QKV or router",ref.qkv,got.qkv,12288*4+64);
                 same("side",ref.side,got.side,640*4+64);
                 same("inj",ref.inj,got.inj,4*m);

@@ -550,7 +550,7 @@ struct Engine:Device {
     }
 
     void moe(const Layer &l,int m,q4::experts::Reduction *pending,[[maybe_unused]] bool verify_single=false,
-             [[maybe_unused]] bool packed_out=false) {
+             [[maybe_unused]] bool packed_out=false,[[maybe_unused]] bool route_four=false) {
         auto *row_q=xq;
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
@@ -577,7 +577,12 @@ struct Engine:Device {
                    shared_schedule.mode==hopper::Schedule::Down) {
                     auto *input=bf_input+256*m;
                     auto *activation=input+2048*m;
-                    check(hopper::project_verify(stream,input,l.router,l.shared_gu.bf16,low,activation,m));
+                    if(route_four) {
+                        check(hopper::project_route_four(stream,input,l.router,l.shared_gu.bf16,low,
+                                                        activation,ws,x,l.shared,ab,routing));
+                        dispatch.h20_verify4=true;
+                        dispatch.prepared=true;
+                    } else check(hopper::project_verify(stream,input,l.router,l.shared_gu.bf16,low,activation,m));
                     dispatch.extra={nullptr,nullptr,l.shared_down.bf16,activation};
                 } else hopper::schedule_decode(shared_schedule,stream,dispatch,x,l.router,
                     l.shared_gu.bf16,l.shared_down.bf16,low,bf_input,out,m);
@@ -665,7 +670,7 @@ struct Engine:Device {
                 linear(x,l.qkv,buf,m);
                 a100_project(*this,x,side,output,m,width);
             }
-            bool packed_out=false;
+            bool packed_out=false,route_four=false;
 #ifdef PERENCE_HOPPER
             // A single predicate controls the producer, GEMM and residual.
             // QSA must take the short four-way split; leave long contexts alone.
@@ -692,8 +697,11 @@ struct Engine:Device {
                 else
                     hc80::norm<true,false,0,false,false,true><<<dim3(4,m),512,0,stream>>>(
                         res,h.norm,aux,bf_input,y,inj);
-                if(h20.enabled) hc80::verify_links(stream,h.down,h.up,h.inject,aux,buf,inj,x,m,bf_input,nullptr);
-                else hc80::apply<false>(stream,h.down,h.up,h.inject,aux,buf,inj,x,m,bf_input);
+                if(h20.enabled) {
+                    route_four=shared_schedule.use_grouped(m,true,l.gu.block128 && l.shared_gu.bf16 && l.shared_down.bf16);
+                    auto *ready=route_four?&hopper::experts::layout(workspace,m,true).tiles[0].x:nullptr;
+                    hc80::verify_links(stream,h.down,h.up,h.inject,aux,buf,inj,x,m,bf_input,nullptr,ready);
+                } else hc80::apply<false>(stream,h.down,h.up,h.inject,aux,buf,inj,x,m,bf_input);
             } else if(m==1 && l.out.bf16) {
                 auto &h=l.mlp;
                 hc80::norm<true,false,0,false,true><<<4,512,0,stream>>>(res,h.norm,aux,bf_input,mid,inj);
@@ -703,7 +711,7 @@ struct Engine:Device {
             } else
 #endif
             mix(l.mlp,m,y);
-            moe(l,m,i>0 && i<39 ? &pending : nullptr,verify && batch==1 && !tail && !pack.count,packed_out);
+            moe(l,m,i>0 && i<39 ? &pending : nullptr,verify && batch==1 && !tail && !pack.count,packed_out,route_four);
         }
         if(feed) {
             for(int i=tail?n:0;i<m;i+=2048) check(draft.ingest(*this,rows+i,taps+size_t(i)*10240,std::min(m-i,2048)));
