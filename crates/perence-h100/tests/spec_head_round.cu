@@ -56,7 +56,9 @@ struct Buffers {
 
     void project(bool draft,int rows,int mode) {
         if(!mode || draft) to_bf16<<<rows*2,256,0,s>>>(x,packed,rows*K);
-        hc80::run<K,8>(s,packed,w,scores,rows,N);
+        if(mode && !draft && rows==4)
+            hopper::verify_head4<<<N/8,128,0,s>>>(packed,w,scores,N);
+        else hc80::run<K,8>(s,packed,w,scores,rows,N);
     }
     void select(bool draft,int rows,int mode) {
         if(mode) {
@@ -95,6 +97,29 @@ struct Buffers {
             require_same("ids",expected_ids,draft?ids:tokens);
             if(draft) require_same("scores",expected_values,values);
         }
+    }
+    // Reuse the same graph with different packed rows. Check the whole
+    // vocabulary before the first BF16 conversion or argmax tie break.
+    void replay_head() {
+        cudaGraph_t g;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+        project(false,4,1);
+        check(cudaStreamEndCapture(s,&g));
+        check(cudaGraphInstantiate(&exec,g,0));
+        check(cudaGraphDestroy(g));
+        for(int i=0;i<4;i++) {
+            to_bf16<<<8,256,0,s>>>(x,packed,4*K);
+            check(cudaMemsetAsync(packed+i*K,0,K*sizeof(BF),s));
+            hc80::run<K,8>(s,packed,w,scores,4,N);
+            check(cudaStreamSynchronize(s));
+            auto expected=copy_from(scores,4*N);
+            check(cudaMemsetAsync(scores,0x55,4*N*sizeof(float),s));
+            check(cudaGraphLaunch(exec,s));
+            check(cudaStreamSynchronize(s));
+            require_same("replayed full-vocabulary FP32 scores",expected,scores);
+        }
+        check(cudaGraphExecDestroy(exec));
     }
     void bench(bool draft,int rows) {
         constexpr int reps=40, n=9;
@@ -142,6 +167,7 @@ int main() {
     for(int rows: {3,4}) for(bool draft:{false,true}) for(bool edges:{false,true})
         b.verify(draft,rows,edges);
     std::puts("PASS m3/m4: FP32 projection bits, draft ids+scores, greedy ids, BF16 ties and invalids");
+    b.replay_head();
     b.bench(true,3);
     b.bench(false,4);
     check(cudaStreamDestroy(b.s));

@@ -94,6 +94,8 @@ Function : _ZN4hc804normILb1ELb0ELi0ELb0EEEv
 /*01f1*/ PREEXIT ;
 Function : _ZN4hc804normILb1ELb0ELi1ELb0EEEv
 /*01f2*/ PREEXIT ;
+Function : _ZN6hopper12verify_head4E
+/*0230*/ HMMA.16816.F32.BF16 ;
 Function : _ZN6hopper15verify_four_qkvILi3EE
 /*0240*/ PREEXIT ;
 /*0241*/ ACQBULK ;
@@ -127,6 +129,12 @@ Function : _ZN6hopper7experts7verify44downE
 /*02c2*/ LDGSTS.E.BYPASS.128 ;
 /*02c3*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;";
 const REPORT: &str = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads";
+
+#[test]
+fn four_row_head_keeps_bf16_weights_and_fp32_accumulation() {
+    let no_head = CODE.replace("/*0230*/ HMMA.16816.F32.BF16", "/*0230*/ FFMA");
+    assert!(sm90::verify(&no_head, REPORT).is_err());
+}
 
 #[test]
 fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {

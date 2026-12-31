@@ -229,13 +229,13 @@ __global__ __launch_bounds__(256,4) void verify_pipeline_qkv(const BF *x,const B
 // Four tokens leave half of a conventional 8-row MMA unused. Pair two
 // adjacent K stripes on the diagonal of m16n8 instead. Four warps cover
 // all eight stripes without combining them before the ordered reduction.
-template<int Early>
-__global__ __launch_bounds__(128)
-void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
-                     float *out,float *aux,int n,int width) {
-    cudaTriggerProgrammaticLaunchCompletion();
+template<int Early,bool Head>
+__device__ __forceinline__
+void four_product(const BF *x,const BF *main_w,const BF *side_w,
+                  float *out,float *aux,int n,int width) {
+    if constexpr(!Head) cudaTriggerProgrammaticLaunchCompletion();
     int t=threadIdx.x,warp=t/32,lane=t%32,r=lane/4,col=blockIdx.x*8;
-    bool side=col<width;
+    bool side=!Head && col<width;
     if(!side) col-=width;
     int k=warp*64+(lane%4)*8;
     auto *a=(side?side_w:main_w)+(col+r)*2048+k;
@@ -247,7 +247,7 @@ void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
     };
     #pragma unroll
     for(int i=0;i<Early;i++) load(i);
-    cudaGridDependencySynchronize();
+    if constexpr(!Head) cudaGridDependencySynchronize();
     float4 d[2]{};
     auto dot=[&](int j,int p) {
         auto v=read_activation(b+j*256);
@@ -285,7 +285,21 @@ void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
         for(int i=8;i<16;i++) v+=partial[i][t];
     }
     int stride=side?width:n;
-    (side?aux:out)[col+(t%4)*stride+t/4]=float(BF(v));
+    (side?aux:out)[col+(t%4)*stride+t/4]=Head?v:float(BF(v));
+}
+
+template<int Early>
+__global__ __launch_bounds__(128)
+void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
+                     float *out,float *aux,int n,int width) {
+    four_product<Early,false>(x,main_w,side_w,out,aux,n,width);
+}
+
+// Final HC has already finished. Stream all eight fragments and leave
+// rounding, ties and non-finite handling to the existing greedy selector.
+__global__ __launch_bounds__(128)
+void verify_head4(const BF *x,const BF *w,float *logits,int vocab) {
+    four_product<8,true>(x,w,nullptr,logits,nullptr,vocab,0);
 }
 
 inline cudaError_t verify_pipeline(cudaStream_t s,const BF *x,const BF *w,const BF *side,float *out,

@@ -728,7 +728,9 @@ struct Engine:Device {
         // The last mix packed all outputs into bf_input at offset 256*m.
         if(head.bf16 && verify && (mode&3)==1 && batch==1 && !tail && !pack.count &&
            m==outputs && (m==3 || m==4)) {
-            hc80::run<2048,8>(stream,bf_input+256*m,head.bf16,logits,m,vocab);
+            if(h20.enabled && m==4)
+                hopper::verify_head4<<<vocab/8,128,0,stream>>>(bf_input+256*m,head.bf16,logits,vocab);
+            else hc80::run<2048,8>(stream,bf_input+256*m,head.bf16,logits,m,vocab);
             int *pick=exchange.use(m,tail,outputs,mode,batch)?exchange.mapped->tokens:tokens;
             greedy_bf16_rows(stream,logits,partial,choice,pick,m);
             return true;

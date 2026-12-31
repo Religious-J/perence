@@ -68,6 +68,7 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             "HMMA.16816.F32.BF16",
             ["PREEXIT", "ACQBULK"].as_slice(),
         ),
+        ("hopper12verify_head4E", "HMMA.16816.F32.BF16", &[][..]),
         ("hc804downILb1E", "PREEXIT", &[][..]),
         ("hc802upILb0ELb0ELb1E", "ACQBULK", &[][..]),
         ("hc802upILb1ELb0ELb1E", "ACQBULK", &[][..]),
