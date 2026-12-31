@@ -105,6 +105,24 @@ fn vision_grid_maps_each_patch_once_and_text_resumes_at_max_axis() {
 }
 
 #[test]
+fn h20_limits_visual_pieces_to_one_active_image_and_leaves_short_text_unchanged() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    assert_eq!(H20.vision_budget(2048, 1, true, 2304), Some(1024));
+    assert_eq!(H20.vision_budget(900, 1, true, 3072), Some(900));
+    assert_eq!(H20.vision_budget(3200, 1, true, 4096), Some(1024));
+    for (pending, images, context) in [
+        (0, true, 3072),
+        (2, true, 2304),
+        (1, false, 3072),
+        (1, true, 512),
+        (1, true, 4097),
+    ] {
+        assert_eq!(H20.vision_budget(2048, pending, images, context), None);
+    }
+    assert_eq!(Legacy.vision_budget(2048, 1, true, 2304), None);
+}
+
+#[test]
 fn ranked_sampling_reproduces_the_full_vocabulary_including_ties() {
     use perence_a100::policy::Ranked;
     use qwen4_server::qwen4_sampler::{SamplingParams, TokenSampler};

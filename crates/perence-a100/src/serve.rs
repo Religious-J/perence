@@ -337,7 +337,21 @@ impl Worker {
         let hopper = active
             && self.cfg.format == crate::weights::Format::Fp8
             && self.cfg.active_chunk.is_none();
-        let budget = if hopper {
+        let vision_budget = if hopper {
+            pending.first().and_then(|(_, s)| {
+                self.schedule.vision_budget(
+                    space,
+                    pending.len(),
+                    !s.job.images.is_empty(),
+                    s.prompt,
+                )
+            })
+        } else {
+            None
+        };
+        let budget = if let Some(limit) = vision_budget {
+            limit
+        } else if hopper {
             schedule.window(space, self.dev.chunk - space)
         } else if active {
             let shortest = pending
@@ -355,7 +369,7 @@ impl Worker {
         for (index, s) in pending {
             let start = self.dev.position(s.slot);
             let room = budget - work.prompt.rows;
-            let limit = if hopper {
+            let limit = if hopper && vision_budget.is_none() {
                 crate::policy::hopper_budget(room, start, s.prompt)
             } else {
                 room

@@ -288,6 +288,19 @@ impl PrefillSchedule {
         }
     }
 
+    /// One image sequence owns the visual workspace until its prompt
+    /// finishes. Bound the chunk after reserving the decode rows.
+    pub fn vision_budget(
+        self,
+        available: usize,
+        pending: usize,
+        images: bool,
+        prompt: usize,
+    ) -> Option<usize> {
+        (self == Self::H20 && pending == 1 && images && (513..=4096).contains(&prompt))
+            .then_some(available.min(1024))
+    }
+
     pub fn window(self, available: usize, verifying: usize) -> usize {
         match self {
             Self::H20 => available.min(2048),
