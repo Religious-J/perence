@@ -246,3 +246,20 @@ class ManagementListener(unittest.TestCase):
         self.assertTrue(sc.admin_saturated(sample))
         for key, value in sample.items():
             self.assertFalse(sc.admin_saturated({**sample, key: value + 1}))
+
+
+class TokenAdmission(unittest.TestCase):
+    def test_context_and_output_limits_have_separate_evidence(self):
+        _, flags = sc.SCENARIOS["tokens"]
+        for k, v in (("--max-seq-len", "1151"), ("--max-output-tokens", "129")):
+            self.assertEqual(flags[flags.index(k) + 1], v)
+        fields = {
+            "max_seq_len": 1151,
+            "max_output_tokens": 129,
+            "context_limit_rejections_total": 1,
+            "output_limit_rejections_total": 2,
+        }
+        sample = {(k, ()): v for k, v in fields.items()}
+        self.assertTrue(sc.token_limits_checked(sample))
+        for label, v in sample.items():
+            self.assertFalse(sc.token_limits_checked({**sample, label: v + 1}))

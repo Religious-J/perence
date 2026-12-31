@@ -491,7 +491,36 @@ async def admin(p):
     return {"http_rejections": 1, "separate_metrics": True, "probes_ready": True, "success": 1}
 
 
+def token_limits_checked(samples):
+    expected = {
+        "max_seq_len": 1151,
+        "max_output_tokens": 129,
+        "context_limit_rejections_total": 1,
+        "output_limit_rejections_total": 2,
+    }
+    return all(get(samples, key) == expected_value for key, expected_value in expected.items())
+
+
+async def tokens(p):
+    # There is no KV write for the last sampled token. 1024+128-1 fits.
+    for request, key in [
+        (body(p.text[0], 129), "context"),
+        (body(p.text[1], 130), "max_tokens"),
+        (dict(body(p.text[2], 2), max_completion_tokens=130), "max_tokens"),
+    ]:
+        async with p.s.post(CHAT, json=request) as resp:
+            check(resp.status == 400 and key in await resp.text(), "token budget not enforced")
+    state = await wait_for(p.metrics, idle)
+    check(token_limits_checked(state) and outcome(state, "invalid") == 3, "token rejections")
+    check(get(state, "prefill_tokens_total") == 0, "invalid requests reached prefill")
+    complete(await matrix.request(p.s, p.text[3], 128), 128)
+    state = await wait_for(p.metrics, idle)
+    check(token_limits_checked(state) and outcome(state, "success") == 1, "token budget recovery")
+    return {"context_rejections": 1, "output_rejections": 2, "generated": 128, "kv_recovered": True}
+
+
 SCENARIOS = {
+    "tokens": (tokens, ["--slots", "2", "--max-seq-len", "1151", "--max-output-tokens", "129"]),
     "admin": (admin, ["--slots", "2", "--max-http-connections", "1"]),
     "uploads": (
         uploads,

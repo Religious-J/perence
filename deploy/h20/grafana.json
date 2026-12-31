@@ -860,14 +860,92 @@
     },
     {
       "id": 19,
+      "title": "单请求 token 上限",
+      "description": "单请求上限独立于 KV 池总容量。最后一次采样无需写入 KV。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 66, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_max_seq_len{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "上下文位置 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_max_output_tokens{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "最大生成 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "单请求超限拒绝",
+      "description": "这些请求计入无效输入，可与服务端处理错误区分。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 66, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_context_limit_rejections_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "上下文超限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_output_limit_rejections_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "输出超限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 21,
       "type": "row",
       "title": "HTTP、实时连接与进程",
       "collapsed": false,
       "panels": [],
-      "gridPos": { "x": 0, "y": 66, "w": 24, "h": 1 }
+      "gridPos": { "x": 0, "y": 74, "w": 24, "h": 1 }
     },
     {
-      "id": 20,
+      "id": 22,
       "title": "连接与限额",
       "description": "",
       "type": "timeseries",
@@ -875,7 +953,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 67, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 75, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -920,7 +998,7 @@
       ]
     },
     {
-      "id": 21,
+      "id": 23,
       "title": "上传缓冲预算",
       "description": "",
       "type": "timeseries",
@@ -928,7 +1006,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 67, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 75, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -966,7 +1044,7 @@
       ]
     },
     {
-      "id": 22,
+      "id": 24,
       "title": "网络错误与拒绝",
       "description": "",
       "type": "timeseries",
@@ -974,7 +1052,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 75, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 83, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1033,7 +1111,7 @@
       ]
     },
     {
-      "id": 23,
+      "id": 25,
       "title": "WebSocket 异常",
       "description": "",
       "type": "timeseries",
@@ -1041,7 +1119,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 75, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 83, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1086,7 +1164,7 @@
       ]
     },
     {
-      "id": 24,
+      "id": 26,
       "title": "进程 CPU 使用核数",
       "description": "",
       "type": "timeseries",
@@ -1094,7 +1172,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 83, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 91, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1118,7 +1196,7 @@
       ]
     },
     {
-      "id": 25,
+      "id": 27,
       "title": "常驻内存",
       "description": "",
       "type": "timeseries",
@@ -1126,7 +1204,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 83, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 91, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1150,7 +1228,7 @@
       ]
     },
     {
-      "id": 26,
+      "id": 28,
       "title": "文件描述符与线程",
       "description": "",
       "type": "timeseries",
@@ -1158,7 +1236,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 91, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 99, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1196,7 +1274,7 @@
       ]
     },
     {
-      "id": 27,
+      "id": 29,
       "title": "进程采样距今",
       "description": "采样周期为 5 秒，超过 30 秒时应检查采样失败计数。",
       "type": "timeseries",
@@ -1204,7 +1282,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 91, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 99, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",

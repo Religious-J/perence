@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--max-seq-len N] [--max-output-tokens N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -44,6 +44,8 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut port = 8000u16;
     let mut admin_listen = None;
     let mut max_in_flight = None;
+    let mut max_seq_len = None;
+    let mut max_output_tokens = None;
     let mut max_preparing = None;
     let mut request_bytes = 64 << 20;
     let mut body_budget = 1 << 30;
@@ -88,6 +90,8 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--port" => port = value()?.parse()?,
             "--admin-listen" => admin_listen = Some(value()?.parse::<SocketAddr>()?),
             "--slots" => cfg.slots = value()?.parse()?,
+            "--max-seq-len" => max_seq_len = Some(value()?.parse()?),
+            "--max-output-tokens" => max_output_tokens = Some(value()?.parse()?),
             "--max-in-flight" => max_in_flight = Some(value()?.parse()?),
             "--max-preparing" => max_preparing = Some(value()?.parse()?),
             "--max-request-bytes" => request_bytes = value()?.parse()?,
@@ -133,7 +137,10 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         "invalid slot, context, chunk or draft settings"
     );
     let max_in_flight = max_in_flight.unwrap_or(cfg.slots * 5);
+    let max_seq_len = max_seq_len.unwrap_or(cfg.capacity);
+    let max_output_tokens = max_output_tokens.unwrap_or(max_seq_len);
     let limits = Limits::new(max_in_flight, queue_timeout_ms)?
+        .with_token_limits(cfg.capacity, max_seq_len, max_output_tokens)?
         .with_input_limits(max_preparing.unwrap_or(max_in_flight.min(16)), request_bytes, source_pixels)?
         .with_body_budget(body_budget)?
         .with_http(max_http.unwrap_or((max_in_flight * 2).clamp(256, 65536)), header_ms, write_ms)?

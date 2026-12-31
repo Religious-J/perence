@@ -313,8 +313,10 @@ fn observed_state(
     format: Format,
     observations: (Arc<Metrics>, Limits),
 ) -> Arc<Server> {
+    let max_seq_len = max_seq_len.min(observations.1.max_seq_len);
     Arc::new(Server {
         model: format.model_id(),
+        max_output_tokens: max_seq_len.min(observations.1.max_output_tokens),
         tok,
         tx,
         max_seq_len,
@@ -379,6 +381,8 @@ async fn metrics<const ADMIN: bool>(State(s): State<Arc<Server>>) -> Response {
         s.limits.max_in_flight,
         s.limits.worker_timeout,
     );
+    s.metrics
+        .render_token_limits(&mut output, s.max_seq_len, s.max_output_tokens);
     Metrics::render_input_limits(
         &mut output,
         s.limits.max_preparing,
@@ -419,7 +423,12 @@ async fn health(State(s): State<Arc<Server>>) -> Response {
     if !s.ready() {
         return unavailable();
     }
-    Json(json!({"status":"ok","model":s.model,"max_seq_len":s.max_seq_len,"max_concurrent_slots":s.max_concurrent_slots})).into_response()
+    Json(json!({
+        "status":"ok","model":s.model,
+        "max_seq_len":s.max_seq_len,"max_output_tokens":s.max_output_tokens,
+        "max_concurrent_slots":s.max_concurrent_slots,
+    }))
+    .into_response()
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {

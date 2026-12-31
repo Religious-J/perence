@@ -147,6 +147,8 @@ pub(crate) struct Metrics {
     waiting_preparation: AtomicU64,
     prepared_images: AtomicU64,
     image_tokens: AtomicU64,
+    output_rejections: AtomicU64,
+    context_rejections: AtomicU64,
     preparation: Histogram,
     outcomes: [[AtomicU64; OUTCOMES.len()]; OPERATIONS.len()],
     in_flight: AtomicU64,
@@ -186,6 +188,41 @@ impl Metrics {
     pub(crate) fn wait_for_preparation(&self) -> PreparationWait<'_> {
         self.waiting_preparation.fetch_add(1, Relaxed);
         PreparationWait(self, Instant::now())
+    }
+
+    pub(crate) fn rejected_context(&self) {
+        self.context_rejections.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn rejected_output(&self) {
+        self.output_rejections.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn render_token_limits(&self, t: &mut String, context: usize, output: usize) {
+        gauge(
+            t,
+            "max_seq_len",
+            "Maximum KV positions a single request may occupy.",
+            context as u64,
+        );
+        gauge(
+            t,
+            "max_output_tokens",
+            "Maximum completion length requested by one client.",
+            output as u64,
+        );
+        counter(
+            t,
+            "context_limit_rejections_total",
+            "Requests exceeding the per-request context limit.",
+            &self.context_rejections,
+        );
+        counter(
+            t,
+            "output_limit_rejections_total",
+            "Requests exceeding the per-request completion limit.",
+            &self.output_rejections,
+        );
     }
 
     pub(crate) fn render_input_limits(t: &mut String, tasks: usize, bytes: usize, pixels: u64) {

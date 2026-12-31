@@ -25,6 +25,8 @@ pub struct Limits {
     pub(super) request_bytes: usize,
     pub(super) body_budget: u64,
     pub(super) source_pixels: u64,
+    pub(super) max_seq_len: usize,
+    pub(super) max_output_tokens: usize,
     pub(super) queue_timeout: Duration,
     pub(super) worker_timeout: Duration,
     pub(super) max_http: usize,
@@ -51,6 +53,8 @@ impl Limits {
             request_bytes: 64 << 20,
             body_budget: 1 << 30,
             source_pixels: crate::resize::DEFAULT_SOURCE_PIXELS,
+            max_seq_len: usize::MAX,
+            max_output_tokens: usize::MAX,
             max_http: (max_in_flight * 2).clamp(256, 65536),
             headers: Duration::from_secs(30),
             write_idle: Duration::from_secs(30),
@@ -65,6 +69,27 @@ impl Limits {
     pub(crate) fn for_slots(slots: usize) -> Self {
         Self::new(slots.saturating_mul(5).clamp(1, 65536), 30_000)
             .expect("bounded slot limit and default timeout")
+    }
+
+    /// Limit the pages a single request can reserve without narrowing the
+    /// shared pool. Only an omitted output budget can use a smaller default.
+    pub fn with_token_limits(
+        mut self,
+        capacity: usize,
+        context: usize,
+        output: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=capacity).contains(&context),
+            "max-seq-len must be positive and at most capacity"
+        );
+        anyhow::ensure!(
+            (1..=context).contains(&output),
+            "max-output-tokens must be positive and at most max-seq-len"
+        );
+        self.max_seq_len = context;
+        self.max_output_tokens = output;
+        Ok(self)
     }
 
     /// Bound synchronous work separately from streamed generations. The

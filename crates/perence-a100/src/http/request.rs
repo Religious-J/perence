@@ -76,6 +76,7 @@ pub(super) struct Server {
     pub tok: Arc<Qwen4Tokenizer>,
     pub tx: mpsc::Sender<Job>,
     pub max_seq_len: usize,
+    pub max_output_tokens: usize,
     pub max_concurrent_slots: usize,
     pub metrics: Arc<crate::metrics::Metrics>,
     pub limits: super::Limits,
@@ -178,9 +179,20 @@ impl Server {
                         .any(|d| d.trim().eq_ignore_ascii_case("no-store"))
                 })
             });
-        let max_tokens = req.effective_max_tokens();
-        if max_tokens == 0 || max_tokens > self.max_seq_len {
-            return Err(format!("max_tokens must be in 1..={}", self.max_seq_len));
+        // Keep max_completion_tokens precedence. Reject an explicit excess
+        // rather than silently changing the sampling or thinking budget.
+        let mut max_tokens = req.effective_max_tokens();
+        if req.max_completion_tokens.is_none() && req.max_tokens.is_none() {
+            max_tokens = max_tokens.min(self.max_output_tokens);
+        }
+        if max_tokens > self.max_output_tokens {
+            self.metrics.rejected_output();
+        }
+        if max_tokens == 0 || max_tokens > self.max_output_tokens {
+            return Err(format!(
+                "max_tokens must be in 1..={}",
+                self.max_output_tokens
+            ));
         }
         let sampling = req.sampling_params_checked()?;
         if sampling.temperature < 0.0
@@ -354,6 +366,7 @@ impl Server {
             job.tokens = expanded;
         }
         if !job.fits_context(self.max_seq_len) {
+            self.metrics.rejected_context();
             return Err(format!(
                 "prompt length {} with max_tokens {} is outside the context limit of {}",
                 job.tokens.len(),
