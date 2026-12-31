@@ -246,7 +246,7 @@ inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF
                          float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap,int *ready=nullptr) {
     // The paired kernel reads the full packed input until the last CTA.
     // Store its 1024 BF16 results in the dead projection scratch instead.
-    if(m==4 && inject && ready) {
+    if(m==4 && inject) {
         auto *low=reinterpret_cast<BF*>(buf);
         auto st=hopper::dependent(s,130,512,0,verify_pair4,scratch,down_w,inject,low,inj);
         if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
@@ -259,11 +259,8 @@ inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
     st=hopper::dependent(s,dim3(inject?5:4,m),64,0,verify_join,buf,scratch,inject?inj:nullptr);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
-    if(m==4 && inject)
-        st=hopper::dependent(s,128,256,0,verify_up4,aux,scratch,up_w,out,scratch+1024,tap,ready);
-    else
-        st=hopper::dependent(s,256,256,0,up<false,false,true,true>,aux,scratch,up_w,out,m,
-                             scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),tap,ready);
+    st=hopper::dependent(s,256,256,0,up<false,false,true,true>,aux,scratch,up_w,out,m,
+                         scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),tap,ready);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
 }
 }

@@ -73,7 +73,7 @@ static void chain(cudaStream_t s,const Weights &w,State z,float *input,int m,int
     BF *tap=save?z.tap+3*2048:nullptr;
     hc80::norm<false><<<dim3(4,m),512,0,s>>>(input,w.norm,z.aux,z.packed,nullptr,nullptr);
     if(fast) check(cudaMemsetAsync(z.ready,0xab,sizeof(int),s));
-    if(fast) hc80::verify_links(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed,tap,z.ready);
+    if(fast) hc80::verify_links(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed,tap,width?nullptr:z.ready);
     else {
         hc80::apply<false>(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed);
         if(tap) tap_ref<<<dim3(8,m),256,0,s>>>(z.raw,tap);
@@ -122,7 +122,7 @@ static void check_links(cudaStream_t s,const Weights &w,State z,int m,bool injec
     }
     check(cudaGraphDestroy(g));
     int expected=m==4 && inject;
-    int pair=expected && route;
+    int pair=expected;
     if(down!=1-pair || fused!=pair || up!=expected || count!=size_t(3-pair)) {
         std::fprintf(stderr,"HC m=%d inject=%d route=%d down=%d merged=%d up4=%d\n",
                      m,int(inject),int(route),down,fused,up);
@@ -142,13 +142,13 @@ int main() {
         check_links(s,w,got,m,inject,route);
     // A fused down projection keeps the low channels in the dead QKV
     // scratch until Up consumes them. Check that buffer before reuse.
-    {
+    for(bool route:{false,true}) {
         auto run=[&]{
             for(auto z:{ref,got})
                 hc80::norm<false><<<dim3(4,4),512,0,s>>>(in,w.norm,z.aux,z.packed,nullptr,nullptr);
             hc80::apply<false>(s,w.down,w.up,w.inject,ref.aux,ref.qkv,ref.inj,ref.raw,4,ref.packed);
             hc80::verify_links(s,w.down,w.up,w.inject,got.aux,got.qkv,got.inj,got.raw,4,
-                               got.packed,nullptr,got.ready);
+                               got.packed,nullptr,route?got.ready:nullptr);
         };
         auto graph=capture(s,run);
         for(int seed=0;seed<8;seed++) {
@@ -183,7 +183,7 @@ int main() {
                 check(cudaStreamSynchronize(s));
                 int ready;
                 check(cudaMemcpy(&ready,got.ready,sizeof(int),cudaMemcpyDeviceToHost));
-                if(ready) return 2;
+                if(unsigned(ready)!=(width?0xababababu:0u)) return 2;
                 // Beyond the live result the two layouts may leave different
                 // HC intermediates. Both allocations end in the same guard.
                 int live=width?(width==64?12288:9216):256;
