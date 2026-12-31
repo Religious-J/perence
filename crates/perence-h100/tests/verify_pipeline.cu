@@ -189,6 +189,66 @@ static void row_chain(Device& d,const Weights& w,State a,State b,float *input) {
     std::puts("PASS row FP8 HC, activation, scale, projection, injection and taps");
 }
 
+static void row_route(Device& d,const Weights& w,State a,State b,float *input) {
+    auto s=d.stream;
+    auto *scratch=d.alloc<int8_t>(hopper::experts::bytes(4));
+    auto *qa=d.alloc<int8_t>(8192),*qb=d.alloc<int8_t>(8192);
+    auto *sa=d.alloc<float>(40),*sb=d.alloc<float>(40);
+    auto *ids=d.alloc<int>(32);
+    auto *zeros=d.alloc<BF>(256*2048);
+    check(cudaMemset(zeros,0,256*2048*sizeof(BF)));
+    for(int m:{1,4}) for(auto *router_w:{zeros,w.side}) {
+        auto ws=hopper::experts::layout(scratch,m);
+        auto run=[&]{
+            auto mix=[&](State z,int *ready) {
+                if(!a100_mix(s,input,w.norm,w.down,w.up,w.inject,z.aux,nullptr,z.qkv,z.inj,
+                             z.raw,m,z.packed,nullptr,{},true,m==4,nullptr,ready))std::exit(25);
+            };
+            mix(a,nullptr);
+            hc80::run<2048,16>(s,a.packed+m*256,router_w,a.side,m,256);
+            router<<<a100_route_grid(m),256,0,s>>>(a.side,ids,sa,a.raw,w.w,sa+8*m,qa,sa+9*m);
+            mix(b,&ws.tiles[0].x);
+            check(hopper::route_rows(s,b.packed+m*256,router_w,b.side,ws,b.raw,w.w,sb+8*m,sb,qb,sb+9*m));
+        };
+        auto graph=capture(s,run);
+        for(int seed=0;seed<20;seed++) {
+            inputs<<<128,256,0,s>>>(input,4*8192,841+seed*383);
+            check(cudaMemsetAsync(sb,0xa5,40*sizeof(float),s));
+            check(cudaMemsetAsync(ws.tiles,0xa5,(8*m+1)*sizeof(int4),s));
+            if(!seed)run();else check(cudaGraphLaunch(graph,s));
+            check(cudaStreamSynchronize(s));
+            same("row router logits",a.side,b.side,m*256);
+            same("row route scores, gate, scales",sa,sb,m*10);
+            same("row route input",qa,qb,m*2048);
+            if(m==1) same("direct IDs",ids,ws.sorted,8);
+            else {
+                int ranks[32],expected[32];
+                int4 tiles[33];
+                check(cudaMemcpy(tiles,ws.tiles,sizeof(tiles),cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(ranks,ws.sorted,sizeof(ranks),cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(expected,ids,sizeof(expected),cudaMemcpyDeviceToHost));
+                bool seen[32]{},expert[256]{};
+                if(tiles[0].x<8 || tiles[0].x>32)std::exit(26);
+                int at=0;
+                for(int i=1;i<=tiles[0].x;i++) {
+                    auto tile=tiles[i];
+                    if(tile.x<0 || tile.x>=256 || expert[tile.x] || tile.y!=at ||
+                       tile.z<1 || tile.z>4 || at+tile.z>32) std::exit(27);
+                    expert[tile.x]=true;
+                    for(int j=0;j<tile.z;j++) {
+                        int r=ranks[at++];
+                        if(r<0 || r>=32 || seen[r] || expected[r]!=tile.x)std::exit(28);
+                        seen[r]=true;
+                    }
+                }
+                if(at!=32)std::exit(29);
+            }
+        }
+        check(cudaGraphExecDestroy(graph));
+    }
+    std::puts("PASS row router FP32 Top-8, ties, shared gate, input, direct and grouped ranks");
+}
+
 int main() {
     pair_loads();
     Device d;
@@ -199,6 +259,7 @@ int main() {
     Weights w(d,71);
     check(cudaStreamSynchronize(s));
     row_chain(d,w,ref,got,in);
+    row_route(d,w,ref,got,in);
     for(int m:{2,3,4}) for(bool inject:{false,true}) for(bool route:{false,true})
         check_links(s,w,got,m,inject,route);
     // A fused down projection keeps the low channels in the dead QKV

@@ -518,14 +518,14 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
 inline bool a100_mix(cudaStream_t s,float *res,const BF *w,const BF *down,const BF *up,
                      const BF *inject,float *aux,float *,float *buf,float *inj,float *out,int m,
                      BF *scratch,const float *previous=nullptr,q4::experts::Reduction reduced={},bool official=false,
-                     bool pipeline=false,BF *tap=nullptr) {
+                     bool pipeline=false,BF *tap=nullptr,int *ready=nullptr) {
     if(m<1 || m>32) return false;
     if(reduced.terms) hc80::apply_experts(s,res,w,aux,scratch,inj,reduced,m);
     else if(previous) hc80::norm<true><<<dim3(4,m),512,0,s>>>(res,w,aux,scratch,previous,inj);
     else hc80::norm<false><<<dim3(4,m),512,0,s>>>(res,w,aux,scratch,nullptr,nullptr);
 #ifdef PERENCE_HOPPER
-    if(pipeline) hc80::verify_links(s,down,up,inject,aux,buf,inj,out,m,scratch,tap);
-    else if(official && m==1) hc80::single(s,down,up,inject,aux,buf,inj,out,scratch);
+    if(pipeline) hc80::verify_links(s,down,up,inject,aux,buf,inj,out,m,scratch,tap,ready);
+    else if(official && m==1) hc80::single(s,down,up,inject,aux,buf,inj,out,scratch,ready);
     else
 #endif
     if(m<=8) hc80::apply<false>(s,down,up,inject,aux,buf,inj,out,m,scratch);

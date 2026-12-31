@@ -248,6 +248,74 @@ __device__ __forceinline__ void plan_warp(int id,int lane,int *sorted,int4 *tile
     sorted[base+__popc(peers&((1u<<lane)-1))]=lane;
 }
 
+// Native row FP8 routes on unrounded FP32 scores. Keep the 16 dot
+// partials and their order. The last of 32 projection CTAs owns Top-8.
+// A second set of CTAs computes the shared gate and per-token E4M3 input.
+template<int Rows>
+__global__ void row_router(const BF *input,const BF *router,float *low,experts::Workspace ws,
+                           const float *x,const BF *gate,float *raw,float *scores,int8_t *q,float *xs) {
+    int t=threadIdx.x,lane=t%32,warp=t/32,group=lane/4;
+    if(blockIdx.x>=32) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        return shared_gate(blockIdx.x-32,t,x,gate,raw,q,xs);
+    }
+    int col=blockIdx.x*8,k=warp*32+(lane%4)*8;
+    auto w=router+(col+group)*2048+k;
+    uint4 early[4];
+    #pragma unroll
+    for(int i=0;i<4;i++) early[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*256));
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    auto row=input+min(Rows-1,group)*2048+k;
+    float4 d[2]{};
+    #pragma unroll
+    for(int i=0;i<8;i++) {
+        auto b=i<4?early[i]:__ldcs(reinterpret_cast<const uint4*>(w+i*256));
+        auto a=hc80::fetch16(row+i*256);
+        hc80::mma(d[i%2],{a.x,0,a.y,0},b.x,b.y);
+        hc80::mma(d[i%2],{a.z,0,a.w,0},b.z,b.w);
+    }
+    __shared__ float2 partial[16][Rows*4];
+    if(group<Rows) {
+        partial[warp][lane]={d[0].x,d[0].y};
+        partial[warp+8][lane]={d[1].x,d[1].y};
+    }
+    __shared__ int ticket,ids[Rows*8];
+    __syncthreads();
+    if(!warp) {
+        if(group<Rows) {
+            float2 v=partial[0][lane];
+            #pragma unroll
+            for(int j=1;j<16;j++) {
+                v.x+=partial[j][lane].x;
+                v.y+=partial[j][lane].y;
+            }
+            *reinterpret_cast<float2*>(low+group*256+col+2*(lane%4))=v;
+        }
+        __syncwarp();
+        if(!t) {
+            cuda::atomic_ref<int,cuda::thread_scope_device> done(ws.tiles[0].x);
+            ticket=done.fetch_add(1,cuda::memory_order_acq_rel);
+        }
+    }
+    __syncthreads();
+    if(ticket!=31) return;
+    if constexpr(Rows==1) {
+        if(!warp) best_eight(low,ws.sorted,scores,lane,0);
+    } else {
+        if(warp<4) best_eight(low,ids,scores,lane,warp);
+        __syncthreads();
+        if(!warp) plan_warp(ids[lane],lane,ws.sorted,ws.tiles);
+    }
+}
+
+inline cudaError_t route_rows(cudaStream_t s,const BF *input,const BF *router,float *low,
+                              experts::Workspace ws,const float *x,const BF *gate,float *raw,
+                              float *scores,int8_t *q,float *xs) {
+    if((ws.m!=1 && ws.m!=4) || ws.bf16_shared) return cudaErrorInvalidValue;
+    auto kernel=ws.m==1?row_router<1>:row_router<4>;
+    return dependent(s,32+ws.m,256,0,kernel,input,router,low,ws,x,gate,raw,scores,q,xs);
+}
+
 // Each packed key includes the BF16 score and the tie-breaking expert ID.
 // Sort the eight keys of each lane once. Each warp maximum pops just one
 // queue, even when the winning lane supplies all eight experts.

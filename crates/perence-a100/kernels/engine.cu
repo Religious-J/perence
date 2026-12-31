@@ -375,7 +375,7 @@ struct Engine:Device {
     }
 
     void mix(const HC &h,int m,const float *previous,int start=0,bool packed=false,
-             q4::experts::Reduction pending={},bool pipeline=false,BF *tap=nullptr) {
+             q4::experts::Reduction pending={},bool pipeline=false,BF *tap=nullptr,int *ready=nullptr) {
         float *r=packed?mid:res+start*8192,*g=packed?ab:inj+start*4;
         bool single=head.bf16!=nullptr;
 #ifdef PERENCE_HOPPER
@@ -385,7 +385,7 @@ struct Engine:Device {
         pipeline=pipeline || h20.row_links(m,h.inject!=nullptr);
 #endif
         if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending,
-                    single,pipeline,tap)) return;
+                    single,pipeline,tap,ready)) return;
         a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending);
     }
 
@@ -581,7 +581,8 @@ struct Engine:Device {
     }
 
     void moe(const Layer &l,int m,q4::experts::Reduction *pending,[[maybe_unused]] bool verify_single=false,
-             [[maybe_unused]] bool packed_out=false,[[maybe_unused]] bool route_four=false) {
+             [[maybe_unused]] bool packed_out=false,[[maybe_unused]] bool route_four=false,
+             [[maybe_unused]] bool row_route=false) {
         auto *row_q=xq;
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
@@ -627,6 +628,9 @@ struct Engine:Device {
             }
             dispatch.bf16_shared=true;
             row_q=nullptr;
+        } else if(row_route) {
+            check(hopper::route_rows(stream,bf_input+256*m,l.router,low,ws,x,l.shared,ab,routing,row_q,xs));
+            dispatch.prepared=true;
         } else {
             a100_project(*this,x,l.router,low,m,256);
         }
@@ -738,7 +742,11 @@ struct Engine:Device {
 #endif
                 linear(gated,l.out,y,m);
             } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && m==4 && (packed_out || !l.qkv.bf16));
+            int *row_ready=nullptr;
 #ifdef PERENCE_HOPPER
+            if(h20.row && (m==1 || m==4) && !l.gu.block128 && !l.shared_gu.bf16 &&
+               !l.out.bf16 && l.mlp.inject)
+                row_ready=&hopper::experts::layout(workspace,m,false).tiles[0].x;
             // Reduce the output projection and round once at its only consumer.
             if(packed_out) {
                 auto &h=l.mlp;
@@ -763,8 +771,9 @@ struct Engine:Device {
                 hc80::single(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
             } else
 #endif
-            mix(l.mlp,m,y);
-            moe(l,m,i>0 && i<39 ? &pending : nullptr,verify && batch==1 && !tail && !pack.count,packed_out,route_four);
+            mix(l.mlp,m,y,0,false,{},false,nullptr,row_ready);
+            moe(l,m,i>0 && i<39 ? &pending : nullptr,verify && batch==1 && !tail && !pack.count,
+                packed_out,route_four,row_ready!=nullptr);
         }
         if(feed) {
             for(int i=tail?n:0;i<m;i+=2048) check(draft.ingest(*this,rows+i,taps+size_t(i)*10240,std::min(m-i,2048)));
