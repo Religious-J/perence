@@ -25,7 +25,7 @@ static void check_dispatch(Engine &d,const BF *w,int m,bool linked,bool eligible
         // registered CUDA Runtime function. Inspect both via the driver.
         CUDA_KERNEL_NODE_PARAMS p{};
         if(cuGraphKernelNodeGetParams(node,&p)!=CUDA_SUCCESS) std::exit(8);
-        if(p.blockDimX==128 && p.gridDimX==64 && p.sharedMemBytes==16*9216) custom++;
+        if(p.blockDimX==128 && p.gridDimX==64 && p.sharedMemBytes==5*4*9216) custom++;
     }
     check(cudaGraphDestroy(g));
     if(custom!=int(m==4 && linked && eligible)) {
@@ -41,7 +41,23 @@ int main() {
     check(cublasSetWorkspace(d.handle,d.alloc<uint8_t>(32<<20),32<<20));
     constexpr int k=4096,n=2048;
     Buffer<BF> w(n*k),x(4*k),norm(8192);
-    for(size_t i=0;i<w.n;++i) w[i]=BF(sample(13*i+7)*.025f);
+    // Separate batches begin halfway through each K row. Cover every
+    // 64-column boundary, including K=2047, 2048 and 4095.
+    for(size_t i=0;i<w.n;i++) w[i]=BF(sample(13*i+7)*.025f);
+    for(int shift=0;shift<16;shift++) {
+        for(size_t i=0;i<x.n;i++) x[i]=BF(0.f);
+        Buffer<float> out(8*n);
+        for(int row=0;row<4;row++) for(int half=0;half<2;half++) {
+            int p=(row*8+shift/2)*64+(shift%2)*63;
+            x[row*k+half*2048+p]=BF(1.f);
+        }
+        check(hopper::project_out4(d.stream,x.p,w.p,out.p));
+        check(cudaStreamSynchronize(d.stream));
+        for(int row=0;row<4;row++) for(int half=0;half<2;half++) for(int col=0;col<n;col++) {
+            int p=(row*8+shift/2)*64+(shift%2)*63;
+            if(out[(half*4+row)*n+col]!=float(w[col*k+half*2048+p])) return 9;
+        }
+    }
     for(size_t i=0;i<norm.n;++i) norm[i]=BF(sample(23*i+5)*.125f);
     for(int m:{1,4,3,2}) {
         Buffer<float> ref(n*m),part(2*n*m),inj(m*4),a(m*8192),b(m*8192),y(m*8192),z(m*8192);

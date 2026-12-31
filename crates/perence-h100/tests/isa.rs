@@ -114,9 +114,10 @@ Function : _ZN6hopper13overlap_deltaE
 /*0258*/ ACQBULK ;
 /*0259*/ LDG.E.128 R4 ;
 Function : _ZN6hopper11verify_out4E
-/*0260*/ LDGSTS.E.BYPASS.128 ;
+/*0260*/ UTMALDG.3D [UR24], [UR4] ;
 /*0261*/ ACQBULK ;
-/*0262*/ LDGSTS.E.BYPASS.128 ;
+/*0262*/ UTMALDG.3D [UR16], [UR6] ;
+/*0265*/ SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [UR25], R4 ;
 /*0263*/ HGMMA.64x8x16.F32.BF16 ;
 /*0264*/ PREEXIT ;
 Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1EEEv
@@ -200,7 +201,10 @@ fn output_chain_reads_both_fp32_parts_only_after_the_wait() {
 
 #[test]
 fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {
-    for label in ["0260", "0261", "0262", "0263"] {
+    sm90::verify(CODE, REPORT).unwrap();
+    let swapped = CODE.replace("/*0260*/ UTMALDG.3D", "/*0260*/ LDGSTS.E.BYPASS.128");
+    assert!(sm90::verify(&swapped, REPORT).is_err());
+    for label in ["0260", "0261", "0262", "0263", "0265"] {
         let changed = CODE
             .lines()
             .filter(|line| !line.contains(label))

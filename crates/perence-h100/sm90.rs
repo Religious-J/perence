@@ -65,7 +65,7 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         (
             "hopper11verify_out4E",
             "HGMMA.64x8x16.F32.BF16",
-            ["LDGSTS"].as_slice(),
+            ["UTMALDG.3D", "SYNCS.PHASECHK"].as_slice(),
         ),
         (
             "hc8010verify_up4E",
@@ -178,11 +178,15 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         "hopper7experts7verify44downE".to_owned(),
         "hopper11verify_out4E".to_owned(),
     ]) {
+        let load = if symbol == "hopper11verify_out4E" {
+            "UTMALDG.3D"
+        } else {
+            "LDGSTS"
+        };
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(&symbol))
-                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
-                    before.contains("LDGSTS") && after.contains("LDGSTS")
-                })
+                && f.split_once("ACQBULK")
+                    .is_some_and(|(before, after)| before.contains(load) && after.contains(load))
         }) {
             return Err(format!(
                 "expected separate weight and input loads in {symbol}"
