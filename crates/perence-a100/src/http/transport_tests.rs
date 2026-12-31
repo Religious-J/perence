@@ -112,7 +112,7 @@ async fn blocked_writes_have_an_idle_deadline_and_reset_after_progress() {
     let mut writer = transport::WriteGuard::new(
         stream,
         Duration::from_millis(75),
-        tracker.open_http(1).unwrap(),
+        tracker.transport.open_http(1).unwrap(),
     );
     writer.write_all(b"123").await.unwrap();
     assert!(
@@ -175,4 +175,106 @@ async fn upgraded_websocket_still_counts_against_the_fd_budget() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+async fn fetch(addr: std::net::SocketAddr, path: &str) -> String {
+    timeout(Duration::from_secs(1), async {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).await.unwrap();
+        reply
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn probes_remain_reachable_with_a_saturated_public_listener() {
+    let main = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = main.local_addr().unwrap();
+    let probes = admin.local_addr().unwrap();
+    let tracker = Arc::new(Metrics::default());
+    let limits = Limits::new(2, 5000)
+        .unwrap()
+        .with_http(1, 5000, 5000)
+        .unwrap();
+    let tok = super::Qwen4Tokenizer::from_in_memory(
+        (0u8..=255).map(|c| (vec![c], i32::from(c))).collect(),
+        Default::default(),
+    )
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(super::serve_observed(
+        (main, Some(admin)),
+        Arc::new(tok),
+        tx,
+        1024,
+        1,
+        super::Format::Fp8,
+        (tracker.clone(), limits),
+    ));
+    assert!(fetch(addr, "/metrics").await.starts_with("HTTP/1.1 404"));
+    observe(&tracker, "perence_http_connections 0").await;
+    assert!(fetch(addr, "/health").await.starts_with("HTTP/1.1 200"));
+    observe(&tracker, "perence_http_connections 0").await;
+    let mut hold = TcpStream::connect(addr).await.unwrap();
+    hold.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    observe(&tracker, "perence_http_connections 1").await;
+    let _extra = TcpStream::connect(addr).await.unwrap();
+    observe(&tracker, "perence_http_rejections_total 1").await;
+    for path in ["/livez", "/readyz", "/health", "/ping"] {
+        assert!(
+            fetch(probes, path).await.starts_with("HTTP/1.1 200"),
+            "{path}"
+        );
+    }
+    for path in [
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/ws",
+        "/v1/prewarm",
+        "/v1/cache/run/id",
+    ] {
+        assert!(
+            fetch(probes, path).await.starts_with("HTTP/1.1 404"),
+            "{path}"
+        );
+    }
+    let reply = fetch(probes, "/metrics").await;
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    for line in [
+        "perence_http_connections 1",
+        "perence_http_rejections_total 1",
+        "perence_max_admin_connections 16",
+        "perence_admin_connections 1",
+        "perence_admin_rejections_total 0",
+        "perence_ready 1",
+    ] {
+        assert!(reply.lines().any(|v| v == line), "{line}");
+    }
+    let active = tracker.begin(crate::metrics::Operation::Chat, 2).unwrap();
+    tracker.begin_drain();
+    assert!(fetch(probes, "/livez").await.starts_with("HTTP/1.1 200"));
+    assert!(fetch(probes, "/readyz").await.starts_with("HTTP/1.1 503"));
+    drop(hold);
+    drop(active);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

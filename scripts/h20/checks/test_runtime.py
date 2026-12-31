@@ -208,3 +208,41 @@ class WebsocketLimits(unittest.TestCase):
             sample = dict(state)
             sample[key] += 1
             self.assertFalse(sc.realtime_recovered(sample))
+
+
+class ManagementListener(unittest.TestCase):
+    def test_admin_binding_is_explicit_local_and_distinct(self):
+        a = SimpleNamespace(
+            binary=Path("bin/live"),
+            model=Path("fp8"),
+            draft=Path("draft"),
+            image=None,
+            depth=3,
+            kv="bf16",
+        )
+        self.assertNotIn("--admin-listen", sc.command(a, 9899, []))
+        _, opts = sc.SCENARIOS["admin"]
+        cmd = sc.command(a, 9899, opts, 9900)
+        self.assertEqual(cmd[cmd.index("--admin-listen") + 1], "127.0.0.1:9900")
+        self.assertEqual(cmd[cmd.index("--max-http-connections") + 1], "1")
+        for invalid in (0, -1, 9899, 65536):
+            with self.assertRaises(ValueError):
+                sc.command(a, 9899, [], invalid)
+
+    def test_management_is_serving_despite_exhaustion(self):
+        sample = {
+            (k, ()): v
+            for k, v in {
+                "ready": 1,
+                "worker_live": 1,
+                "http_connections": 1,
+                "max_http_connections": 1,
+                "http_rejections_total": 1,
+                "admin_connections": 1,
+                "max_admin_connections": 16,
+                "admin_rejections_total": 0,
+            }.items()
+        }
+        self.assertTrue(sc.admin_saturated(sample))
+        for key, value in sample.items():
+            self.assertFalse(sc.admin_saturated({**sample, key: value + 1}))

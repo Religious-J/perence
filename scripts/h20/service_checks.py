@@ -8,7 +8,7 @@ import os
 import signal
 import socket
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,10 +32,13 @@ ACTIVE = (
 CHAT = "/v1/chat/completions"
 
 
-def command(a, port, extra):
+def command(a, port, extra, admin=None):
     args = SimpleNamespace(**vars(a))
     args.timings = False
-    args.extra = extra
+    args.extra = list(extra)
+    if admin is not None:
+        check(admin != port and 0 < admin < 65536, "invalid admin port")
+        args.extra.extend(["--admin-listen", f"127.0.0.1:{admin}"])
     return matrix.command(args, port)
 
 
@@ -78,16 +81,17 @@ def body(text, limit=128):
 
 
 class Probe:
-    def __init__(self, session, proc, port, dest, prompts):
+    def __init__(self, session, proc, port, dest, prompts, probes, probe_port):
+        self.admin, self.admin_port = probes, probe_port
         self.s, self.proc, self.port, self.dest, self.text = session, proc, port, dest, prompts
 
     async def metrics(self):
-        async with self.s.get("/metrics") as resp:
+        async with self.admin.get("/metrics") as resp:
             check(resp.status == 200, "missing metrics")
             return parse(await resp.text())
 
     async def status(self, path, want):
-        async with self.s.get(path) as resp:
+        async with self.admin.get(path) as resp:
             check(resp.status == want, f"{path} returned {resp.status} expected {want}")
             await resp.read()
 
@@ -113,13 +117,19 @@ async def launch(a, scenario, extra, texts):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    cmd = command(a, port, extra)
+        admin = None
+        if scenario == "admin" or getattr(a, "separate_admin", False):
+            with socket.socket() as control:
+                control.bind(("127.0.0.1", 0))
+                admin = control.getsockname()[1]
+    cmd = command(a, port, extra, admin)
     metadata = {
         "binary": hashlib.sha256(a.binary.read_bytes()).hexdigest(),
         "depth": a.depth,
         "kv": a.kv,
         "row": bool(a.image),
         "scenario": scenario,
+        "separate_admin": admin is not None,
         "extra": extra,
     }
     (dest / "config.json").write_text(json.dumps(metadata, indent=2))
@@ -129,8 +139,15 @@ async def launch(a, scenario, extra, texts):
         aiohttp.ClientSession(
             f"http://127.0.0.1:{port}", trust_env=False, timeout=aiohttp.ClientTimeout(total=60)
         ) as session,
+        (
+            aiohttp.ClientSession(
+                f"http://127.0.0.1:{admin}", trust_env=False, timeout=aiohttp.ClientTimeout(total=5)
+            )
+            if admin
+            else nullcontext(session)
+        ) as probes,
     ):
-        p = Probe(session, proc, port, dest, texts)
+        p = Probe(session, proc, port, dest, texts, probes, admin or port)
         await matrix.prepare(session, proc)
         await wait_for(p.metrics, idle)
         yield p
@@ -439,7 +456,43 @@ async def uploads(p):
     return {"chunked_bytes": 8192, "overload": 429, "recovered": True}
 
 
+def admin_saturated(samples):
+    expected = {
+        "ready": 1,
+        "worker_live": 1,
+        "http_connections": 1,
+        "max_http_connections": 1,
+        "http_rejections_total": 1,
+        "admin_connections": 1,
+        "max_admin_connections": 16,
+        "admin_rejections_total": 0,
+    }
+    return all(get(samples, k) == v for k, v in expected.items())
+
+
+async def admin(p):
+    # The warm model-list connection fills the single public HTTP slot.
+    async with p.s.get("/metrics") as resp:
+        check(resp.status == 404, "metrics reachable through the inference listener")
+        await resp.read()
+    r, extra = await asyncio.open_connection("127.0.0.1", p.port)
+    try:
+        check(not await asyncio.wait_for(r.read(1), 1), "inference overflow response")
+    finally:
+        extra.close()
+        await extra.wait_closed()
+    await wait_for(p.metrics, admin_saturated)
+    for path in ["/livez", "/readyz"]:
+        await p.status(path, 200)
+    for path in ["/v1/chat/completions", "/v1/models", "/v1/ws", "/v1/prewarm"]:
+        await p.status(path, 404)
+    complete(await matrix.request(p.s, p.text[0], 64), 64)
+    check(admin_saturated(await wait_for(p.metrics, idle)), "probe affected public budget")
+    return {"http_rejections": 1, "separate_metrics": True, "probes_ready": True, "success": 1}
+
+
 SCENARIOS = {
+    "admin": (admin, ["--slots", "2", "--max-http-connections", "1"]),
     "uploads": (
         uploads,
         ["--slots", "2", "--max-request-bytes", "8192", "--max-buffered-bytes", "8192"],

@@ -173,7 +173,7 @@ impl Limits {
         bind: std::net::IpAddr,
         format: Format,
     ) -> Router {
-        super::observed_router(
+        super::observed_state(
             tok,
             tx,
             max_seq_len,
@@ -182,6 +182,7 @@ impl Limits {
             format,
             (Arc::default(), self),
         )
+        .public_routes(false)
     }
 }
 

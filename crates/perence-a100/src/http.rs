@@ -214,7 +214,7 @@ pub async fn serve_with_limits(
     format: Format,
 ) -> anyhow::Result<()> {
     serve_observed(
-        listener,
+        (listener, None),
         tok,
         tx,
         max_seq_len,
@@ -226,7 +226,7 @@ pub async fn serve_with_limits(
 }
 
 pub(crate) async fn serve_observed(
-    listener: TcpListener,
+    (listener, admin): (TcpListener, Option<TcpListener>),
     tok: Arc<Qwen4Tokenizer>,
     tx: mpsc::Sender<Job>,
     max_seq_len: usize,
@@ -237,7 +237,7 @@ pub(crate) async fn serve_observed(
     let tracker = observations.0.clone();
     let bind = listener.local_addr()?.ip();
     let limits = observations.1;
-    let router = observed_router(
+    let server = observed_state(
         tok,
         tx,
         max_seq_len,
@@ -246,13 +246,27 @@ pub(crate) async fn serve_observed(
         format,
         observations,
     );
+    let listeners = async {
+        let router = server.clone().public_routes(admin.is_some());
+        let main = transport::serve(listener, router, tracker.clone(), limits);
+        if let Some(probe) = admin {
+            let app = finish_routes(
+                health_routes().route("/metrics", get(metrics::<true>)),
+                server,
+            );
+            tokio::try_join!(main, transport::admin(probe, app, tracker.clone(), limits))?;
+            Ok(())
+        } else {
+            main.await
+        }
+    };
     #[cfg(target_os = "linux")]
     tokio::select! {
-        result=transport::serve(listener,router,tracker.clone(),limits)=>result,
+        result=listeners=>result,
         exit=tracker.process.collect()=>match exit {},
     }
     #[cfg(not(target_os = "linux"))]
-    transport::serve(listener, router, tracker, limits).await
+    listeners.await
 }
 
 pub fn router(
@@ -290,7 +304,7 @@ pub fn router_for(
     )
 }
 
-fn observed_router(
+fn observed_state(
     tok: Arc<Qwen4Tokenizer>,
     tx: mpsc::Sender<Job>,
     max_seq_len: usize,
@@ -298,8 +312,8 @@ fn observed_router(
     bind: std::net::IpAddr,
     format: Format,
     observations: (Arc<Metrics>, Limits),
-) -> Router {
-    let server = Arc::new(Server {
+) -> Arc<Server> {
+    Arc::new(Server {
         model: format.model_id(),
         tok,
         tx,
@@ -311,28 +325,51 @@ fn observed_router(
         preparing: Arc::new(tokio::sync::Semaphore::new(observations.1.max_preparing)),
         fence: Default::default(),
         masks: Default::default(),
-    });
+    })
+}
+
+fn health_routes() -> Router<Arc<Server>> {
     Router::new()
-        .route("/health",get(health))
-        .route("/ping",get(health))
-        .route("/livez",get(liveness))
-        .route("/readyz",get(health))
-        .route("/metrics",get(metrics))
-        .route("/v1/models",get(async|State(s):State<Arc<Server>>|Json(json!({"object":"list","data":[{"id":s.model,"object":"model","owned_by":"perence"}]}))))
-        .route("/v1/chat/completions",post(chat))
-        .route("/v1/realtime",get(realtime::upgrade))
-        .route("/v1/ws",get(realtime::upgrade))
-        .route("/v1/prewarm",post(prewarm))
-        .route("/v1/cache/run/{run}",delete(delete_run))
-        .layer(DefaultBodyLimit::max(server.limits.request_bytes))
-        .layer(axum::middleware::map_response(async |mut r:Response| {
-            r.headers_mut().entry(CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+        .route("/health", get(health))
+        .route("/ping", get(health))
+        .route("/livez", get(liveness))
+        .route("/readyz", get(health))
+}
+
+async fn models(State(s): State<Arc<Server>>) -> Response {
+    let data = [json!({"id":s.model,"object":"model","owned_by":"perence"})];
+    Json(json!({"object":"list","data":data})).into_response()
+}
+
+impl Server {
+    fn public_routes(self: Arc<Self>, split: bool) -> Router {
+        let mut app = health_routes();
+        if !split {
+            app = app.route("/metrics", get(metrics::<false>));
+        }
+        let app = app
+            .route("/v1/models", get(models))
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/realtime", get(realtime::upgrade))
+            .route("/v1/ws", get(realtime::upgrade))
+            .route("/v1/prewarm", post(prewarm))
+            .route("/v1/cache/run/{run}", delete(delete_run));
+        finish_routes(app, self)
+    }
+}
+
+fn finish_routes(app: Router<Arc<Server>>, server: Arc<Server>) -> Router {
+    app.layer(DefaultBodyLimit::max(server.limits.request_bytes))
+        .layer(axum::middleware::map_response(async |mut r: Response| {
+            r.headers_mut()
+                .entry(CACHE_CONTROL)
+                .or_insert(HeaderValue::from_static("no-store"));
             r
         }))
         .with_state(server)
 }
 
-async fn metrics(State(s): State<Arc<Server>>) -> Response {
+async fn metrics<const ADMIN: bool>(State(s): State<Arc<Server>>) -> Response {
     let capacity = s.tx.max_capacity();
     let mut output = s.metrics.render(
         !s.tx.is_closed(),
@@ -349,6 +386,11 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         s.limits.source_pixels,
     );
     s.metrics.transport.render(&mut output, s.limits.max_http);
+    if ADMIN {
+        s.metrics
+            .admin
+            .render_admin(&mut output, transport::ADMIN_CONNECTIONS);
+    }
     s.metrics
         .transport
         .render_bodies(&mut output, s.limits.body_budget);

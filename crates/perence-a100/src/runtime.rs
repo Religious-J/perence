@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -42,6 +42,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut draft_model = None;
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 8000u16;
+    let mut admin_listen = None;
     let mut max_in_flight = None;
     let mut max_preparing = None;
     let mut request_bytes = 64 << 20;
@@ -85,6 +86,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--kv-dtype" => cache = format.cache(Some(&value()?))?,
             "--host" => host = value()?.parse()?,
             "--port" => port = value()?.parse()?,
+            "--admin-listen" => admin_listen = Some(value()?.parse::<SocketAddr>()?),
             "--slots" => cfg.slots = value()?.parse()?,
             "--max-in-flight" => max_in_flight = Some(value()?.parse()?),
             "--max-preparing" => max_preparing = Some(value()?.parse()?),
@@ -200,6 +202,13 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         list.sort_unstable();
     }
     let listener = TcpListener::bind((host, port)).await?;
+    let admin = if let Some(addr) = admin_listen {
+        let admin = TcpListener::bind(addr).await.context("bind admin listener")?;
+        eprintln!("admin_bind={} health_and_metrics_only=true", admin.local_addr()?);
+        Some(admin)
+    } else {
+        None
+    };
     let (tx, rx) = mpsc::channel(cfg.slots * 4);
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -236,7 +245,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     );
     let metrics = worker.metrics.clone();
     let server = tokio::spawn(serve_observed(
-        listener,
+        (listener, admin),
         tok,
         tx,
         cfg.capacity,

@@ -15,7 +15,7 @@ fn service(m: Arc<Metrics>) -> (Router, mpsc::Receiver<Job>) {
         .with_worker_timeout(3000)
         .unwrap();
     (
-        observed_router(
+        observed_state(
             Arc::new(tok),
             tx,
             1024,
@@ -23,7 +23,8 @@ fn service(m: Arc<Metrics>) -> (Router, mpsc::Receiver<Job>) {
             std::net::Ipv4Addr::LOCALHOST.into(),
             Format::Fp8,
             (m, settings),
-        ),
+        )
+        .public_routes(false),
         rx,
     )
 }

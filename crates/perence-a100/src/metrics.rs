@@ -21,7 +21,7 @@ mod sockets;
 mod transport;
 pub(crate) use progress::Progress;
 pub(crate) use sockets::Sockets;
-pub(crate) use transport::{BodyLease, HttpLease};
+pub(crate) use transport::{BodyLease, HttpLease, Transport};
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
 const OUTCOMES: [&str; 7] = [
@@ -135,7 +135,8 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 pub(crate) struct Metrics {
     pub(crate) engine: engine::Engine,
     pub(crate) sockets: Arc<Sockets>,
-    pub(crate) transport: transport::Transport,
+    pub(crate) transport: Arc<Transport>,
+    pub(crate) admin: Arc<Transport>,
     pub(crate) progress: Progress,
     #[cfg(target_os = "linux")]
     pub(crate) process: process::Process,

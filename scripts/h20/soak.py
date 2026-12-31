@@ -181,7 +181,7 @@ async def observe(p, binary):
         (p.dest / "prometheus.log").open("x") as log,
     ):
         cfg = Path(d) / "prometheus.yml"
-        cfg.write_text(scrape_config((DEPLOY / cfg.name).read_text(), p.port))
+        cfg.write_text(scrape_config((DEPLOY / cfg.name).read_text(), p.admin_port))
         shutil.copy(DEPLOY / "perence.rules.yml", d)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -354,7 +354,7 @@ async def run(a):
                 )
                 if url:
                     report["prometheus"] = await observed(url)
-                await matrix.snapshot(p.s, p.dest / "after.prom")
+                await matrix.snapshot(p.admin, p.dest / "after.prom")
         p.proc.terminate()
         await p.exit()
         report["exit"] = p.proc.returncode
@@ -365,6 +365,11 @@ async def run(a):
 if __name__ == "__main__":
     cli = sc.arguments()
     cli.description = __doc__
+    cli.add_argument(
+        "--separate-admin",
+        action="store_true",
+        help="Scrape a dedicated loopback management listener",
+    )
     cli.add_argument("--seconds", type=int, default=1800)
     cli.add_argument("--concurrency", type=int, default=64)
     cli.add_argument("--prometheus", type=Path, help="Optional path to Prometheus server binary")

@@ -99,11 +99,49 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteGuard<T> {
     }
 }
 
+pub(super) const ADMIN_CONNECTIONS: usize = 16;
+
 pub(super) async fn serve(
+    listener: TcpListener,
+    router: Router,
+    tracker: Arc<Metrics>,
+    limits: Limits,
+) -> anyhow::Result<()> {
+    listen(
+        listener,
+        router,
+        tracker.clone(),
+        limits,
+        tracker.transport.clone(),
+    )
+    .await
+}
+
+pub(super) async fn admin(
+    listener: TcpListener,
+    router: Router,
+    tracker: Arc<Metrics>,
+    limits: Limits,
+) -> anyhow::Result<()> {
+    // Scrapes and health probes must remain possible when every inference
+    // socket is occupied. Give them an independent, bounded connection pool.
+    let limits = limits.with_http(ADMIN_CONNECTIONS, 5000, 5000)?;
+    listen(
+        listener,
+        router,
+        tracker.clone(),
+        limits,
+        tracker.admin.clone(),
+    )
+    .await
+}
+
+async fn listen(
     mut listener: TcpListener,
     router: Router,
     tracker: Arc<Metrics>,
     limits: Limits,
+    pool: Arc<crate::metrics::Transport>,
 ) -> anyhow::Result<()> {
     let mut clients = JoinSet::new();
     let drained = tracker.drained();
@@ -120,12 +158,13 @@ pub(super) async fn serve(
             }
             socket=Listener::accept(&mut listener)=>socket,
         };
-        let Some(lease) = tracker.open_http(limits.max_http) else {
+        let Some(lease) = pool.open_http(limits.max_http) else {
             continue;
         };
         let _ = stream.set_nodelay(true);
         let service = TowerToHyperService::new(router.clone());
         let state = tracker.clone();
+        let channel = pool.clone();
         clients.spawn(async move {
             // Keep the lease with the socket, including after Hyper hands
             // the upgraded stream off to a realtime task.
@@ -145,9 +184,9 @@ pub(super) async fn serve(
             };
             if let Err(err) = end {
                 if err.is_timeout() {
-                    state.transport.header_timeout();
+                    channel.header_timeout();
                 } else {
-                    state.transport.error();
+                    channel.error();
                 }
             }
         });

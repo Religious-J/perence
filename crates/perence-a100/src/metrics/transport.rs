@@ -17,11 +17,11 @@ pub(crate) struct Transport {
     body_refused: AtomicU64,
 }
 
-pub(crate) struct HttpLease(Arc<Metrics>);
+pub(crate) struct HttpLease(Arc<Transport>);
 
 impl Drop for HttpLease {
     fn drop(&mut self) {
-        self.0.transport.active.fetch_sub(1, Relaxed);
+        self.0.active.fetch_sub(1, Relaxed);
     }
 }
 
@@ -50,10 +50,12 @@ impl Metrics {
             bytes,
         })
     }
+}
 
+impl Transport {
     pub(crate) fn open_http(self: &Arc<Self>, limit: usize) -> Option<HttpLease> {
-        if !super::reserve(&self.transport.active, limit) {
-            self.transport.refused.fetch_add(1, Relaxed);
+        if !super::reserve(&self.active, limit) {
+            self.refused.fetch_add(1, Relaxed);
             return None;
         }
         Some(HttpLease(self.clone()))
@@ -62,7 +64,7 @@ impl Metrics {
 
 impl HttpLease {
     pub(crate) fn blocked(&self) {
-        self.0.transport.stalled.fetch_add(1, Relaxed);
+        self.0.stalled.fetch_add(1, Relaxed);
     }
 }
 
@@ -92,6 +94,45 @@ impl Transport {
             "http_body_rejections_total",
             "Requests refused at the aggregate HTTP body limit.",
             &self.body_refused,
+        );
+    }
+
+    pub(crate) fn render_admin(&self, t: &mut String, limit: usize) {
+        gauge(
+            t,
+            "admin_connections",
+            "Open connections on the dedicated probe listener.",
+            self.active.load(Relaxed),
+        );
+        gauge(
+            t,
+            "max_admin_connections",
+            "Connection limit on the dedicated probe listener.",
+            limit as u64,
+        );
+        counter(
+            t,
+            "admin_rejections_total",
+            "Connections refused at the dedicated probe limit.",
+            &self.refused,
+        );
+        counter(
+            t,
+            "admin_header_timeouts_total",
+            "Probe connections expired during header read.",
+            &self.expired,
+        );
+        counter(
+            t,
+            "admin_write_timeouts_total",
+            "Probe response writes without progress.",
+            &self.stalled,
+        );
+        counter(
+            t,
+            "admin_connection_errors_total",
+            "Probe listener HTTP protocol and I/O errors.",
+            &self.errors,
         );
     }
 
