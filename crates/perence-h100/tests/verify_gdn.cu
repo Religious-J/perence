@@ -67,10 +67,39 @@ int main() {
         }
         check(cudaGetLastError());
     };
+    auto check_layout=[](cudaGraph_t graph) {
+        size_t count=0;
+        check(cudaGraphGetNodes(graph,nullptr,&count));
+        std::vector<cudaGraphNode_t> nodes(count);
+        check(cudaGraphGetNodes(graph,nodes.data(),&count));
+        int linked=0,plain=0;
+        for(auto node:nodes) {
+            cudaGraphNodeType type;
+            check(cudaGraphNodeGetType(node,&type));
+            if(type!=cudaGraphNodeTypeKernel) continue;
+            cudaKernelNodeParams params{};
+            check(cudaGraphKernelNodeGetParams(node,&params));
+            if(params.func==reinterpret_cast<void*>(single<L,true>)) {
+                // One CTA per half-head. Each CTA can fetch the previous
+                // state while the BF16 QKV projection is finishing.
+                if(params.gridDim.x*params.gridDim.y!=64 || params.blockDim.x<640) {
+                    std::fprintf(stderr,"unexpected GDN grid %ux%u block %u\n",
+                                 params.gridDim.x,params.gridDim.y,params.blockDim.x);
+                    std::exit(6);
+                }
+                ++linked;
+            }
+            if(params.func==reinterpret_cast<void*>(single<L>)) {
+                if(params.gridDim.x!=8 || params.gridDim.y!=32 || params.blockDim.x!=320) std::exit(7);
+                ++plain;
+            }
+        }
+        if(plain!=L || linked!=L) std::exit(8);
+    };
     auto capture=[&](auto f) {
         cudaGraph_t t;cudaGraphExec_t e;
         check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));f();
-        check(cudaStreamEndCapture(s,&t));check(cudaGraphInstantiate(&e,t,0));check(cudaGraphDestroy(t));
+        check(cudaStreamEndCapture(s,&t));check_layout(t);check(cudaGraphInstantiate(&e,t,0));check(cudaGraphDestroy(t));
         return e;
     };
     auto init=[&](int k) {
@@ -94,11 +123,13 @@ int main() {
         }
     };
     auto graph=capture(duo);
-    for(int take:{0,1,2,3,4,7,8}) {
+    for(int take:{0,1,2,3,4,5,6,7,8}) {
         init(take);
         if(!take) duo();
         else check(cudaGraphLaunch(graph,s));
         check(cudaStreamSynchronize(s));
+        same("QKV",ref.qkv,got.qkv,12288*Rows);
+        same("side",ref.side,got.side,64*Rows);
         same("norm",ref.packed,got.packed,4096*Rows);
         same("GDN output",ref.out,got.out,4096*Rows);
         same("history",ref.saved,got.saved,8192*Rows);

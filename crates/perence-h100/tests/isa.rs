@@ -104,6 +104,15 @@ Function : _ZN6hopper15verify_four_qkvILi4EE
 /*0250*/ PREEXIT ;
 /*0251*/ ACQBULK ;
 /*0252*/ HMMA.16816.F32.BF16 ;
+Function : _ZN12verification6singleILi30ELb1EEEv
+/*0253*/ LDG.E.EF.128 R16 ;
+/*0254*/ ACQBULK ;
+/*0255*/ PREEXIT ;
+Function : _ZN6hopper13overlap_deltaE
+/*0256*/ PREEXIT ;
+/*0257*/ LDG.E.128 R12 ;
+/*0258*/ ACQBULK ;
+/*0259*/ LDG.E.128 R4 ;
 Function : _ZN6hopper11verify_out4E
 /*0260*/ LDGSTS.E.BYPASS.128 ;
 /*0261*/ ACQBULK ;
@@ -141,6 +150,26 @@ const REPORT: &str = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill l
 fn four_row_head_keeps_bf16_weights_and_fp32_accumulation() {
     let no_head = CODE.replace("/*0230*/ HMMA.16816.F32.BF16", "/*0230*/ FFMA");
     assert!(sm90::verify(&no_head, REPORT).is_err());
+}
+
+#[test]
+fn state_loads_overlap_qkv_and_the_output_pack_waits_for_recurrence() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in ["0253", "0254", "0255", "0256", "0257", "0258", "0259"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    let early = CODE.replace("ACQBULK ;\n/*0255*/ PREEXIT", "PREEXIT ;\n/*0255*/ ACQBULK");
+    assert!(sm90::verify(&early, REPORT).is_err());
+    let late = CODE.replace(
+        "LDG.E.EF.128 R16 ;\n/*0254*/ ACQBULK",
+        "ACQBULK ;\n/*0254*/ LDG.E.EF.128 R16",
+    );
+    assert!(sm90::verify(&late, REPORT).is_err());
 }
 
 #[test]

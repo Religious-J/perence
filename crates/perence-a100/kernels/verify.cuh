@@ -68,24 +68,38 @@ constexpr int single_blocks=2;
 constexpr int single_blocks=3;
 #endif
 
+// A linked four-row CTA handles half a head. With 64 CTAs the existing
+// state can be fetched in one wave during the tail of BF16 QKV. Each
+// eight-lane dot product and each sequence of state updates is unchanged.
+template<bool Linked> struct SingleTile {
+    static constexpr int state=Linked?16:4;       // four V channels per warp
+    static constexpr int qk=Linked?8:4;           // alternating Q and K
+    static constexpr int values=Linked?2:1;
+    static constexpr int width=4*state;
+    static constexpr int threads=32*(state+qk+1+values);
+    static constexpr int occupancy=Linked?1:single_blocks;
+};
+
 template<int Layers,bool Linked=false>
-__global__ __launch_bounds__(320,single_blocks) void single(const Row *__restrict__ rows,int len,
+__global__ __launch_bounds__(SingleTile<Linked>::threads,SingleTile<Linked>::occupancy)
+void single(const Row *__restrict__ rows,int len,
             const float *x,const BF *__restrict__ filter,const float *__restrict__ history,
             float *__restrict__ saved,const float *ab,const BF *__restrict__ decay,
             const BF *__restrict__ bias,float *__restrict__ state,float *__restrict__ output,
             Transition *__restrict__ trace,const Schedule *plan,int layer) {
+    using Tile=SingleTile<Linked>;
     if constexpr(Linked) len=4;
     __shared__ float4 qk[2][Linked?4:8][32];
-    __shared__ __align__(16) float values[8][16];
+    __shared__ __align__(16) float values[Linked?4:8][Tile::width];
     __shared__ float2 gates[8];
-    int head=blockIdx.y,base=blockIdx.x*16,w=threadIdx.x/32,lane=threadIdx.x&31;
+    int head=blockIdx.y,base=blockIdx.x*Tile::width,w=threadIdx.x/32,lane=threadIdx.x&31;
     int col=lane%8,v=base+w*4+lane/8,slot=rows[0].slot;
     const float *prev=history+slot*conv_words;
     float4 h[4];
     int2 span=plan->take[0];
     auto *old=trace+offset<Layers>(plan->base,layer+1,plan->width)+span.x;
     trace+=offset<Layers>(plan->base,layer,plan->width);
-    if(w<4) {
+    if(w<Tile::state) {
         float *p=state+((size_t(slot)*Layers*32+head)*128+v)*128+col*4;
         #pragma unroll
         for(int i=0;i<4;i++) h[i]=__ldcs(reinterpret_cast<float4*>(p+i*32));
@@ -112,20 +126,25 @@ __global__ __launch_bounds__(320,single_blocks) void single(const Row *__restric
         cudaTriggerProgrammaticLaunchCompletion();
     }
 #endif
-    if(w==8 && lane<len) {
+    if(w==Tile::state+Tile::qk && lane<len) {
         float2 gb=parameters(ab,decay,bias,lane,head);
         gates[lane]=gb;
         if(!base) trace[lane].gates[head]=gb;
     }
-    if(w==9 && lane<len*4) {
-        int t=lane/4,j=(lane%4)*4;
-        *reinterpret_cast<float4*>(values[t]+j)=filtered(x,prev,filter,saved,t,t,4096+head*128+base+j);
+    if(w>Tile::state+Tile::qk) {
+        int start=(w-Tile::state-Tile::qk-1)*32+lane;
+        #pragma unroll
+        for(int i=start;i<(Linked?4:8)*Tile::state;i+=32*Tile::values) {
+            int t=i/Tile::state,j=(i%Tile::state)*4;
+            if(Linked || t<len)
+                *reinterpret_cast<float4*>(values[t]+j)=filtered(x,prev,filter,saved,t,t,4096+head*128+base+j);
+        }
     }
-    if(w>=4 && w<8) {
+    if(w>=Tile::state && w<Tile::state+Tile::qk) {
         int kind=w%2,c=(head/2)*128+lane*4+kind*2048;
         bool save=!base && !(head&1);
-        #pragma unroll 2
-        for(int t=(w-4)/2;t<len;t+=2) {
+        #pragma unroll (Linked?1:2)
+        for(int t=(w-Tile::state)/2;t<len;t+=Tile::qk/2) {
             float4 vec=filtered(x,prev,filter,saved,t,t,c,save);
             float inv=rsqrtf(warp_sum(dot4(vec,vec))+1.e-6f);
             vec=scaled(vec,kind?inv:inv*0.08838834764831845f);
@@ -134,7 +153,7 @@ __global__ __launch_bounds__(320,single_blocks) void single(const Row *__restric
         }
     }
     __syncthreads();
-    if(w>=4) return;
+    if(w>=Tile::state) return;
     #pragma unroll 2
     for(int t=0;t<len;t++) {
         float2 gb=gates[t];
@@ -162,7 +181,9 @@ inline cudaError_t linked_four(cudaStream_t s,const Row *rows,const float *x,con
                                const float *history,float *saved,const float *ab,const BF *decay,
                                const BF *bias,float *state,float *out,Transition *trace,
                                const Schedule *plan,int layer) {
-    return hopper::dependent(s,dim3(8,32),320,0,single<Layers,true>,rows,4,x,filter,history,saved,ab,
+    using Tile=SingleTile<true>;
+    return hopper::dependent(s,dim3(128/Tile::width,32),Tile::threads,0,single<Layers,true>,
+                             rows,4,x,filter,history,saved,ab,
                              decay,bias,state,out,trace,plan,layer);
 }
 #endif

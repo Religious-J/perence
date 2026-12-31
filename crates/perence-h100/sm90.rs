@@ -135,6 +135,29 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             ));
         }
     }
+    // The linked four-row GDN kernel consumes both QKV projections.
+    // The pack can read z while waiting for the recurrent result.
+    for (symbol, state) in [
+        ("verification6singleILi30ELb1E", true),
+        ("hopper13overlap_deltaE", false),
+    ] {
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    if state {
+                        before.contains("LDG.E.EF.128")
+                            && !before.contains("PREEXIT")
+                            && after.contains("PREEXIT")
+                    } else {
+                        before.contains("PREEXIT")
+                            && before.contains("LDG.E.128")
+                            && after.contains("LDG.E.128")
+                    }
+                })
+        }) {
+            return Err(format!("missing GDN projection dependency in {symbol}"));
+        }
+    }
     // The compiler can hoist ordinary const loads across a PDL wait.
     // Both FP32 halves must use ordered reads in the linked HC consumer.
     let consumer = "hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1E";
