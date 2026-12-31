@@ -63,7 +63,7 @@ void decode_qkv(const BF *x,const BF *__restrict__ main_w,
     auto *b=main_w+(col+lane/4)*K+k;
     // Only the weights are independent of the preceding hyper-connection.
     constexpr int Early=8;
-    uint4 first[8];
+    uint4 first[Early];
     #pragma unroll
     for(int i=0;i<Early;i++) first[i]=__ldcs(reinterpret_cast<const uint4*>(b+i*256));
     cudaGridDependencySynchronize();
@@ -140,14 +140,29 @@ __global__ void delta_pack_rows(const float *raw,const float *x,const BF *norm,B
     auto f=delta_values(raw,x,norm,row,4*t);
     reinterpret_cast<uint2*>(packed)[row*1024+t]={hc80::pair(f.x,f.y),hc80::pair(f.z,f.w)};
 }
+
+// The linked GDN grid signals only once QKV (including z) is complete.
+// Compute its independent sigmoid term before waiting for the recurrent output.
+__global__ void overlap_delta(const float *raw,const float *x,const BF *norm,BF *packed) {
+    int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x,offset=t*4;
+    auto z=load4(x+row*12288+8192+offset),w=unpack4(norm+offset%128);
+    z={logistic(z.x),logistic(z.y),logistic(z.z),logistic(z.w)};
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    auto f=load4(raw+row*4096+offset);
+    f=scaled(f,rsqrtf(warp_sum(dot4(f,f))/128.f+1e-6f));
+    reinterpret_cast<uint2*>(packed)[row*1024+t]={
+        hc80::pair(f.x*w.x*z.x,f.y*w.y*z.y),hc80::pair(f.z*w.z*z.z,f.w*w.w*z.w)};
+}
+inline cudaError_t linked_pack(cudaStream_t s,const float *raw,const float *x,const BF *norm,BF *packed) {
+    return dependent(s,dim3(8,4),128,0,overlap_delta,raw,x,norm,packed);
 }
 
-namespace hopper {
 // The hyper-connection produces x and uses the output buffer as scratch.
 // Neither is safe before the wait. The weights are independent.
 __global__ __launch_bounds__(256,4) void verify_pipeline_qkv(const BF *x,const BF *__restrict__ main_w,
                  const BF *__restrict__ side_w,float *out,float *aux,int m,int n,int width) {
     constexpr int K=2048;
+    cudaTriggerProgrammaticLaunchCompletion();
     int t=threadIdx.x,warp=t/32,lane=t%32,row=lane/4,k=warp*32+(lane%4)*8;
     int col=blockIdx.x*8;
     auto *a=x+min(row,m-1)*K+k;

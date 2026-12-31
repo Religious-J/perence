@@ -458,13 +458,13 @@ struct Engine:Device {
 #endif
 
     void gdn(const Layer &l,int j,int batch,int len,int tail,bool verify,Group pack,
-             bool packed_out) {
+             bool packed_out,bool linked) {
         int n=batch*len,m=n+tail;
         float *memory=ssm+size_t(j)*state_words;
         float *cv=conv+size_t(j)*slots*conv_words;
         if(verify) {
             transitions.trace(stream,rows,batch,len,buf,l.conv,cv,aux,
-                convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j);
+                convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j,linked);
         } else if(batch) {
             fast_gdn<30>(stream,rows,batch,len,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid,workspace);
         }
@@ -482,7 +482,8 @@ struct Engine:Device {
         }
 #ifdef PERENCE_HOPPER
         if(packed_out) {
-            hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,bf_input);
+            if(linked) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input));
+            else hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,bf_input);
             if(h20.split) out_parts(l.out.bf16,m);
             else gemm_bf(bf_input,l.out.bf16,y,m,l.out.n,l.out.k);
             return;
@@ -686,7 +687,7 @@ struct Engine:Device {
                 else
 #endif
                 linear(gated,l.out,y,m);
-            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out);
+            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && packed_out && m==4);
 #ifdef PERENCE_HOPPER
             // Reduce the output projection and round once at its only consumer.
             if(packed_out) {

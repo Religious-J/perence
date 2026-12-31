@@ -68,13 +68,14 @@ constexpr int single_blocks=2;
 constexpr int single_blocks=3;
 #endif
 
-template<int Layers>
+template<int Layers,bool Linked=false>
 __global__ __launch_bounds__(320,single_blocks) void single(const Row *__restrict__ rows,int len,
-            const float *__restrict__ x,const BF *__restrict__ filter,const float *__restrict__ history,
-            float *__restrict__ saved,const float *__restrict__ ab,const BF *__restrict__ decay,
+            const float *x,const BF *__restrict__ filter,const float *__restrict__ history,
+            float *__restrict__ saved,const float *ab,const BF *__restrict__ decay,
             const BF *__restrict__ bias,float *__restrict__ state,float *__restrict__ output,
             Transition *__restrict__ trace,const Schedule *plan,int layer) {
-    __shared__ float4 qk[2][8][32];
+    if constexpr(Linked) len=4;
+    __shared__ float4 qk[2][Linked?4:8][32];
     __shared__ __align__(16) float values[8][16];
     __shared__ float2 gates[8];
     int head=blockIdx.y,base=blockIdx.x*16,w=threadIdx.x/32,lane=threadIdx.x&31;
@@ -89,7 +90,7 @@ __global__ __launch_bounds__(320,single_blocks) void single(const Row *__restric
         #pragma unroll
         for(int i=0;i<4;i++) h[i]=__ldcs(reinterpret_cast<float4*>(p+i*32));
         if(span.y) {
-            #pragma unroll 1
+            #pragma unroll (Linked?4:1)
             for(int t=0;t<span.y;t++) {
                 float g=__ldg(&old[t].gates[head].x);
                 float e=__ldg(&old[t].errors[head][v]);
@@ -103,6 +104,14 @@ __global__ __launch_bounds__(320,single_blocks) void single(const Row *__restric
             for(int i=0;i<4;i++) __stcs(reinterpret_cast<float4*>(p+i*32),h[i]);
         }
     }
+#ifdef PERENCE_HOPPER
+    // The existing recurrent state and committed transitions do not depend
+    // on this layer's QKV. Wait before reading either of its two outputs.
+    if constexpr(Linked) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
     if(w==8 && lane<len) {
         float2 gb=parameters(ab,decay,bias,lane,head);
         gates[lane]=gb;
@@ -145,6 +154,18 @@ __global__ __launch_bounds__(320,single_blocks) void single(const Row *__restric
         }
     }
 }
+
+
+#ifdef PERENCE_HOPPER
+template<int Layers>
+inline cudaError_t linked_four(cudaStream_t s,const Row *rows,const float *x,const BF *filter,
+                               const float *history,float *saved,const float *ab,const BF *decay,
+                               const BF *bias,float *state,float *out,Transition *trace,
+                               const Schedule *plan,int layer) {
+    return hopper::dependent(s,dim3(8,32),320,0,single<Layers,true>,rows,4,x,filter,history,saved,ab,
+                             decay,bias,state,out,trace,plan,layer);
+}
+#endif
 
 template<int Layers=0>
 __global__ void prepare(const Row *__restrict__ rows,int len,const float *__restrict__ x,
@@ -332,7 +353,15 @@ public:
 
     void trace(cudaStream_t s,const Row *rows,int batch,int len,const float *x,const BF *filter,
                const float *history,float *qv,float *saved,const float *ab,
-               const BF *decay,const BF *bias,float *state,float *out,int layer) {
+               const BF *decay,const BF *bias,float *state,float *out,int layer,
+               [[maybe_unused]] bool linked=false) {
+#ifdef PERENCE_HOPPER
+        if(linked && batch==1 && len==4) {
+            auto rc=linked_four<Layers>(s,rows,x,filter,history,saved,ab,decay,bias,state,out,data,device,layer);
+            if(rc!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+            return;
+        }
+#endif
         if(batch==1) {
             single<Layers><<<dim3(8,32),320,0,s>>>(rows,len,x,filter,history,saved,ab,decay,bias,
                                                     state,out,data,device,layer);
