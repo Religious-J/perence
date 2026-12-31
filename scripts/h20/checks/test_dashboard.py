@@ -1,0 +1,71 @@
+import json
+import unittest
+
+import soak
+
+
+class DashboardChecks(unittest.TestCase):
+    def test_import_bindings_and_panel_geometry(self):
+        board = json.loads((soak.DEPLOY / "grafana.json").read_text())
+        self.assertIsNone(board["id"])
+        self.assertEqual(board["__inputs"][0]["name"], "DS_PROMETHEUS")
+        self.assertEqual(board["templating"]["list"][0]["name"], "instance")
+        ids, used = set(), set()
+        for p in board["panels"]:
+            self.assertNotIn(p["id"], ids)
+            ids.add(p["id"])
+            g = p["gridPos"]
+            self.assertLessEqual(g["x"] + g["w"], 24)
+            for x in range(g["x"], g["x"] + g["w"]):
+                for y in range(g["y"], g["y"] + g["h"]):
+                    self.assertNotIn((x, y), used)
+                    used.add((x, y))
+            if p["type"] == "row":
+                continue
+            self.assertEqual(p["datasource"]["uid"], "${DS_PROMETHEUS}")
+            for target in p["targets"]:
+                self.assertIn('job="perence-h20"', target["expr"])
+                self.assertIn('instance=~"${instance:regex}"', target["expr"])
+
+    def test_queries_cover_latency_backpressure_gpu_steps_and_health(self):
+        queries = soak.dashboard_queries()
+        self.assertEqual(len(queries), len(set(queries)))
+        self.assertGreaterEqual(len(queries), 40)
+        expr = "\n".join(queries)
+        self.assertNotIn("$", expr)
+        for key in (
+            "instance:perence_ttft_seconds:p95_5m",
+            "instance:perence_tpot_seconds:p95_5m",
+            "instance:perence_queue_seconds:p95_5m",
+            "instance:perence_duration_seconds:p95_5m",
+            "perence_prefill_resume_wait_seconds_bucket",
+            "perence_inter_token_seconds_bucket",
+            "perence_blocked_kv_requests",
+            "perence_blocked_vision_requests",
+            "perence_kv_headroom_tokens",
+            "perence_decode_step_seconds_bucket",
+            "perence_mixed_step_seconds_bucket",
+            "perence_http_body_reserved_bytes",
+            "perence_process_open_fds",
+            "perence_process_resident_memory_bytes",
+            "perence_process_cpu_seconds_total",
+            "perence_worker_live",
+            "perence_vision_encode_seconds_bucket",
+        ):
+            self.assertIn(key, expr)
+
+    def test_linux_process_sample_must_be_fresh_and_healthy(self):
+        good = {"age": 0.5, "rss": 1500, "threads": 5, "fds": 40, "errors": 0}
+        soak.check_process(good)
+        for k, v in [
+            ("age", 31),
+            ("age", -1),
+            ("age", float("nan")),
+            ("rss", 0),
+            ("threads", 0),
+            ("fds", 0),
+            ("errors", 1),
+            ("fds", float("inf")),
+        ]:
+            with self.subTest(k=k, v=v), self.assertRaises(ValueError):
+                soak.check_process({**good, k: v})

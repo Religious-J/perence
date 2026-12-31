@@ -1,0 +1,1231 @@
+{
+  "__inputs": [
+    { "name": "DS_PROMETHEUS", "label": "Prometheus", "type": "datasource", "pluginId": "prometheus", "pluginName": "Prometheus" }
+  ],
+  "id": null,
+  "uid": "perence-h20",
+  "title": "Perence · H20 推理服务",
+  "tags": [
+    "perence",
+    "h20"
+  ],
+  "timezone": "browser",
+  "editable": true,
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "label": "实例",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": "label_values(up{job=\"perence-h20\"}, instance)",
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "options": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "服务状态与延迟",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 }
+    },
+    {
+      "id": 2,
+      "title": "探针与排空",
+      "description": "排空期间就绪为 0，存活可保持 1。缺失数据需检查采集目标。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 1, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "抓取 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_ready{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "可接单 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_worker_live{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "工作线程存活 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "perence_draining{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "排空中 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "模型请求 · 5 分钟速率",
+      "description": "有效请求包括成功、过载、超时及服务错误，排除客户端取消和无效请求。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 1, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "instance:perence_serving:rate5m{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "有效请求 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "sum without(operation) (rate(perence_requests_total{job=\"perence-h20\",instance=~\"${instance:regex}\",operation=~\"chat|realtime\"}[5m]))",
+          "legendFormat": "{{outcome}} · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "首字、排队和端到端 · P95",
+      "description": "按实例取 5 分钟直方图分位。各阶段分位数不可相加。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 9, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "instance:perence_ttft_seconds:p95_5m{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "首字 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "instance:perence_queue_seconds:p95_5m{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "GPU 排队 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "instance:perence_duration_seconds:p95_5m{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "端到端 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "生成间隔 · P95",
+      "description": "每个请求的平均生成间隔与所有输出事件间隔分开统计。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 9, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "instance:perence_tpot_seconds:p95_5m{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "请求平均每 token · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, rate(perence_inter_token_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "逐次输出间隔 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "有效吞吐与实时输出",
+      "description": "实时输出包括随后取消的请求，成功口径在请求结束时记账。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 17, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "instance:perence_emitted_tokens:rate5m{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "实时发出 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_generation_tokens_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "成功请求输出 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(perence_prompt_tokens_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "成功请求输入 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(perence_cached_tokens_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "前缀命中 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "草稿验证与采样路径",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 17, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_draft_tokens_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "提出 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_checked_tokens_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "检查 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(perence_accepted_tokens_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "接受 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(perence_greedy_rows_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "贪心行 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "expr": "rate(perence_ranked_rows_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "排序行 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "F",
+          "expr": "rate(perence_full_logit_rows_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "全量回传行 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "准入、调度与 GPU",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": { "x": 0, "y": 25, "w": 24, "h": 1 }
+    },
+    {
+      "id": 9,
+      "title": "准入与等待",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 26, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_requests_in_flight{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "进行中 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_max_in_flight{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "进行中上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_waiting_preparation_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "等待准备 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "perence_preparing_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "准备中 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "expr": "perence_max_preparing{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "准备上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "F",
+          "expr": "perence_waiting_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "GPU 等待 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "GPU 槽位与阻塞",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 26, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_max_slots{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "槽位上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_running_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "运行 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_prefilling_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "预填充 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "perence_decoding_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "解码 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "expr": "perence_blocked_kv_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "KV 受限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "F",
+          "expr": "perence_blocked_vision_requests{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "图像受限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "最久未推进时间",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 34, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_oldest_waiting_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "GPU 等待 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_oldest_prefill_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "预填充 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_worker_busy_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "本轮工作 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "准备与预填充等待 · P95",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 34, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, rate(perence_preparation_wait_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "准备排队 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, rate(perence_prompt_preparation_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "CPU 准备 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, rate(perence_prefill_wait_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "首次预填充等待 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, rate(perence_prefill_resume_wait_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "分块间等待 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "调度步骤耗时 · P95",
+      "description": "服务侧步骤计时，包含同步与主机处理。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 42, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, rate(perence_prefill_step_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "纯预填充 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, rate(perence_mixed_step_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "混合 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, rate(perence_decode_step_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "纯解码 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, rate(perence_decode_sampling_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "采样 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "预填充与解码速率",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 42, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_prefill_tokens_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "预填充 token · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_decode_sequences_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "解码序列 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(perence_prefill_deferrals_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "预填充让行 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(perence_prefix_evictions_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "前缀淘汰 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "KV 容量",
+      "description": "单位为 token。空闲页与承诺给运行请求的预算应分开看。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 50, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_kv_capacity_tokens{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "容量 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_kv_free_tokens{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "空闲 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_kv_reserved_tokens{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "已预留 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "perence_kv_headroom_tokens{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "余量 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "设备分配与预留",
+      "description": "引擎内部分配快照。整卡显存、带宽、功率及 Xid 另看 DCGM。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 50, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_device_allocated_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "引擎分配 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_kv_reserved_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "KV 预留 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_index_reserved_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "索引预留 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "视觉请求与编码",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 58, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_prepared_images_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "准备图像 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_encoded_images_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "编码图像 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "视觉编码耗时 · P95",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 58, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, rate(perence_vision_encode_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "编码 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "row",
+      "title": "HTTP、实时连接与进程",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": { "x": 0, "y": 66, "w": 24, "h": 1 }
+    },
+    {
+      "id": 20,
+      "title": "连接与限额",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 67, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_http_connections{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "HTTP 与升级连接 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_max_http_connections{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "连接上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_websocket_connections{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "WebSocket · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "perence_max_websockets{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "WebSocket 上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "title": "上传缓冲预算",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 67, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_http_body_reserved_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "已预留 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_http_body_limit_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "共享预算 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_max_request_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "单请求上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "title": "网络错误与拒绝",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 75, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_http_rejections_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "TCP 拒绝 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_http_header_timeouts_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "头部超时 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(perence_http_write_timeouts_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "写超时 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(perence_http_connection_errors_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "连接错误 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "expr": "rate(perence_http_body_rejections_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "缓冲拒绝 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "F",
+          "expr": "rate(perence_stalled_responses_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "响应阻塞 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "title": "WebSocket 异常",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 75, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_websocket_rejections_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "满载 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_websocket_idle_timeouts_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "空闲超时 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(perence_websocket_session_limits_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "会话超限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(perence_websocket_write_timeouts_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "写超时 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "title": "进程 CPU 使用核数",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 83, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_process_cpu_seconds_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "CPU 核数 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "title": "常驻内存",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 83, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_process_resident_memory_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "RSS · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "title": "文件描述符与线程",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 91, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_process_open_fds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "已打开 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_process_max_fds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "软上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_process_threads{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "线程 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "title": "进程采样距今",
+      "description": "采样周期为 5 秒，超过 30 秒时应检查采样失败计数。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 91, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_process_sample_age_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "采样年龄 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    }
+  ]
+}

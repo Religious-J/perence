@@ -6,6 +6,7 @@ optional Prometheus process uses loopback and a temporary, disposable TSDB.
 
 import asyncio
 import json
+import math
 import os
 import shutil
 import socket
@@ -112,6 +113,26 @@ def rule_names():
     }
 
 
+def dashboard_queries():
+    board = json.loads((DEPLOY / "grafana.json").read_text())
+    expressions = (
+        target["expr"].replace("${instance:regex}", ".*")
+        for panel in board["panels"]
+        for target in panel.get("targets", [])
+    )
+    return list(dict.fromkeys(expressions))
+
+
+def check_process(sample):
+    ap.check(
+        all(math.isfinite(v) for v in sample.values())
+        and sample["errors"] == 0
+        and 0 <= sample["age"] <= 30
+        and min(sample["fds"], sample["rss"], sample["threads"]) > 0,
+        "missing, stale or invalid process telemetry",
+    )
+
+
 def verify_group(rules, up, worker):
     ap.check(up == worker == 1, "Prometheus could not observe a live worker")
     ap.check(
@@ -209,9 +230,24 @@ async def observed(url):
         verify_group(rules, up, worker)
         tps = await query("instance:perence_emitted_tokens:rate5m")
         ap.check(tps > 0, "no recorded token rate")
+        sample = {
+            "age": await query("perence_process_sample_age_seconds"),
+            "errors": await query("perence_process_sample_errors_total"),
+            "rss": await query("perence_process_resident_memory_bytes"),
+            "threads": await query("perence_process_threads"),
+            "fds": await query("perence_process_open_fds"),
+        }
+        check_process(sample)
+        queries = dashboard_queries()
+        for expr in queries:
+            # Empty histograms may have NaN values but must still have series.
+            result = await api("query", query=expr)
+            ap.check(result["result"], f"empty dashboard query: {expr}")
         alerts = sorted(a["labels"]["alertname"] for a in (await api("alerts"))["alerts"])
         return {
             "healthy_rules": len(rules),
+            "dashboard_queries": len(queries),
+            "process": sample,
             "up": up,
             "worker": worker,
             "emitted_per_s": tps,
