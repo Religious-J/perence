@@ -19,6 +19,44 @@ struct Snapshot {
     }
 };
 
+// Packed router keys order signed BF16 logits first, then prefer the lower ID.
+// Keep the existing warp selector as an independent reference for probabilities.
+__global__ void check_rank(const float *keys,int *ids,float *scores) {
+    int i=blockIdx.x,t=threadIdx.x;
+    if(i%2) {
+        float v=hopper::verify_top8(keys+(i/2)*256,ids+i*8,t);
+        hopper::verify_scores(v,scores+i*8,t);
+    } else best_eight<true>(keys+(i/2)*256,ids+i*8,scores+i*8,t,0);
+}
+
+static bool rank_cases() {
+    constexpr int n=260;
+    Buffer<float> keys(n*256),scores(n*16);
+    Buffer<int> ids(n*16);
+    for(int i=0;i<n;i++) for(int j=0;j<256;j++) {
+        // Force all eight winners into a single lane, then exercise ties,
+        // signed zeros and dense scores near the eighth place.
+        float x=i<32 ? (j/4%32==i?1.f:-2.f)
+               : i==32 ? (j%2?-0.f:0.f)
+               : i==33 ? -float(255-j)
+               : i<64 ? float((i*j)%7-6)
+               : sample(i*256+j)*32.f;
+        x=float(BF(x));
+        unsigned bits;
+        std::memcpy(&bits,&x,sizeof(bits));
+        unsigned ordered=x==0?0x80000000u:(bits>>31?~bits:bits^0x80000000u);
+        bits=(ordered&0xffff0000u)|(0xffffu-j);
+        std::memcpy(keys.p+i*256+j,&bits,sizeof(bits));
+    }
+    check_rank<<<2*n,32>>>(keys.p,ids.p,scores.p);
+    check_cuda(cudaDeviceSynchronize());
+    for(int i=0;i<n;i++) {
+        if(std::memcmp(ids.p+i*16,ids.p+i*16+8,8*sizeof(int)) ||
+           std::memcmp(scores.p+i*16,scores.p+i*16+8,8*sizeof(float)))return false;
+    }
+    return true;
+}
+
 int main(int argc,char **argv) {
     hopper::SharedSchedule sched;
     unsetenv("PERENCE_MOE_VERIFY4_GROUPED");
@@ -35,6 +73,7 @@ int main(int argc,char **argv) {
         }
     }
     if(argc>1 && std::strcmp(argv[1],"host")==0) return 0;
+    if(!rank_cases()) return 15;
     Buffer<float> x(m*k),low(m*256),raw(m),scores(ranks),out(m*k),xs(m);
     Buffer<int8_t> dummy(m*k),gu(experts*2*cols*k),down(experts*k*cols);
     Buffer<float> gs(experts*128),ds(experts*64);
@@ -88,7 +127,7 @@ int main(int argc,char **argv) {
         check_cuda(cudaGraphInstantiate(&executable[mask],graph,0));
         check_cuda(cudaGraphDestroy(graph));
     }
-    for(int kind=0;kind<9;kind++) {
+    for(int kind=0;kind<34;kind++) {
         // One-hot row tags force 8, 17, 8 (tied) or 32 distinct experts.
         for(int j=0;j<m*k;j++)
             x[j]=j%k<m?float(j/k==j%k):sample(j+kind*1231);
@@ -102,6 +141,12 @@ int main(int argc,char **argv) {
         if(kind==4) for(int j=0;j<256;j++) for(int r=0;r<m;r++)
             router[j*k+r]=BF(float(j-255)*.125f);
         if(kind>=5) for(size_t j=0;j<router.n;j++)router[j]=BF(sample(j+kind*1701)*.05f);
+        if(kind>=9) {
+            int count=kind-1;
+            std::fill_n(router.p,router.n,BF(0.f));
+            for(int j=0;j<ranks;j++)
+                router[(255-j%count)*k+j/8]=BF(2.f-(j%8)*.125f);
+        }
         Snapshot ref;
         for(int mask=0;mask<3;mask++) for(int replay=0;replay<3;replay++) {
             check_cuda(cudaMemsetAsync(temp.p,0xcd,temp.n,s));
@@ -113,6 +158,7 @@ int main(int argc,char **argv) {
             int groups=ws.tiles[0].x;
             if(kind<5 && groups!=(kind==3?32:kind==1?17:8)) return 5;
             if(groups<8 || groups>32) return 12;
+            if(kind>=9 && groups!=kind-1) return 16;
             int by_rank[ranks];
             std::fill_n(by_rank,ranks,-1);
             bool seen[256]={};
