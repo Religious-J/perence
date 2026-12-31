@@ -684,6 +684,65 @@ async fn ws_connection_limit_is_distinct_from_active_requests_and_released() {
 }
 
 #[tokio::test]
+async fn ws_enforces_request_bytes_on_the_combined_generation_and_recovers() {
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, mut rx) = mpsc::channel(2);
+    let app = Limits::new(2, 5000)
+        .unwrap()
+        .with_input_limits(1, 1024, 16384)
+        .unwrap()
+        .with_websockets(1, 5000, 8192)
+        .unwrap()
+        .router(
+            tokenizer(),
+            tx,
+            65536,
+            1,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Format::Int8,
+        );
+    let mut ws = dial(&app).await.unwrap();
+    for _ in 0..2 {
+        send(&mut ws, json!({"type":"conversation.item.create","item":{"role":"user","content":"a".repeat(520)}})).await;
+        assert_eq!(frame(&mut ws).await["type"], "conversation.item.created");
+    }
+    send(&mut ws, json!({"type":"response.create"})).await;
+    assert_eq!(frame(&mut ws).await["type"], "response.created");
+    tokio::select! {
+        _ = rx.recv() => panic!("oversized history reached worker"),
+        resp = frame(&mut ws) => {
+            assert_eq!(resp["type"], "error");
+            assert_eq!(resp["error"]["message"], "request body too large");
+        }
+    }
+    let status = scrape(&app).await;
+    assert_eq!(count(&status, "realtime", "invalid"), 1.);
+    assert_eq!(value(&status, "perence_requests_in_flight"), 0.);
+    // Updating instructions clears the old history. A small request on
+    // the same socket must still be admitted.
+    send(
+        &mut ws,
+        json!({"type":"session.update","session":{"instructions":"Brief."}}),
+    )
+    .await;
+    assert_eq!(frame(&mut ws).await["type"], "session.updated");
+    send(
+        &mut ws,
+        json!({"type":"conversation.item.create","item":{"role":"user","content":"Hello"}}),
+    )
+    .await;
+    assert_eq!(frame(&mut ws).await["type"], "conversation.item.created");
+    send(&mut ws, json!({"type":"response.create"})).await;
+    assert_eq!(frame(&mut ws).await["type"], "response.created");
+    let job = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    done(&job, 0);
+    assert_eq!(frame(&mut ws).await["type"], "response.done");
+}
+
+#[tokio::test]
 async fn ws_idle_expiry_closes_and_releases_slots() {
     use futures_util::StreamExt;
     let (app, _rx) = ws_app(1, 80, 4096);

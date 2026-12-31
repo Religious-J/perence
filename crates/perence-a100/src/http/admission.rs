@@ -171,6 +171,27 @@ impl Drop for Payload {
     }
 }
 
+// A realtime generation may combine many frames. Bound the *serialized*
+// request during serialization, including chat history and escaped strings.
+struct EventBody {
+    bytes: Zeroizing<Vec<u8>>,
+    limit: usize,
+}
+
+impl std::io::Write for EventBody {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other("request body too large"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Payload {
     fn prepare(
         self,
@@ -181,8 +202,12 @@ impl Payload {
         let result = match &self {
             Self::Body(headers, body) => s.prepare(headers, body, action),
             Self::Event(headers, body) => {
-                let raw = Zeroizing::new(serde_json::to_vec(body).map_err(|e| e.to_string())?);
-                s.prepare(headers, &raw, action)
+                let mut raw = EventBody {
+                    bytes: Zeroizing::new(Vec::new()),
+                    limit: s.limits.request_bytes,
+                };
+                serde_json::to_writer(&mut raw, body).map_err(|e| e.to_string())?;
+                s.prepare(headers, &raw.bytes, action)
             }
         }?;
         task.images(&result.0.job.images);
