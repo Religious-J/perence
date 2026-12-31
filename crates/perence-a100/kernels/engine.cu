@@ -517,8 +517,10 @@ struct Engine:Device {
             int span=length?stride:512;
             launch_index(stream,rows+i,pages,ix+i*width,l.iqn,l.ikn,raw,blocks,count,length,span,scores,top+i*512,width);
 #ifdef PERENCE_HOPPER
-            if(m==1 && l.out.bf16)
-                return sparse80::split_grouped(stream,rows,pages,buf,aux,cache,top,bf_input,1,scores,span<=512?4:0);
+            // A packed verifier always has one untiled request and no tail.
+            // Keep launch_attention's 32-way sparse split and its merge order.
+            if(packed_out || (m==1 && l.out.bf16))
+                return sparse80::split_grouped(stream,rows,pages,buf,aux,cache,top,bf_input,m,scores,span<=512?4:0);
 #endif
             if(span<=512 && count<=1024)
                 sparse80::short_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,
@@ -661,9 +663,8 @@ struct Engine:Device {
             bool packed_out=false,route_four=false;
 #ifdef PERENCE_HOPPER
             // A single predicate controls the producer, GEMM and residual.
-            // QSA must take the short four-way split; leave long contexts alone.
             packed_out=verify_output && verify && batch==1 && !tail && !pack.count
-                && m>=2 && m<=4 && l.out.bf16 && (!sparse || stride<=512);
+                && l.out.bf16 && h20.packed_rows(m,sparse,stride);
 #endif
             if(sparse) {
                 attention(l,i/4,m,len,tail,stride,pack,packed_out,window);
