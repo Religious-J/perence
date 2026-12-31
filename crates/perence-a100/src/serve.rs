@@ -171,6 +171,9 @@ impl Worker {
         while available > 0 && queued > 0 {
             queued -= 1;
             let job = self.waiting.pop_front().unwrap();
+            if job.response.is_closed() {
+                continue;
+            }
             if !job.images.is_empty() && self.active.iter().any(|s| !s.job.images.is_empty()) {
                 self.waiting.push_back(job);
                 continue;
@@ -199,6 +202,7 @@ impl Worker {
                 self.waiting.push_back(job);
                 continue;
             };
+            job.response.admitted();
             self.metrics
                 .engine
                 .admitted(job.response.submitted.elapsed());

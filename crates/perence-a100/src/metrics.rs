@@ -14,7 +14,15 @@ use std::{
 mod engine;
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
-const OUTCOMES: [&str; 5] = ["success", "invalid", "unavailable", "error", "cancelled"];
+const OUTCOMES: [&str; 7] = [
+    "success",
+    "invalid",
+    "unavailable",
+    "error",
+    "cancelled",
+    "overloaded",
+    "queue_timeout",
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
@@ -31,6 +39,8 @@ pub(crate) enum Outcome {
     Unavailable,
     Error,
     Cancelled,
+    Overloaded,
+    QueueTimeout,
 }
 
 // Record non-cumulative buckets. A token adds to just one bucket, not to every
@@ -134,19 +144,41 @@ impl Metrics {
         self.stalled.fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn begin(self: &Arc<Self>, op: Operation) -> Request {
-        self.in_flight.fetch_add(1, Relaxed);
-        Request {
-            metrics: self.clone(),
+    pub(crate) fn begin(self: &Arc<Self>, op: Operation, limit: usize) -> Result<Request, ()> {
+        let mut seen = self.in_flight.load(Relaxed);
+        loop {
+            if seen >= limit as u64 {
+                self.outcomes[op as usize][Outcome::Overloaded as usize].fetch_add(1, Relaxed);
+                return Err(());
+            }
+            match self.in_flight.compare_exchange_weak(
+                seen,
+                seen + 1,
+                std::sync::atomic::Ordering::SeqCst,
+                Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => seen = current,
+            }
+        }
+        Ok(Request {
+            lease: Arc::new(Lease(self.clone())),
             op,
             result: Outcome::Cancelled,
             start: Instant::now(),
             first: None,
             last: None,
-        }
+        })
     }
 
-    pub(crate) fn render(&self, ready: bool, slots: usize, capacity: usize, used: usize) -> String {
+    pub(crate) fn render(
+        &self,
+        ready: bool,
+        slots: usize,
+        capacity: usize,
+        used: usize,
+        limit: usize,
+    ) -> String {
         let mut text = String::with_capacity(22_528);
         let t = &mut text;
         gauge(
@@ -175,8 +207,14 @@ impl Metrics {
         );
         gauge(
             t,
+            "max_in_flight",
+            "Maximum concurrent requests, including preparation and streaming.",
+            limit as u64,
+        );
+        gauge(
+            t,
             "requests_in_flight",
-            "Started requests without a terminal response.",
+            "Admission leases held by requests or outstanding prompt preparation.",
             self.in_flight.load(Relaxed),
         );
         family(
@@ -261,10 +299,22 @@ impl Metrics {
     }
 }
 
+/// The blocking tokenizer may still own input after its HTTP peer goes away.
+/// Hold capacity until both the request and its detached preparation are gone.
+pub(crate) struct Lease(Arc<Metrics>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Move into the response stream so an HTTP 200 cannot hide a later stream
 /// failure. A dropped handler or abandoned body has no explicit terminal event.
 pub(crate) struct Request {
-    metrics: Arc<Metrics>,
+    pub(crate) lease: Arc<Lease>,
     op: Operation,
     result: Outcome,
     start: Instant,
@@ -279,11 +329,13 @@ impl Request {
 
     pub(crate) fn token(&mut self, now: Instant) {
         if let Some(previous) = self.last {
-            self.metrics
+            self.lease
+                .0
                 .interval
                 .observe((now - previous).as_micros() as u64);
         } else {
-            self.metrics
+            self.lease
+                .0
                 .first
                 .observe((now - self.start).as_micros() as u64);
             self.first = Some(now);
@@ -298,7 +350,7 @@ impl Request {
         tokens: usize,
         draft: Option<(usize, usize, usize)>,
     ) {
-        let m = &self.metrics;
+        let m = &self.lease.0;
         m.duration.observe(self.start.elapsed().as_micros() as u64);
         m.prompt.fetch_add(prompt as u64, Relaxed);
         m.cached.fetch_add(cached as u64, Relaxed);
@@ -320,8 +372,7 @@ impl Request {
 
 impl Drop for Request {
     fn drop(&mut self) {
-        self.metrics.outcomes[self.op as usize][self.result as usize].fetch_add(1, Relaxed);
-        self.metrics.in_flight.fetch_sub(1, Relaxed);
+        self.lease.0.outcomes[self.op as usize][self.result as usize].fetch_add(1, Relaxed);
     }
 }
 
@@ -341,7 +392,7 @@ mod tests {
         m.engine.step(8, 992, elapsed);
         m.engine.step(7, 0, elapsed);
         m.engine.evicted();
-        let text = m.render(true, 16, 64, 1);
+        let text = m.render(true, 16, 64, 1, 80);
         for item in [
             "waiting_requests 7",
             "running_requests 5",
@@ -369,7 +420,7 @@ mod tests {
             );
         }
         m.engine.state(0, 0, 0, 16384, 0);
-        let text = m.render(true, 16, 64, 0);
+        let text = m.render(true, 16, 64, 0, 80);
         assert!(text.contains("perence_running_requests 0\n"));
         assert!(text.contains("perence_kv_free_tokens 16384\n"));
     }

@@ -11,10 +11,10 @@ use axum::{
 use futures_util::{SinkExt, StreamExt, future::BoxFuture, stream::SplitSink};
 use qwen4_server::ws_prefill::stable_draft_prefix;
 use serde_json::{Value, json};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use super::{
-    Action, Event,
+    Event, Input,
     output::{Message, next_id},
     request::{Server, retention},
 };
@@ -127,24 +127,10 @@ impl Session {
         let headers = self.headers.clone();
         self.draft = Some(Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(35)).await;
-            let ctx = s.clone();
-            let (mut prepared, mut output) = tokio::task::spawn_blocking(move || {
-                let raw = Zeroizing::new(serde_json::to_vec(&body).ok()?);
-                ctx.prepare(&headers, &raw, Action::Prewarm).ok()
-            })
-            .await
-            .ok()??;
-            let job = &mut prepared.job;
-            if !job.cache_write {
-                return None;
-            }
-            let end = s.tok.im_end_id()?;
-            let count = job.tokens.iter().rposition(|&id| id == end)?;
-            job.tokens[count..].zeroize();
-            job.tokens.truncate(count);
-            let permit = s.tx.try_reserve().ok()?;
-            let request = s.metrics.begin(Operation::Prewarm);
-            s.submit(permit, prepared);
+            let (mut output, request, count) = s
+                .admit(Operation::Prewarm, Input::WebSocket(headers, body))
+                .await
+                .ok()?;
             while let Some(ev) = output.rx.recv().await {
                 match ev {
                     Event::Done { cached_tokens, .. } => {
@@ -214,28 +200,10 @@ async fn respond(
     body: Value,
     id: &str,
 ) -> Result<Value, String> {
-    let request = s.metrics.begin(Operation::Realtime);
-    let state = s.clone();
-    let (job, mut generation) = match tokio::task::spawn_blocking(move || {
-        let raw = Zeroizing::new(serde_json::to_vec(&body).map_err(|e| e.to_string())?);
-        state.prepare(&headers, &raw, Action::Generate)
-    })
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(message)) => {
-            request.finish(Outcome::Invalid);
-            return Err(message);
-        }
-        Err(e) => {
-            request.finish(Outcome::Error);
-            return Err(e.to_string());
-        }
-    };
-    if let Err(message) = s.enqueue(job).await {
-        request.finish(Outcome::Unavailable);
-        return Err(message);
-    }
+    let (mut generation, request, _) = s
+        .admit(Operation::Realtime, Input::WebSocket(headers, body))
+        .await
+        .map_err(|e| e.message().to_owned())?;
     generation.request = Some(request);
     let mut result = Message::default();
     loop {

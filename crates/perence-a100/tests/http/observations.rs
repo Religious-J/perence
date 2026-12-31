@@ -274,3 +274,177 @@ async fn prompt_plus_output_must_fit_before_submission_including_last_unwritten_
     assert!(rx.is_empty());
     assert_eq!(count(&scrape(&app).await, "chat", "invalid"), 1.);
 }
+
+fn limited(inflight: usize, timeout_ms: u64, channel: usize) -> (Router, mpsc::Receiver<Job>) {
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, rx) = mpsc::channel(channel);
+    let app = Limits::new(inflight, timeout_ms).unwrap().router(
+        tokenizer(),
+        tx,
+        65536,
+        1,
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        Format::Int8,
+    );
+    (app, rx)
+}
+
+#[test]
+fn bounds_on_admission_limits_are_checked() {
+    use perence_a100::http::Limits;
+    assert!(Limits::new(0, 1000).is_err());
+    assert!(Limits::new(1, 0).is_err());
+    assert!(Limits::new(usize::MAX, 1).is_err());
+    assert!(Limits::new(1, u64::MAX).is_err());
+}
+
+#[tokio::test]
+async fn overload_rejects_before_reading_and_releases_on_abandoned_body() {
+    let (app, mut rx) = limited(1, 3000, 8);
+    let (job, reply) = submit(&app, &mut rx, chat(json!({"stream":true}), &[])).await;
+    job.response.send(Event::Cached(0)).unwrap();
+    let response = reply.await.unwrap();
+    let read_never = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    let request = Request::post("/v1/chat/completions")
+        .body(Body::from_stream(read_never))
+        .unwrap();
+    let denied = timeout(Duration::from_millis(300), app.clone().oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(denied.headers()["retry-after"], "1");
+    assert!(body(denied).await.contains("rate_limit_error"));
+    let text = scrape(&app).await;
+    assert_eq!(value(&text, "perence_max_in_flight"), 1.);
+    assert_eq!(value(&text, "perence_requests_in_flight"), 1.);
+    assert_eq!(count(&text, "chat", "overloaded"), 1.);
+    assert_eq!(query(&app, "/readyz").await.status(), StatusCode::OK);
+    drop(response);
+    let (next, reply) = submit(&app, &mut rx, chat(json!({}), &[])).await;
+    done(&next, 0);
+    assert_eq!(reply.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(value(&scrape(&app).await, "perence_requests_in_flight"), 0.);
+}
+
+#[tokio::test]
+async fn queue_deadline_abandons_unadmitted_jobs_but_does_not_cut_generation_short() {
+    let (app, mut rx) = limited(3, 160, 2);
+    let (job, reply) = submit(&app, &mut rx, chat(json!({"stream":true}), &[])).await;
+    let missed = timeout(Duration::from_secs(1), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(missed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(missed.headers()["retry-after"], "1");
+    assert!(body(missed).await.contains("queue"));
+    assert!(job.response.is_closed());
+    let (job, reply) = submit(&app, &mut rx, chat(json!({}), &[])).await;
+    job.response.send(Event::Cached(0)).unwrap();
+    tokio::time::sleep(Duration::from_millis(210)).await;
+    tokens(&job, "OK");
+    done(&job, 0);
+    assert_eq!(reply.await.unwrap().status(), StatusCode::OK);
+    let text = scrape(&app).await;
+    assert_eq!(count(&text, "chat", "queue_timeout"), 1.);
+    assert_eq!(count(&text, "chat", "success"), 1.);
+    assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
+}
+
+#[tokio::test]
+async fn stalled_upload_and_full_worker_channel_share_the_admission_deadline() {
+    let (app, mut rx) = limited(4, 180, 1);
+    let pending = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    let request = Request::post("/v1/chat/completions")
+        .body(Body::from_stream(pending))
+        .unwrap();
+    let missed = timeout(Duration::from_secs(1), app.clone().oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(missed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rx.capacity(), 1);
+    let first = tokio::spawn(app.clone().oneshot(chat(json!({}), &[])));
+    timeout(Duration::from_millis(120), async {
+        while rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = timeout(
+        Duration::from_secs(1),
+        app.clone().oneshot(chat(json!({}), &[])),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        first.await.unwrap().unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let job = rx.recv().await.unwrap();
+    assert!(job.response.is_closed());
+    assert!(rx.is_empty());
+    let text = scrape(&app).await;
+    assert_eq!(count(&text, "chat", "queue_timeout"), 3.);
+    assert_eq!(value(&text, "perence_admission_used"), 0.);
+}
+
+#[tokio::test]
+async fn failed_body_extraction_is_counted_in_admission() {
+    let (app, _rx) = limited(1, 1000, 1);
+    let broken = futures_util::stream::once(async {
+        Err::<axum::body::Bytes, _>(std::io::Error::other("unsafe-body-text"))
+    });
+    let request = Request::post("/v1/chat/completions")
+        .body(Body::from_stream(broken))
+        .unwrap();
+    let reply = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    assert!(!body(reply).await.contains("unsafe-body-text"));
+    assert_eq!(count(&scrape(&app).await, "chat", "invalid"), 1.);
+}
+
+#[tokio::test]
+async fn slow_upload_uses_a_request_slot_but_never_holds_the_only_worker_permit() {
+    let (app, rx) = limited(2, 1000, 1);
+    let pending = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    let request = Request::post("/v1/chat/completions")
+        .body(Body::from_stream(pending))
+        .unwrap();
+    let mut slow = Box::pin(app.clone().oneshot(request));
+    assert!(futures_util::poll!(&mut slow).is_pending());
+    assert_eq!(value(&scrape(&app).await, "perence_requests_in_flight"), 1.);
+    assert_eq!(rx.capacity(), 1);
+    drop(slow);
+    assert_eq!(value(&scrape(&app).await, "perence_requests_in_flight"), 0.);
+}
+
+#[test]
+fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (app, rx) = limited(1, 1000, 1);
+        let (release, hold) = std::sync::mpsc::channel();
+        let occupied = tokio::task::spawn_blocking(move || hold.recv());
+        let mut pending = Box::pin(app.clone().oneshot(chat(json!({}), &[])));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert_eq!(rx.capacity(), 1);
+        let rejected = app.clone().oneshot(chat(json!({}), &[])).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        release.send(()).unwrap();
+        occupied.await.unwrap().unwrap();
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        let text = scrape(&app).await;
+        assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
+        assert_eq!(count(&text, "chat", "cancelled"), 1.);
+        assert!(rx.is_empty());
+    });
+}

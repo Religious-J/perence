@@ -74,10 +74,17 @@ pub enum Event {
     Error(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Queued,
+    Admitted,
+    Stalled,
+}
+
 #[derive(Clone)]
 pub struct Replies {
     tx: mpsc::Sender<Event>,
-    stalled: watch::Sender<bool>,
+    status: watch::Sender<Progress>,
     metrics: Arc<Metrics>,
     #[cfg(feature = "native")]
     pub(crate) submitted: std::time::Instant,
@@ -85,49 +92,62 @@ pub struct Replies {
 
 struct Inbox {
     rx: mpsc::Receiver<Event>,
-    stalled: watch::Receiver<bool>,
+    status: watch::Receiver<Progress>,
 }
 
 fn responses(metrics: &Arc<Metrics>) -> (Replies, Inbox) {
     let (tx, rx) = mpsc::channel(1024);
-    let (stalled, signal) = watch::channel(false);
+    let (status, signal) = watch::channel(Progress::Queued);
     (
         Replies {
             tx,
-            stalled,
+            status,
             metrics: metrics.clone(),
             #[cfg(feature = "native")]
             submitted: std::time::Instant::now(),
         },
-        Inbox {
-            rx,
-            stalled: signal,
-        },
+        Inbox { rx, status: signal },
     )
 }
 
 impl Replies {
+    pub(crate) fn admitted(&self) {
+        self.status.send_if_modified(|s| {
+            if *s == Progress::Queued {
+                *s = Progress::Admitted;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub fn send(&self, event: Event) -> Result<(), mpsc::error::TrySendError<Event>> {
         use mpsc::error::TrySendError;
-        if *self.stalled.borrow() {
-            return Err(TrySendError::Closed(event));
+        let status = *self.status.borrow();
+        match status {
+            Progress::Queued => self.admitted(),
+            Progress::Stalled => return Err(TrySendError::Closed(event)),
+            Progress::Admitted => {}
         }
         self.tx.try_send(event).inspect_err(|e| {
-            if matches!(e, TrySendError::Full(_)) && !self.stalled.send_replace(true) {
+            if matches!(e, TrySendError::Full(_))
+                && self.status.send_replace(Progress::Stalled) != Progress::Stalled
+            {
                 self.metrics.stalled();
             }
         })
     }
 
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed() || *self.stalled.borrow()
+        self.tx.is_closed() || *self.status.borrow() == Progress::Stalled
     }
 
     pub async fn closed(&self) {
-        let mut signal = self.stalled.subscribe();
+        let mut signal = self.status.subscribe();
         tokio::select! {
             _ = self.tx.closed() => {},
-            _ = signal.wait_for(|stalled| *stalled) => {}
+            _ = signal.wait_for(|s| *s == Progress::Stalled) => {}
         }
     }
 }
@@ -135,7 +155,7 @@ impl Replies {
 impl Inbox {
     async fn recv(&mut self) -> Option<Event> {
         let event = self.rx.recv().await;
-        if *self.stalled.borrow() {
+        if *self.status.borrow() == Progress::Stalled {
             self.rx.close();
             return Some(Event::Error("response reader fell behind".into()));
         }
@@ -147,6 +167,9 @@ impl Inbox {
     }
 }
 
+mod admission;
+use admission::Input;
+pub use admission::Limits;
 mod output;
 mod realtime;
 mod request;
@@ -154,8 +177,7 @@ mod request;
 use axum::serve::ListenerExt;
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -191,7 +213,7 @@ pub async fn serve_with_limits(
         max_seq_len,
         max_concurrent_slots,
         format,
-        Arc::default(),
+        (Arc::default(), Limits::for_slots(max_concurrent_slots)),
     )
     .await
 }
@@ -203,7 +225,7 @@ pub(crate) async fn serve_observed(
     max_seq_len: usize,
     max_concurrent_slots: usize,
     format: Format,
-    observations: Arc<Metrics>,
+    observations: (Arc<Metrics>, Limits),
 ) -> anyhow::Result<()> {
     let bind = listener.local_addr()?.ip();
     let listener = listener.tap_io(|stream| {
@@ -250,14 +272,13 @@ pub fn router_for(
     bind: std::net::IpAddr,
     format: Format,
 ) -> Router {
-    observed_router(
+    Limits::for_slots(max_concurrent_slots).router(
         tok,
         tx,
         max_seq_len,
         max_concurrent_slots,
         bind,
         format,
-        Arc::default(),
     )
 }
 
@@ -268,7 +289,7 @@ fn observed_router(
     max_concurrent_slots: usize,
     bind: std::net::IpAddr,
     format: Format,
-    observations: Arc<Metrics>,
+    observations: (Arc<Metrics>, Limits),
 ) -> Router {
     let server = Arc::new(Server {
         model: format.model_id(),
@@ -277,7 +298,8 @@ fn observed_router(
         max_seq_len,
         max_concurrent_slots,
         local_cache: bind.is_loopback(),
-        metrics: observations,
+        metrics: observations.0,
+        limits: observations.1,
         fence: Default::default(),
         masks: Default::default(),
     });
@@ -308,6 +330,7 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         s.max_concurrent_slots,
         capacity,
         capacity - s.tx.capacity(),
+        s.limits.max_in_flight,
     );
     (
         [(
@@ -327,7 +350,9 @@ async fn health(State(s): State<Arc<Server>>) -> Response {
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
-    let kind = if status.is_client_error() {
+    let kind = if status == StatusCode::TOO_MANY_REQUESTS {
+        "rate_limit_error"
+    } else if status.is_client_error() {
         "invalid_request_error"
     } else {
         "server_error"
@@ -346,54 +371,20 @@ fn unavailable() -> Response {
     )
 }
 
-async fn chat(State(s): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
-    dispatch(s, headers, body, Action::Generate).await
+async fn chat(State(s): State<Arc<Server>>, req: Request) -> Response {
+    dispatch(s, req, Operation::Chat).await
 }
 
-async fn prewarm(State(s): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
-    dispatch(s, headers, body, Action::Prewarm).await
+async fn prewarm(State(s): State<Arc<Server>>, req: Request) -> Response {
+    dispatch(s, req, Operation::Prewarm).await
 }
 
-async fn dispatch(s: Arc<Server>, headers: HeaderMap, body: Bytes, action: Action) -> Response {
-    let op = if action == Action::Prewarm {
-        Operation::Prewarm
-    } else {
-        Operation::Chat
+async fn dispatch(s: Arc<Server>, req: Request, op: Operation) -> Response {
+    let (mut output, request, _) = match s.admit(op, Input::Http(req)).await {
+        Ok(v) => v,
+        Err(e) => return e.response(),
     };
-    let request = s.metrics.begin(op);
-    let Ok(permit) = s.tx.reserve().await else {
-        request.finish(Outcome::Unavailable);
-        return unavailable();
-    };
-    let state = s.clone();
-    let (prepared, mut output) = match tokio::task::spawn_blocking(move || {
-        let result = state.prepare(&headers, &body, action);
-        if let Ok(mut raw) = body.try_into_mut() {
-            raw.as_mut().zeroize();
-        }
-        result
-    })
-    .await
-    {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => {
-            request.finish(Outcome::Invalid);
-            return fail(StatusCode::BAD_REQUEST, e);
-        }
-        Err(_) => {
-            request.finish(Outcome::Error);
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "prompt preparation failed",
-            );
-        }
-    };
-    if action == Action::Prewarm && !prepared.job.cache_write {
-        request.finish(Outcome::Invalid);
-        return fail(StatusCode::BAD_REQUEST, "prewarm requires cache writes");
-    }
-    s.submit(permit, prepared);
-    let result = if action == Action::Prewarm {
+    let result = if matches!(op, Operation::Prewarm) {
         loop {
             match output.rx.recv().await {
                 Some(Event::Done { cached_tokens, .. }) => {
@@ -427,7 +418,10 @@ async fn delete_run(
     Path(run): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let request = s.metrics.begin(Operation::Delete);
+    let request = match s.enter(Operation::Delete) {
+        Ok(r) => r,
+        Err(e) => return e.response(),
+    };
     let (tx, mut rx) = responses(&s.metrics);
     let job = match s.delete_job(&headers, &run, tx) {
         Ok(job) => job,
@@ -436,9 +430,16 @@ async fn delete_run(
             return fail(StatusCode::BAD_REQUEST, e);
         }
     };
-    if s.enqueue(job).await.is_err() {
-        request.finish(Outcome::Unavailable);
-        return unavailable();
+    match tokio::time::timeout(s.limits.queue_timeout, s.enqueue(job)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            request.finish(Outcome::Unavailable);
+            return unavailable();
+        }
+        Err(_) => {
+            request.finish(Outcome::QueueTimeout);
+            return admission::Rejection::Expired.response();
+        }
     }
     let (status, response) = match rx.recv().await {
         Some(Event::Done { .. }) => (Outcome::Success, StatusCode::NO_CONTENT.into_response()),

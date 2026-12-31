@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::{
     cache::{LIMIT, PAGE},
     device::Device,
-    http::serve_observed,
+    http::{Limits, serve_observed},
     serve::{Config, Worker},
     weights::{Format, hf},
 };
@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--queue-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -42,6 +42,8 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut draft_model = None;
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 8000u16;
+    let mut max_in_flight = None;
+    let mut queue_timeout_ms = 30_000;
     let mut chunk = 8192;
     let mut shortlist = QWEN4_WIDE_SHORTLIST_MAX_TOKENS;
     let mut graphs = true;
@@ -71,6 +73,8 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--host" => host = value()?.parse()?,
             "--port" => port = value()?.parse()?,
             "--slots" => cfg.slots = value()?.parse()?,
+            "--max-in-flight" => max_in_flight = Some(value()?.parse()?),
+            "--queue-timeout-ms" => queue_timeout_ms = value()?.parse()?,
             "--prefixes" => cfg.prefixes = value()?.parse()?,
             "--capacity" => cfg.capacity = value()?.parse()?,
             "--chunk" => chunk = value()?.parse()?,
@@ -100,6 +104,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             && (shortlist == 0 || (32..=248320).contains(&shortlist)),
         "invalid slot, context, chunk or draft settings"
     );
+    let limits = Limits::new(max_in_flight.unwrap_or(cfg.slots * 5), queue_timeout_ms)?;
     let draft = cfg.steps != Some(0);
     if draft_model.is_some() {
         ensure!(direct && directory, "DFlash2 requires --direct-safetensors");
@@ -198,7 +203,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         cfg.capacity,
         cfg.slots,
         format,
-        worker.metrics.clone(),
+        (worker.metrics.clone(), limits),
     ));
     tokio::select! {
         r=worker.run(rx)=>r?,

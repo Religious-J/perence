@@ -78,6 +78,7 @@ pub(super) struct Server {
     pub max_seq_len: usize,
     pub max_concurrent_slots: usize,
     pub metrics: Arc<crate::metrics::Metrics>,
+    pub limits: super::Limits,
     pub local_cache: bool,
     pub fence: RunDeletionFence,
     pub masks: Mutex<Masks>,
