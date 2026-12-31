@@ -1,4 +1,4 @@
-use crate::metrics::{Operation, Outcome};
+use crate::metrics::{Metrics, Operation, Outcome};
 use crate::weights::Format;
 use std::time::Duration;
 
@@ -68,6 +68,9 @@ pub enum Event {
 pub struct Replies {
     tx: mpsc::Sender<Event>,
     stalled: watch::Sender<bool>,
+    metrics: Arc<Metrics>,
+    #[cfg(feature = "native")]
+    pub(crate) submitted: std::time::Instant,
 }
 
 struct Inbox {
@@ -75,11 +78,17 @@ struct Inbox {
     stalled: watch::Receiver<bool>,
 }
 
-fn responses() -> (Replies, Inbox) {
+fn responses(metrics: &Arc<Metrics>) -> (Replies, Inbox) {
     let (tx, rx) = mpsc::channel(1024);
     let (stalled, signal) = watch::channel(false);
     (
-        Replies { tx, stalled },
+        Replies {
+            tx,
+            stalled,
+            metrics: metrics.clone(),
+            #[cfg(feature = "native")]
+            submitted: std::time::Instant::now(),
+        },
         Inbox {
             rx,
             stalled: signal,
@@ -94,8 +103,8 @@ impl Replies {
             return Err(TrySendError::Closed(event));
         }
         self.tx.try_send(event).inspect_err(|e| {
-            if matches!(e, TrySendError::Full(_)) {
-                self.stalled.send_replace(true);
+            if matches!(e, TrySendError::Full(_)) && !self.stalled.send_replace(true) {
+                self.metrics.stalled();
             }
         })
     }
@@ -165,13 +174,42 @@ pub async fn serve_with_limits(
     max_concurrent_slots: usize,
     format: Format,
 ) -> anyhow::Result<()> {
+    serve_observed(
+        listener,
+        tok,
+        tx,
+        max_seq_len,
+        max_concurrent_slots,
+        format,
+        Arc::default(),
+    )
+    .await
+}
+
+pub(crate) async fn serve_observed(
+    listener: TcpListener,
+    tok: Arc<Qwen4Tokenizer>,
+    tx: mpsc::Sender<Job>,
+    max_seq_len: usize,
+    max_concurrent_slots: usize,
+    format: Format,
+    observations: Arc<Metrics>,
+) -> anyhow::Result<()> {
     let bind = listener.local_addr()?.ip();
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
     });
     axum::serve(
         listener,
-        router_for(tok, tx, max_seq_len, max_concurrent_slots, bind, format),
+        observed_router(
+            tok,
+            tx,
+            max_seq_len,
+            max_concurrent_slots,
+            bind,
+            format,
+            observations,
+        ),
     )
     .await?;
     Ok(())
@@ -202,6 +240,26 @@ pub fn router_for(
     bind: std::net::IpAddr,
     format: Format,
 ) -> Router {
+    observed_router(
+        tok,
+        tx,
+        max_seq_len,
+        max_concurrent_slots,
+        bind,
+        format,
+        Arc::default(),
+    )
+}
+
+fn observed_router(
+    tok: Arc<Qwen4Tokenizer>,
+    tx: mpsc::Sender<Job>,
+    max_seq_len: usize,
+    max_concurrent_slots: usize,
+    bind: std::net::IpAddr,
+    format: Format,
+    observations: Arc<Metrics>,
+) -> Router {
     let server = Arc::new(Server {
         model: format.model_id(),
         tok,
@@ -209,7 +267,7 @@ pub fn router_for(
         max_seq_len,
         max_concurrent_slots,
         local_cache: bind.is_loopback(),
-        metrics: Arc::default(),
+        metrics: observations,
         fence: Default::default(),
         masks: Default::default(),
     });
@@ -360,7 +418,7 @@ async fn delete_run(
     headers: HeaderMap,
 ) -> Response {
     let request = s.metrics.begin(Operation::Delete);
-    let (tx, mut rx) = responses();
+    let (tx, mut rx) = responses(&s.metrics);
     let job = match s.delete_job(&headers, &run, tx) {
         Ok(job) => job,
         Err(e) => {

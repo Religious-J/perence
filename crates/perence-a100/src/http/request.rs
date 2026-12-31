@@ -291,7 +291,7 @@ impl Server {
         }
         let stops = req.stop.map(|s| s.into_vec()).unwrap_or_default();
         let consumer = TokenStreamConsumer::new(self.tok.clone(), stops, thinking_open, &tools);
-        let (response, rx) = responses();
+        let (response, rx) = responses(&self.metrics);
         let usage = req.stream_options.is_some_and(|v| v.include_usage);
         let cache_write = scope.is_some() && admission.cache_write;
         let ttl = admission
@@ -465,6 +465,10 @@ impl Server {
                 shared,
             )
         });
+        #[cfg(feature = "native")]
+        {
+            job.response.submitted = Instant::now();
+        }
         permit.send(job);
     }
 

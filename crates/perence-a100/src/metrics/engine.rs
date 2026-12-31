@@ -1,0 +1,161 @@
+//! Written by the GPU worker. Scrapes read bounded host-side snapshots and
+//! never touch a native CUDA context, synchronize a stream or traverse a queue.
+use super::{Histogram, counter, gauge};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+#[derive(Default)]
+pub(crate) struct Engine {
+    waiting: AtomicU64,
+    prefill: AtomicU64,
+    decode: AtomicU64,
+    capacity: AtomicU64,
+    free: AtomicU64,
+    reserved: AtomicU64,
+    bytes: AtomicU64,
+    kv: AtomicU64,
+    index: AtomicU64,
+    prompt: AtomicU64,
+    sequences: AtomicU64,
+    evictions: AtomicU64,
+    queue: Histogram,
+    steps: [Histogram; 3],
+}
+
+#[cfg(any(test, feature = "native"))]
+impl Engine {
+    pub(crate) fn capacity(&self, tokens: usize, bytes: usize, kv: usize, index: usize) {
+        self.capacity.store(tokens as u64, Relaxed);
+        self.bytes.store(bytes as u64, Relaxed);
+        self.kv.store(kv as u64, Relaxed);
+        self.index.store(index as u64, Relaxed);
+    }
+
+    pub(crate) fn state(
+        &self,
+        waiting: usize,
+        prefill: usize,
+        decode: usize,
+        free: usize,
+        reserved: usize,
+    ) {
+        self.waiting.store(waiting as u64, Relaxed);
+        self.prefill.store(prefill as u64, Relaxed);
+        self.decode.store(decode as u64, Relaxed);
+        self.free.store(free as u64, Relaxed);
+        self.reserved.store(reserved as u64, Relaxed);
+    }
+
+    pub(crate) fn admitted(&self, wait: std::time::Duration) {
+        self.queue.observe(wait.as_micros() as u64);
+    }
+
+    pub(crate) fn evicted(&self) {
+        self.evictions.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn step(&self, sequences: usize, prompt: usize, elapsed: std::time::Duration) {
+        let kind = match (sequences, prompt) {
+            (0, _) => 0,
+            (_, 0) => 2,
+            _ => 1,
+        };
+        self.steps[kind].observe(elapsed.as_micros() as u64);
+        self.prompt.fetch_add(prompt as u64, Relaxed);
+        self.sequences.fetch_add(sequences as u64, Relaxed);
+    }
+}
+
+impl Engine {
+    pub(super) fn render(&self, t: &mut String) {
+        let prefill = self.prefill.load(Relaxed);
+        let decode = self.decode.load(Relaxed);
+        for (key, help, n) in [
+            (
+                "waiting_requests",
+                "Requests waiting inside the worker, excluding the ingress channel.",
+                self.waiting.load(Relaxed),
+            ),
+            (
+                "running_requests",
+                "Occupied inference slots.",
+                prefill + decode,
+            ),
+            (
+                "prefilling_requests",
+                "Occupied slots awaiting prefill completion.",
+                prefill,
+            ),
+            (
+                "decoding_requests",
+                "Occupied slots with at least one generated token.",
+                decode,
+            ),
+            (
+                "kv_capacity_tokens",
+                "Total attention pool capacity in tokens.",
+                self.capacity.load(Relaxed),
+            ),
+            (
+                "kv_free_tokens",
+                "Unallocated attention pool tokens, including future reservations.",
+                self.free.load(Relaxed),
+            ),
+            (
+                "kv_reserved_tokens",
+                "Unallocated tokens reserved for active requests.",
+                self.reserved.load(Relaxed),
+            ),
+            (
+                "device_allocated_bytes",
+                "Device bytes reported by the engine at startup.",
+                self.bytes.load(Relaxed),
+            ),
+            (
+                "kv_reserved_bytes",
+                "KV bytes reported at startup.",
+                self.kv.load(Relaxed),
+            ),
+            (
+                "index_reserved_bytes",
+                "Index bytes reported at startup.",
+                self.index.load(Relaxed),
+            ),
+        ] {
+            gauge(t, key, help, n);
+        }
+        counter(
+            t,
+            "prefill_tokens_total",
+            "Prompt rows processed including mixed steps.",
+            &self.prompt,
+        );
+        counter(
+            t,
+            "decode_sequences_total",
+            "Sequences participating in successful decode or mixed steps.",
+            &self.sequences,
+        );
+        counter(
+            t,
+            "prefix_evictions_total",
+            "Prefix evictions for KV capacity.",
+            &self.evictions,
+        );
+        self.queue.render(
+            t,
+            "queue_duration_seconds",
+            "Worker submission to slot admission for generation and prewarm.",
+        );
+        for (h, key) in self.steps.iter().zip([
+            "prefill_step_seconds",
+            "mixed_step_seconds",
+            "decode_step_seconds",
+        ]) {
+            h.render(
+                t,
+                key,
+                "Worker wall time per completed step, including host processing.",
+            );
+        }
+    }
+}

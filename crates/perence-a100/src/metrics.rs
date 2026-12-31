@@ -11,6 +11,8 @@ use std::{
     time::Instant,
 };
 
+mod engine;
+
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
 const OUTCOMES: [&str; 5] = ["success", "invalid", "unavailable", "error", "cancelled"];
 
@@ -111,6 +113,8 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 
 #[derive(Default)]
 pub(crate) struct Metrics {
+    pub(crate) engine: engine::Engine,
+    stalled: AtomicU64,
     outcomes: [[AtomicU64; OUTCOMES.len()]; OPERATIONS.len()],
     in_flight: AtomicU64,
     prompt: AtomicU64,
@@ -126,6 +130,10 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
+    pub(crate) fn stalled(&self) {
+        self.stalled.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn begin(self: &Arc<Self>, op: Operation) -> Request {
         self.in_flight.fetch_add(1, Relaxed);
         Request {
@@ -139,7 +147,7 @@ impl Metrics {
     }
 
     pub(crate) fn render(&self, ready: bool, slots: usize, capacity: usize, used: usize) -> String {
-        let mut text = String::with_capacity(12_288);
+        let mut text = String::with_capacity(22_528);
         let t = &mut text;
         gauge(
             t,
@@ -221,6 +229,13 @@ impl Metrics {
             "accepted_tokens_total",
             "Accepted speculative tokens in successful generations.",
             &self.accepted,
+        );
+        self.engine.render(t);
+        counter(
+            t,
+            "stalled_responses_total",
+            "Responses terminated because the reader buffer filled.",
+            &self.stalled,
         );
         self.duration.render(
             t,
@@ -307,5 +322,95 @@ impl Drop for Request {
     fn drop(&mut self) {
         self.metrics.outcomes[self.op as usize][self.result as usize].fetch_add(1, Relaxed);
         self.metrics.in_flight.fetch_sub(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn engine_snapshot_distinguishes_idle_slots_kv_and_step_kinds() {
+        let m = Metrics::default();
+        let elapsed = Duration::from_millis(27);
+        m.engine.capacity(16384, 8000, 2000, 1200);
+        m.engine.state(7, 2, 3, 11008, 4096);
+        m.engine.admitted(Duration::from_millis(300));
+        m.engine.step(0, 1024, elapsed);
+        m.engine.step(8, 992, elapsed);
+        m.engine.step(7, 0, elapsed);
+        m.engine.evicted();
+        let text = m.render(true, 16, 64, 1);
+        for item in [
+            "waiting_requests 7",
+            "running_requests 5",
+            "prefilling_requests 2",
+            "decoding_requests 3",
+            "kv_capacity_tokens 16384",
+            "kv_free_tokens 11008",
+            "kv_reserved_tokens 4096",
+            "device_allocated_bytes 8000",
+            "kv_reserved_bytes 2000",
+            "index_reserved_bytes 1200",
+            "queue_duration_seconds_sum 0.3",
+            "queue_duration_seconds_count 1",
+            "prefill_step_seconds_sum 0.027",
+            "mixed_step_seconds_count 1",
+            "decode_step_seconds_count 1",
+            "prefill_tokens_total 2016",
+            "decode_sequences_total 15",
+            "prefix_evictions_total 1",
+        ] {
+            assert!(
+                text.lines()
+                    .any(|s| s.strip_prefix("perence_") == Some(item)),
+                "{item}"
+            );
+        }
+        m.engine.state(0, 0, 0, 16384, 0);
+        let text = m.render(true, 16, 64, 0);
+        assert!(text.contains("perence_running_requests 0\n"));
+        assert!(text.contains("perence_kv_free_tokens 16384\n"));
+    }
+
+    #[test]
+    fn bucket_boundary_is_inclusive_and_cumulative_during_updates() {
+        let hist = Arc::new(Histogram::default());
+        hist.observe(100);
+        hist.observe(101);
+        hist.observe(121_000_000);
+        let mut text = String::new();
+        hist.render(&mut text, "h", "test");
+        assert!(text.contains("perence_h_bucket{le=\"0.0001\"} 1\n"));
+        assert!(text.contains("perence_h_bucket{le=\"0.00025\"} 2\n"));
+        assert!(text.contains("perence_h_bucket{le=\"+Inf\"} 3\n"));
+        let threads: Vec<_> = (0..4)
+            .map(|id| {
+                let h = hist.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10_000 {
+                        h.observe(i + id);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..50 {
+            text.clear();
+            hist.render(&mut text, "h", "test");
+            let counts: Vec<u64> = text
+                .lines()
+                .filter(|s| s.starts_with("perence_h_bucket") || s.starts_with("perence_h_count"))
+                .map(|s| s.rsplit_once(' ').unwrap().1.parse().unwrap())
+                .collect();
+            assert!(counts.is_sorted());
+            assert_eq!(counts[counts.len() - 1], counts[counts.len() - 2]);
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        text.clear();
+        hist.render(&mut text, "h", "test");
+        assert!(text.contains("perence_h_count 40003\n"));
     }
 }

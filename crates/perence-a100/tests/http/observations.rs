@@ -236,3 +236,20 @@ async fn cache_operations_have_separate_outcomes_and_no_generation_latency() {
     histogram(&text, "request_duration", 0);
     assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
 }
+
+#[tokio::test]
+async fn slow_consumer_terminates_once_and_is_observable() {
+    let (app, mut rx) = server();
+    let (job, reply) = submit(&app, &mut rx, chat(json!({"stream":true}), &[])).await;
+    job.response.send(Event::Cached(0)).unwrap();
+    let response = reply.await.unwrap();
+    for _ in 0..1024 {
+        job.response.send(Event::Token(45)).unwrap();
+    }
+    assert!(job.response.send(Event::Token(45)).is_err());
+    assert!(job.response.send(Event::Token(45)).is_err());
+    assert!(body(response).await.contains("response reader fell behind"));
+    let text = scrape(&app).await;
+    assert_eq!(value(&text, "perence_stalled_responses_total"), 1.);
+    assert_eq!(count(&text, "chat", "error"), 1.);
+}

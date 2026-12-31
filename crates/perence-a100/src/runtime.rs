@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::{
     cache::{LIMIT, PAGE},
     device::Device,
-    http::serve_with_limits,
+    http::serve_observed,
     serve::{Config, Worker},
     weights::{Format, hf},
 };
@@ -191,13 +191,14 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         list_len,
         graphs
     );
-    let mut server = tokio::spawn(serve_with_limits(
+    let mut server = tokio::spawn(serve_observed(
         listener,
         tok,
         tx,
         cfg.capacity,
         cfg.slots,
         format,
+        worker.metrics.clone(),
     ));
     tokio::select! {
         r=worker.run(rx)=>r?,
