@@ -17,6 +17,7 @@ pub(crate) struct Engine {
     prompt: AtomicU64,
     sequences: AtomicU64,
     evictions: AtomicU64,
+    deferrals: AtomicU64,
     queue: Histogram,
     first_dispatch: Histogram,
     resume: Histogram,
@@ -58,6 +59,10 @@ impl Engine {
             &self.resume
         };
         hist.observe(wait.as_micros() as u64);
+    }
+
+    pub(crate) fn deferred(&self) {
+        self.deferrals.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn evicted(&self) {
@@ -151,6 +156,12 @@ impl Engine {
             "prefix_evictions_total",
             "Prefix evictions for KV capacity.",
             &self.evictions,
+        );
+        counter(
+            t,
+            "prefill_deferrals_total",
+            "Decode steps explicitly prioritized over eligible prefill requests.",
+            &self.deferrals,
         );
         self.queue.render(
             t,

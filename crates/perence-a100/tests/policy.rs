@@ -328,3 +328,65 @@ fn long_snapshot_does_not_split_the_last_recurrent_tile_on_reuse() {
     assert_eq!(hopper_intermediate(0, 234, 9435), Some(9344));
     assert_eq!(hopper_intermediate(8000, 8392, 9435), Some(8384));
 }
+
+#[test]
+fn h20_packs_complete_prompts_in_space_left_by_verification() {
+    use perence_a100::policy::PrefillSchedule::{self, H20, Legacy};
+
+    for sms in [0, 78, 108, 132] {
+        for fp8 in [false, true] {
+            let expected = if fp8 && sms == 78 { H20 } else { Legacy };
+            assert_eq!(PrefillSchedule::select(true, fp8, sms, None), expected);
+            assert_eq!(PrefillSchedule::select(false, fp8, sms, None), Legacy);
+            assert_eq!(PrefillSchedule::select(true, fp8, sms, Some(1024)), Legacy);
+        }
+    }
+    for verifying in [0, 4, 64, 128, 256, 512] {
+        assert_eq!(H20.window(8192 - verifying, verifying), 2048);
+        assert_eq!(H20.window(48, verifying), 48);
+        assert_eq!(H20.window(0, verifying), 0);
+        assert_eq!(Legacy.window(8192 - verifying, verifying), 1024 - verifying);
+    }
+    assert_eq!(H20.piece(0, 1024, 1024, None, 1024), Some(1024));
+    assert_eq!(Legacy.piece(0, 1024, 1024, None, 1024), None);
+    assert_eq!(H20.piece(0, 1024, 1023, None, 1024), None);
+    assert_eq!(H20.piece(0, 1024, 1024, None, 1025), None);
+    assert_eq!(H20.piece(512, 1500, 800, Some(1280), 1024), Some(1280));
+    assert_eq!(H20.piece(1024, 2050, 128, None, 0), Some(1152));
+    assert_eq!(H20.piece(0, 8192, 4096, None, 0), Some(4096));
+    assert_eq!(H20.piece(1024, 1024, 48, None, 0), Some(1024));
+}
+
+#[test]
+fn h20_finishes_recent_prompt_tails_without_starving_old_requests() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    let first = H20.priority(20, 0, 1024, 1024);
+    let finish = H20.priority(21, 1008, 1024, 1024);
+    assert!(finish < first);
+    assert!(H20.priority(15, 0, 8192, 1024) < finish);
+    assert!(H20.priority(21, 256, 2048, 1024) > first);
+    assert!(H20.priority(21, 4096, 4112, 1024) > first);
+    assert!(Legacy.priority(20, 0, 1024, 1024) < Legacy.priority(21, 1008, 1024, 1024));
+    assert_eq!(H20.priority(0, 999, 1024, 1024).0, 0);
+    assert_eq!(H20.priority(usize::MAX, 0, 2048, 1024).0, usize::MAX);
+}
+
+#[test]
+fn h20_decode_head_start_is_bounded_by_both_steps_and_wall_time() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    let ms = Duration::from_millis;
+    assert!(H20.defer(16, 1, 0, ms(0)));
+    assert!(H20.defer(32, 10, 5, ms(100)));
+    assert!(!H20.defer(15, 1, 0, ms(1)));
+    assert!(!H20.defer(32, 0, 0, ms(20)));
+    assert!(!H20.defer(32, 24, 0, ms(1)));
+    assert!(!H20.defer(32, 1, 24, ms(80)));
+    assert!(!H20.defer(32, 1, 1, ms(400)));
+    assert!(!Legacy.defer(32, 1, 0, ms(1)));
+    assert!(H20.can_wait(0, 1024, false));
+    assert!(!H20.can_wait(0, 128, false));
+    assert!(!H20.can_wait(0, 2049, false));
+    assert!(!H20.can_wait(0, 1024, true));
+    assert!(!H20.can_wait(16, 1024, false));
+    assert!(!Legacy.can_wait(0, 1024, false));
+}

@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -47,6 +47,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut worker_timeout_ms = 120_000;
     let mut drain_timeout_ms = 30_000;
     let mut chunk = 8192;
+    let mut automatic_schedule = true;
     let mut shortlist = QWEN4_WIDE_SHORTLIST_MAX_TOKENS;
     let mut graphs = true;
     let official = directory || format.official(&input)?;
@@ -82,6 +83,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--prefixes" => cfg.prefixes = value()?.parse()?,
             "--capacity" => cfg.capacity = value()?.parse()?,
             "--chunk" => chunk = value()?.parse()?,
+            "--legacy-scheduler" => automatic_schedule = false,
             "--active-chunk" => cfg.active_chunk = Some(value()?.parse()?),
             "--draft" => cfg.steps = Some(value()?.parse()?),
             "--shortlist" => shortlist = value()?.parse()?,
@@ -181,6 +183,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let index_reserved = dev.index_reserved;
     let list_len = list.len();
     let mut worker = Worker::new(dev, tok.clone(), vocab, list, cfg);
+    let schedule = worker.configure_schedule(automatic_schedule);
     if let Some(v) = &mut vault {
         let t = Instant::now();
         let count = worker.restore(v)?;
@@ -190,7 +193,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         );
     }
     eprintln!(
-        "ready_s={:.6} device_bytes={} kv_reserved_bytes={} index_reserved_bytes={} bind={} slots={} capacity={} chunk={} active_chunk={} draft={} shortlist={} graphs={} local_cpus={local_cpus} format={format:?} kv={cache:?}",
+        "ready_s={:.6} device_bytes={} kv_reserved_bytes={} index_reserved_bytes={} bind={} slots={} capacity={} chunk={} active_chunk={} draft={} shortlist={} graphs={} local_cpus={local_cpus} format={format:?} kv={cache:?} scheduler={schedule:?}",
         start.elapsed().as_secs_f64(),
         bytes,
         kv_reserved,

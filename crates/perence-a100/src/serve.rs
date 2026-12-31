@@ -15,7 +15,7 @@ use crate::{
     cache::PAGE,
     device::{Device, Output, Prompt},
     http::{Action, Event, Job},
-    policy::{Prefixes, active_budget, intermediate, next_piece},
+    policy::{PrefillSchedule, Prefixes, active_budget, intermediate},
 };
 
 #[derive(Clone, Copy)]
@@ -55,6 +55,7 @@ pub struct Worker {
     idle: BinaryHeap<Reverse<usize>>,
     cache: Prefixes,
     clock: usize,
+    schedule: PrefillSchedule,
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
@@ -84,8 +85,20 @@ impl Worker {
             active: Vec::new(),
             waiting: VecDeque::new(),
             clock: 0,
+            schedule: PrefillSchedule::Legacy,
             cfg,
         }
+    }
+
+    pub(crate) fn configure_schedule(&mut self, automatic: bool) -> PrefillSchedule {
+        // Device initialization has already validated the full GPU name.
+        self.schedule = PrefillSchedule::select(
+            automatic,
+            self.cfg.format == crate::weights::Format::Fp8,
+            crate::device::device_sms(),
+            self.cfg.active_chunk,
+        );
+        self.schedule
     }
 
     fn observe_state(&self) {
@@ -298,7 +311,7 @@ impl Worker {
             && self.cfg.format == crate::weights::Format::Fp8
             && self.cfg.active_chunk.is_none();
         let budget = if hopper {
-            crate::policy::hopper_window(space, self.dev.chunk - space)
+            self.schedule.window(space, self.dev.chunk - space)
         } else if active {
             let shortest = pending
                 .iter()
@@ -310,12 +323,8 @@ impl Worker {
             space
         };
         pending.sort_by_key(|(_, s)| {
-            s.due
-                .saturating_add(if s.prompt - self.dev.position(s.slot) > budget {
-                    2
-                } else {
-                    0
-                })
+            self.schedule
+                .priority(s.due, self.dev.position(s.slot), s.prompt, budget)
         });
         for (index, s) in pending {
             let start = self.dev.position(s.slot);
@@ -325,7 +334,7 @@ impl Worker {
             } else {
                 room
             };
-            let Some(end) = next_piece(
+            let Some(end) = self.schedule.piece(
                 start,
                 s.prompt,
                 limit,
@@ -527,6 +536,39 @@ impl Worker {
         Ok(snap)
     }
 
+    fn defer_prefill(&self, decoding: usize, at: Instant) -> bool {
+        if self.schedule == PrefillSchedule::Legacy || decoding == self.active.len() {
+            return false;
+        }
+        let mut due = self.clock;
+        let mut oldest = at;
+        let mut pending = 0;
+        for s in self
+            .active
+            .iter()
+            .filter(|s| !s.decoding() && !s.done && !s.cancelled())
+        {
+            if s.job.action != Action::Generate
+                || !self.schedule.can_wait(
+                    self.dev.position(s.slot),
+                    s.prompt,
+                    s.job.visual.is_some(),
+                )
+            {
+                return false;
+            }
+            pending += 1;
+            due = due.min(s.due);
+            oldest = oldest.min(s.runnable_at);
+        }
+        self.schedule.defer(
+            decoding,
+            pending,
+            self.clock - due,
+            at.duration_since(oldest),
+        )
+    }
+
     fn decode(&mut self) -> Result<bool> {
         let group: Vec<_> = self
             .active
@@ -595,7 +637,11 @@ impl Worker {
         let mut propose_us = 0;
         let mut mask_us = 0;
         let deferred_rows;
-        let work = if steps > 0 {
+        let deferred = steps > 0 && self.defer_prefill(batch, at);
+        let work = if deferred {
+            self.metrics.engine.deferred();
+            Work::default()
+        } else if steps > 0 {
             self.prompts(self.dev.chunk - batch * (steps + 1), true, true)
         } else {
             Work::default()
@@ -703,7 +749,9 @@ impl Worker {
                 })
             );
         }
-        Ok(prompt.count > 0)
+        // A deliberate decode-only step must not trigger a second prefill
+        // in run(). Non-speculative and ineligible requests keep that path.
+        Ok(deferred || prompt.count > 0)
     }
 
     pub(crate) fn restore(&mut self, v: &mut crate::resume::Vault) -> Result<usize> {

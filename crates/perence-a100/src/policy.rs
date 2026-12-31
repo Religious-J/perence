@@ -260,6 +260,81 @@ pub fn hopper_budget(available: usize, start: usize, prompt: usize) -> usize {
     available.min(limit)
 }
 
+/// The H20 pack limit applies to *remaining* space, after reserving the
+/// verifier rows. The legacy scheduler counts verifier rows against 1024.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillSchedule {
+    Legacy,
+    H20,
+}
+
+impl PrefillSchedule {
+    pub fn select(automatic: bool, fp8: bool, sms: i32, fixed: Option<usize>) -> Self {
+        if automatic && fp8 && sms == 78 && fixed.is_none() {
+            Self::H20
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub fn window(self, available: usize, verifying: usize) -> usize {
+        match self {
+            Self::H20 => available.min(2048),
+            Self::Legacy => hopper_window(available, verifying),
+        }
+    }
+
+    pub fn piece(
+        self,
+        start: usize,
+        end: usize,
+        budget: usize,
+        cut: Option<usize>,
+        packed: usize,
+    ) -> Option<usize> {
+        let limit = if self == Self::H20 { 2048 } else { 1024 };
+        let next = prefill_end(start, end, budget, cut);
+        (packed == 0
+            || ((next == end || Some(next) == cut) && packed.saturating_add(next - start) <= limit))
+            .then_some(next)
+    }
+
+    pub fn priority(self, due: usize, start: usize, end: usize, budget: usize) -> (usize, bool) {
+        let left = end - start;
+        // A two-tick advantage closes a small fragment that would otherwise
+        // sit behind every fresh prompt. Older work still wins over new tails.
+        let finish = self == Self::H20 && start > 0 && end <= 2048 && left <= budget.min(1024);
+        let due = if finish {
+            due.saturating_sub(2)
+        } else if left > budget {
+            due.saturating_add(2)
+        } else {
+            due
+        };
+        (due, !finish)
+    }
+
+    pub fn can_wait(self, start: usize, end: usize, visual: bool) -> bool {
+        self == Self::H20 && !visual && start == 0 && (257..=2048).contains(&end)
+    }
+
+    /// Defer a small burst by one decode step. A full pack, an old request,
+    /// or a slow GPU ends the deferral even under continuous arrivals.
+    pub fn defer(
+        self,
+        decoding: usize,
+        pending: usize,
+        ticks: usize,
+        age: std::time::Duration,
+    ) -> bool {
+        self == Self::H20
+            && decoding >= 16
+            && (1..24).contains(&pending)
+            && ticks < 24
+            && age < std::time::Duration::from_millis(400)
+    }
+}
+
 pub fn next_piece(
     start: usize,
     end: usize,
@@ -267,10 +342,7 @@ pub fn next_piece(
     cut: Option<usize>,
     packed: usize,
 ) -> Option<usize> {
-    let next = prefill_end(start, end, budget, cut);
-    (packed == 0
-        || ((next == end || Some(next) == cut) && packed.saturating_add(next - start) <= 1024))
-        .then_some(next)
+    PrefillSchedule::Legacy.piece(start, end, budget, cut, packed)
 }
 
 pub fn prefill_end(start: usize, end: usize, chunk: usize, cut: Option<usize>) -> usize {

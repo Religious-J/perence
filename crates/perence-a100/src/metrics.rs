@@ -420,6 +420,7 @@ mod tests {
         m.engine.step(8, 992, elapsed);
         m.engine.step(7, 0, elapsed);
         m.engine.evicted();
+        m.engine.deferred();
         let text = m.render(true, 16, 64, 1, 80, Duration::from_secs(120));
         for item in [
             "waiting_requests 7",
@@ -444,6 +445,7 @@ mod tests {
             "prefill_tokens_total 2016",
             "decode_sequences_total 15",
             "prefix_evictions_total 1",
+            "prefill_deferrals_total 1",
         ] {
             assert!(
                 text.lines()
