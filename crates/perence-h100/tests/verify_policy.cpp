@@ -10,6 +10,15 @@ int main() {
             auto row=hopper::H20Verify::select(flag,sms,official,v,true);
             bool per_row=sms==78 && !official && (!flag || flag[0]=='1');
             if(row.row!=per_row || row.enabled!=want || row.split!=cfg.split) return 5;
+            for(bool graphs:{false,true})for(bool spec:{false,true}) {
+                bool mapped=graphs && (per_row || want || (!spec && official));
+                if(row.map_exchange(graphs,spec,official)!=mapped) return 10;
+            }
+            for(int count:{1,2,3,4,5,8}) {
+                if(row.commit_prefix(1,count,0,true)!=((want || per_row) && count>=2 && count<=4) ||
+                   row.commit_prefix(2,count,0,true) || row.commit_prefix(1,count,1,true) ||
+                   row.commit_prefix(1,count,0,false))return 11;
+            }
             if(per_row && row.pack_prompt(1,1024,0,0,false)) return 6;
             for(int k:{1,2,3,4,5,8,32,256}) for(bool inject:{true,false})
                 if(row.row_links(k,inject)!=(per_row && inject && k==4))return 7;

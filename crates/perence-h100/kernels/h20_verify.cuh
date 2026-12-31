@@ -10,6 +10,12 @@ inline constexpr unsigned commit_key(int len,int count) {
 
 struct H20Verify {
     bool enabled=false,split=false,row=false;
+    bool map_exchange(bool graphs,bool draft,bool bf_head) const {
+        return graphs && (enabled || row || (!draft && bf_head));
+    }
+    bool commit_prefix(int batch,int len,int tail,bool verify) const {
+        return (enabled || row) && verify && batch==1 && !tail && len>=2 && len<=4;
+    }
     bool row_links(int rows,bool injection) const {
         return row && rows==4 && injection;
     }

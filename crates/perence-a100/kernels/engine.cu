@@ -275,9 +275,6 @@ struct Engine:Device {
         embedding=bf(prefix+"embed_tokens.weight",size_t(vocab)*2048);
         final_mix=hyper(prefix+"hyper_connection_mixer.",false);
         head=matrix("lm_head.weight",vocab,2048);
-#ifdef PERENCE_HOPPER
-        if(head.bf16 && use_graphs && !use_draft) exchange.setup(stream);
-#endif
         prefix+="layers.1.ple.";
         key=bf(prefix+"key_proj.weight",8192*2048);
         value=bf(prefix+"value_proj.weight",2048*2048);
@@ -330,10 +327,9 @@ struct Engine:Device {
         h20=hopper::H20Verify::select(std::getenv("PERENCE_H20_VERIFY"),sms,
                                      head.bf16 && layers[0].gu.block128,version,
                                      !head.bf16 && !layers[0].gu.block128 && !layers[0].qkv.bf16);
-        if(drafting) {
-            draft.h20_compact=h20.enabled;
-            if(h20.enabled && use_graphs) exchange.setup(stream,true);
-        }
+        if(drafting) draft.h20_compact=h20.enabled;
+        if(h20.map_exchange(use_graphs,drafting,head.bf16!=nullptr))
+            exchange.setup(stream,drafting);
         const char *out_flag=std::getenv("PERENCE_DFLASH_OUT");
         verify_output=!out_flag || std::strcmp(out_flag,"0")!=0;
         const char *schedule=std::getenv("PERENCE_MOE_SCHEDULE");
@@ -776,7 +772,11 @@ struct Engine:Device {
             int count=std::max(outputs,1);
             mix(final_mix,count,y+(n-count)*2048,n-count);
         }
+        int *pick=tokens;
 #ifdef PERENCE_HOPPER
+        // The sparse BF16 and native FP8 heads must use the same result
+        // buffer as the input staging decision. Cached readouts never map.
+        pick=exchange.output(tokens,m,tail,outputs,mode,batch);
         // Only the verifier's greedy readout can discard the full logits.
         // The last mix packed all outputs into bf_input at offset 256*m.
         if(head.bf16 && verify && (mode&3)==1 && batch==1 && !tail && !pack.count &&
@@ -784,20 +784,19 @@ struct Engine:Device {
             if(h20.enabled && m==4)
                 hopper::verify_head4<<<vocab/8,128,0,stream>>>(bf_input+256*m,head.bf16,logits,vocab);
             else hc80::run<2048,8>(stream,bf_input+256*m,head.bf16,logits,m,vocab);
-            int *pick=exchange.use(m,tail,outputs,mode,batch)?exchange.mapped->tokens:tokens;
             greedy_bf16_rows(stream,logits,partial,choice,pick,m);
             return true;
         }
 #endif
-        if(outputs) readout(x,outputs,mode,m==1 && !tail && !pack.count);
+        if(outputs) readout(x,outputs,mode,m==1 && !tail && !pack.count,pick);
         return true;
     }
 
-    void readout(const float *values,int outputs,int mode,bool packed=false) {
+    void readout(const float *values,int outputs,int mode,bool packed,int *pick) {
 #ifndef PERENCE_HOPPER
         if((mode&3)==1 && outputs>8) {
             check(q4::quantize(stream,values,xq,xs,outputs,2048));
-            check(a100_greedy_q(stream,xq,xs,head.w,head.scale,logits,tokens,outputs));
+            check(a100_greedy_q(stream,xq,xs,head.w,head.scale,logits,pick,outputs));
             return;
         }
 #endif
@@ -806,7 +805,6 @@ struct Engine:Device {
         if(packed && outputs==1 && head.bf16) {
             hc80::run<2048,8>(stream,bf_input+256,head.bf16,logits,1,vocab);
             if((mode&3)==1) {
-                int *pick=exchange.use(1,0,outputs,mode)?exchange.mapped->tokens:tokens;
                 constexpr int tiles=(vocab+1023)/1024;
                 max_word_bf16<1><<<tiles,256,0,stream>>>(reinterpret_cast<float4*>(logits),partial,choice);
                 max_word<<<1,256,0,stream>>>(partial,choice,tiles,nullptr,pick);
@@ -817,7 +815,7 @@ struct Engine:Device {
         linear(values,head,logits,outputs);
         if((mode&3)==1) {
             max_word<<<dim3(128,outputs),256,0,stream>>>(logits,nullptr,vocab,partial,choice);
-            max_word<<<dim3(1,outputs),256,0,stream>>>(partial,choice,128,nullptr,tokens);
+            max_word<<<dim3(1,outputs),256,0,stream>>>(partial,choice,128,nullptr,pick);
         }
     }
 
@@ -850,7 +848,7 @@ struct Engine:Device {
                 throw std::runtime_error("invalid prefix cache request");
             if(mode&32) {
                 if(len!=1 || outputs!=1 || (mode&28)) throw std::runtime_error("invalid prefix readout");
-                readout(hidden+input[0].slot*2048,1,mode);
+                readout(hidden+input[0].slot*2048,1,mode,false,tokens);
                 return complete(result,outputs,mode);
             }
         }
@@ -880,7 +878,7 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         // A tail can change arrange()'s scratch offsets. Never capture it
         // in a graph keyed only by verification and accepted lengths.
-        prefix_commit=h20.enabled && (mode&8) && batch==1 && !tail && len<=4;
+        prefix_commit=h20.commit_prefix(batch,len,tail,mode&8);
         window=(h20.enabled || h20.row) && !arena.scales() && (len==1 || ((mode&8) && verify_output))
             && sparse80::verify_window(batch,len,tail,max_pos);
 #endif
