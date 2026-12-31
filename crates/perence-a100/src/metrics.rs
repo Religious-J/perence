@@ -413,6 +413,9 @@ mod tests {
         m.engine.capacity(16384, 8000, 2000, 1200);
         m.engine.state(7, 2, 3, 11008, 4096);
         m.engine.admitted(Duration::from_millis(300));
+        m.engine.dispatch(true, Duration::from_millis(413));
+        m.engine.dispatch(false, Duration::from_millis(2750));
+        m.engine.dispatch(false, Duration::from_millis(150));
         m.engine.step(0, 1024, elapsed);
         m.engine.step(8, 992, elapsed);
         m.engine.step(7, 0, elapsed);
@@ -431,6 +434,10 @@ mod tests {
             "index_reserved_bytes 1200",
             "queue_duration_seconds_sum 0.3",
             "queue_duration_seconds_count 1",
+            "prefill_wait_seconds_count 1",
+            "prefill_wait_seconds_sum 0.413",
+            "prefill_resume_wait_seconds_count 2",
+            "prefill_resume_wait_seconds_sum 2.9",
             "prefill_step_seconds_sum 0.027",
             "mixed_step_seconds_count 1",
             "decode_step_seconds_count 1",

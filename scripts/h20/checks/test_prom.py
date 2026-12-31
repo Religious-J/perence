@@ -48,9 +48,9 @@ perence_test_seconds_sum 1
 
     def test_trace_consistency(self):
         records = [
-            {"prefill": 9, "elapsed_us": 20},
-            {"mixed_rows": 2, "batch": 2, "elapsed_us": 30},
-            {"mixed_rows": 0, "batch": 3, "elapsed_us": 15},
+            {"prefill": 9, "elapsed_us": 20, "segments": [[0, 4], [0, 5]]},
+            {"mixed_rows": 2, "batch": 2, "elapsed_us": 30, "segments": [[4, 6]]},
+            {"mixed_rows": 0, "batch": 3, "elapsed_us": 15, "segments": []},
         ]
         self.assertEqual(
             ap.expected_steps(records),
@@ -60,5 +60,7 @@ perence_test_seconds_sum 1
                 "decode_step_seconds_count": 1,
                 "decode_sequences_total": 5,
                 "prefill_tokens_total": 11,
+                "prefill_wait_seconds_count": 2,
+                "prefill_resume_wait_seconds_count": 1,
             },
         )

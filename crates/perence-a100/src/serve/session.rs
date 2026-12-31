@@ -24,6 +24,7 @@ pub(super) struct Session {
     pub cuts: Vec<usize>,
     pub expiry: Option<Instant>,
     pub due: usize,
+    pub runnable_at: Instant,
     pub shortlist: bool,
     pub rng: TokenSampler,
     pub accepted: usize,
@@ -37,6 +38,7 @@ pub(super) struct Session {
 
 impl Session {
     pub fn new(job: Job, slot: usize, tok: &Qwen4Tokenizer, list: &[i32]) -> Result<Self> {
+        let runnable_at = Instant::now();
         let prompt = job.tokens.len();
         let positions = if job.images.is_empty() {
             Vec::new()
@@ -70,6 +72,7 @@ impl Session {
             cached: 0,
             cuts: Vec::new(),
             due: 0,
+            runnable_at,
             accepted: 0,
             lookahead: Default::default(),
             drafted: 0,

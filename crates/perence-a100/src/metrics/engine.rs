@@ -18,6 +18,8 @@ pub(crate) struct Engine {
     sequences: AtomicU64,
     evictions: AtomicU64,
     queue: Histogram,
+    first_dispatch: Histogram,
+    resume: Histogram,
     steps: [Histogram; 3],
 }
 
@@ -47,6 +49,15 @@ impl Engine {
 
     pub(crate) fn admitted(&self, wait: std::time::Duration) {
         self.queue.observe(wait.as_micros() as u64);
+    }
+
+    pub(crate) fn dispatch(&self, first: bool, wait: std::time::Duration) {
+        let hist = if first {
+            &self.first_dispatch
+        } else {
+            &self.resume
+        };
+        hist.observe(wait.as_micros() as u64);
     }
 
     pub(crate) fn evicted(&self) {
@@ -145,6 +156,16 @@ impl Engine {
             t,
             "queue_duration_seconds",
             "Worker submission to slot admission for generation and prewarm.",
+        );
+        self.first_dispatch.render(
+            t,
+            "prefill_wait_seconds",
+            "Slot admission to first prefill dispatch, including prefix replays.",
+        );
+        self.resume.render(
+            t,
+            "prefill_resume_wait_seconds",
+            "Time from a partial prefill completing to scheduling its next fragment.",
         );
         for (h, key) in self.steps.iter().zip([
             "prefill_step_seconds",

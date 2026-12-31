@@ -73,12 +73,17 @@ def expected_steps(trace):
         "decode_step_seconds_count": 0,
         "decode_sequences_total": 0,
         "prefill_tokens_total": 0,
+        "prefill_wait_seconds_count": 0,
+        "prefill_resume_wait_seconds_count": 0,
     }
     for t in trace:
         p = t.get("prefill", t.get("mixed_rows", 0))
         key = "prefill" if "prefill" in t else "mixed" if p else "decode"
         result[key + "_step_seconds_count"] += 1
         result["prefill_tokens_total"] += p
+        for start, _ in t["segments"]:
+            key = "prefill_wait" if not start else "prefill_resume_wait"
+            result[key + "_seconds_count"] += 1
         result["decode_sequences_total"] += t.get("batch", 0)
     return result
 
@@ -98,6 +103,7 @@ def audit(folder):
         "cached_tokens_total": 0,
         "generation_tokens_total": total,
         "queue_duration_seconds_count": n,
+        "prefill_wait_seconds_count": n,
         "time_to_first_token_seconds_count": n,
         "inter_token_seconds_count": total - n,
         "request_duration_seconds_count": n,
@@ -113,7 +119,9 @@ def audit(folder):
     )
     filename = folder / "trace.json"
     if filename.exists():
-        expect.update(expected_steps(json.loads(filename.read_text())))
+        steps = expected_steps(json.loads(filename.read_text()))
+        check(steps["prefill_wait_seconds_count"] == n, "missing first prefill")
+        expect.update(steps)
     for k, v in expect.items():
         check(delta(k) == v, f"{folder.name} {k} {delta(k)} expected {v}")
     for op in OPERATIONS:
@@ -139,6 +147,9 @@ def audit(folder):
         "series": len(after),
         "tokens": total,
         "queued_ms": 1000 * delta("queue_duration_seconds_sum") / n,
+        "dispatch_ms": 1000 * delta("prefill_wait_seconds_sum") / n,
+        "resumes": delta("prefill_resume_wait_seconds_count"),
+        "resume_ms_per_request": 1000 * delta("prefill_resume_wait_seconds_sum") / n,
         "first_ms": 1000 * delta("time_to_first_token_seconds_sum") / n,
         "prefill_ms": 1000 * delta("prefill_step_seconds_sum"),
         "mixed_ms": 1000 * delta("mixed_step_seconds_sum"),

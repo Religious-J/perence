@@ -367,6 +367,16 @@ impl Worker {
         work
     }
 
+    fn observe_dispatch(&self, work: &Work, at: Instant) {
+        for p in &work.pieces {
+            let s = &self.active[p.index];
+            self.metrics.engine.dispatch(
+                p.start == s.cached,
+                at.saturating_duration_since(s.runnable_at),
+            );
+        }
+    }
+
     fn append_prompts(
         &mut self,
         work: &Work,
@@ -428,6 +438,7 @@ impl Worker {
         let s = &self.active[first.index];
         let at = Instant::now();
         let out = work.output.unwrap();
+        self.observe_dispatch(&work, at);
         if first.start == 0 {
             for frames in crate::resize::batches(
                 &s.job.images,
@@ -492,6 +503,9 @@ impl Worker {
         let snap = save && self.snapshot(i, end)?;
         let s = &mut self.active[i];
         s.due = self.clock + 1;
+        if end < s.prompt {
+            s.runnable_at = Instant::now();
+        }
         if end == s.prompt && !s.job.images.is_empty() {
             self.dev.clear_images()?;
             s.job.clear_images();
@@ -587,6 +601,7 @@ impl Worker {
             Work::default()
         };
         let prompt = work.prompt;
+        self.observe_dispatch(&work, at);
         if let Some(o) = work.output {
             out = out.max(o);
         }
