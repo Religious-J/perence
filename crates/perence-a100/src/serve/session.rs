@@ -14,6 +14,7 @@ use crate::{
     device::{Device, Output},
     http::{Action, Event, Job},
     policy::{Proposal, decide, vision_positions},
+    rules::ranked_repetition,
 };
 
 pub(super) struct Session {
@@ -121,7 +122,11 @@ impl Session {
         if self.job.action == Action::Prewarm {
             Output::None
         } else if penalties_active(&self.job.sampling, &[1]) {
-            Output::Logits
+            if ranked_repetition(&self.job.sampling).is_some() {
+                Output::Ranked
+            } else {
+                Output::Logits
+            }
         } else if self.greedy() && self.job.grammar.is_none() {
             Output::Greedy
         } else if self.greedy() || (1..=32).contains(&self.job.sampling.top_k) {
@@ -143,16 +148,16 @@ impl Session {
         } else {
             1.0 / self.job.sampling.temperature
         };
+        let drafts = &dev.proposals.tokens[b * steps..(b + 1) * steps];
         if let Some(g) = &self.job.grammar {
-            dev.rules.schedule(
-                scale,
-                g,
-                &dev.proposals.tokens[b * steps..(b + 1) * steps],
-                vocab,
-                [IM_END_ID, ENDOFTEXT_ID],
-            );
+            dev.rules
+                .schedule(scale, g, drafts, vocab, [IM_END_ID, ENDOFTEXT_ID]);
         } else {
             dev.rules.unmasked(scale, steps + 1);
+        }
+        if let Some(penalty) = ranked_repetition(&self.job.sampling) {
+            dev.rules
+                .repetition(penalty, &self.job.tokens[self.prompt..], drafts);
         }
     }
 
