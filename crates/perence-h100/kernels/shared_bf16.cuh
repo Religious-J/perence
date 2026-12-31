@@ -241,7 +241,9 @@ __device__ __forceinline__ void plan_warp(int id,int lane,int *sorted,int4 *tile
     unsigned four=__ballot_sync(0xffffffff,leader && count==4);
     int slot=__popc(one&before);
     int base=(slot+__popc(two&before))+(__popc(three&before)+__popc(four&before));
-    if(leader)tiles[1+slot]=make_int4(id,base,count,0);
+    // Keep the full rank mask for Gate/Up. Down still needs sorted[]
+    // to scatter into the original Top-8 slots.
+    if(leader)tiles[1+slot]=make_int4(id,base,count,int(peers));
     if(!lane)tiles[0]=make_int4(__popc(one),0,0,0);
     sorted[base+__popc(peers&((1u<<lane)-1))]=lane;
 }

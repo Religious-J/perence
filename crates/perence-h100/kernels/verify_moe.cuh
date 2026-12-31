@@ -6,7 +6,10 @@ namespace verify4 {
 
 constexpr int groups=4*routes;
 constexpr int panel=(64+8)*128;
-constexpr int stages=4;
+// Dispatch adjacent channel tiles of the same expert together. This
+// changes only CTA assignment, never the order of experts or dot products.
+constexpr int gate_run=2,down_run=8;
+constexpr int stages=6;
 constexpr int gate_bytes=stages*panel;
 constexpr int down_bytes=2*8192+4*1024;
 static_assert(hidden==2048 && width==512 && groups==32);
@@ -16,11 +19,19 @@ __global__ __launch_bounds__(128) void gate_up(Panel p,Workspace w) {
     // independent BF16 CTAs need the shared activation from that router.
     asm volatile("griddepcontrol.wait;" ::: "memory");
     cudaTriggerProgrammaticLaunchCompletion();
-    int group=blockIdx.x,column=blockIdx.y;
+    int group=blockIdx.x/gate_run,column=blockIdx.y*gate_run+blockIdx.x%gate_run;
     if(group>=w.tiles[0].x) return;
     int4 tile=w.tiles[group+1];
     int warp=threadIdx.x/32,lane=threadIdx.x%32,token=lane%4;
-    auto source=[&](int t) { return w.sorted[tile.y+min(t,tile.z-1)]/routes; };
+    // The nth set bit gives the nth original rank. This avoids waiting
+    // for a second global read before issuing the activation copies.
+    auto source=[&](int t) {
+        unsigned mask=unsigned(tile.w);
+        int rank=min(t,tile.z-1);
+        unsigned a=mask&(mask-1),b=a&(a-1),c=b&(b-1);
+        unsigned bits=rank<2?(rank?a:mask):(rank==2?b:c);
+        return (__ffs(bits)-1)/routes;
+    };
     int offset=tile.x*(2*width)+column*16;
     auto weights=p.gu+offset*hidden;
     auto input=routed_input(w)+source(threadIdx.x/16)*hidden;
@@ -48,25 +59,44 @@ __global__ __launch_bounds__(128) void gate_up(Panel p,Workspace w) {
             copy16(at+8192+swizzle(row,segment),input+k,row/2<tile.z);
         }
     };
+    // Six panels form a ring. Two feed the tensor cores, two are in
+    // flight, and two slots are available for the next copies. Wait for
+    // both WGMMA groups before recycling either of their slots.
     #pragma unroll
-    for(int i=0;i<stages-1;i++) {
+    for(int i=0;i<4;i++) {
         fetch(i);
         asm volatile("cp.async.commit_group;" ::: "memory");
     }
     float sum=0.f;
     #pragma unroll
-    for(int i=0;i<8;i++) {
-        asm volatile("cp.async.wait_group %0;" :: "n"(stages-2) : "memory");
+    for(int step=0;step<8;step+=2) {
+        asm volatile("cp.async.wait_group 2;" ::: "memory");
         __syncthreads();
-        if(i+stages-1<8) fetch(i+stages-1);
-        asm volatile("cp.async.commit_group;" ::: "memory");
-        unsigned at=base+i%stages*panel;
-        float d[4]={};
-        multiply_tile(d,at,at+8192);
-        // Only the diagonal pairs matching K blocks. Accumulate all 16
-        // dots in checkpoint order, with the original per-block scales.
-        sum=fmaf(d[0],__shfl_sync(0xffffffff,even,4*i+token),sum);
-        sum=fmaf(d[3],__shfl_sync(0xffffffff,odd,4*i+token),sum);
+        #pragma unroll
+        for(int j=0;j<2;j++) {
+            int next=step+j+4;
+            if(next<8) fetch(next);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+        float d[2][4]={};
+        asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+        #pragma unroll
+        for(int j=0;j<2;j++) {
+            unsigned at=base+(step+j)%stages*panel;
+            #pragma unroll
+            for(int k=0;k<4;k++)
+                multiply64(d[j],descriptor(at+k*32),descriptor(at+8192+k*32));
+            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+        }
+        asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+        // Keep only the matching K pairs and apply all 16 block scales
+        // in checkpoint order, including the intermediate FP32 rounding.
+        #pragma unroll
+        for(int j=0;j<2;j++) {
+            int lane_id=4*(step+j)+token;
+            sum=fmaf(d[j][0],__shfl_sync(0xffffffff,even,lane_id),sum);
+            sum=fmaf(d[j][3],__shfl_sync(0xffffffff,odd,lane_id),sum);
+        }
     }
     __shared__ float up[64];
     int slot=warp/2*32+lane;
@@ -95,7 +125,7 @@ __global__ void quant_shared(Workspace w) {
 }
 
 __global__ __launch_bounds__(128) void down(Panel p,Workspace w) {
-    int group=blockIdx.x,column=blockIdx.y;
+    int group=blockIdx.x/down_run,column=blockIdx.y*down_run+blockIdx.x%down_run;
     if(group>=w.tiles[0].x) return;
     int4 tile=w.tiles[group+1];
     int t=threadIdx.x,lane=t%32,warp=t/32;
@@ -174,11 +204,13 @@ __global__ __launch_bounds__(128) void down(Panel p,Workspace w) {
 }
 
 inline cudaError_t run(cudaStream_t s,Panel p,Workspace w) {
-    auto status=dependent(s,dim3(groups,width/16),128,gate_bytes,gate_up,p,w);
+    static const auto init=cudaFuncSetAttribute(gate_up,cudaFuncAttributeMaxDynamicSharedMemorySize,gate_bytes);
+    if(init!=cudaSuccess) return init;
+    auto status=dependent(s,dim3(groups*gate_run,width/(16*gate_run)),128,gate_bytes,gate_up,p,w);
     if(status!=cudaSuccess) return status;
     status=dependent(s,groups+hidden/8,128,0,quant_shared,w);
     if(status!=cudaSuccess) return status;
-    return dependent(s,dim3(groups,hidden/64),128,down_bytes,down,p,w);
+    return dependent(s,dim3(groups*down_run,hidden/(64*down_run)),128,down_bytes,down,p,w);
 }
 
 }

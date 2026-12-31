@@ -72,10 +72,8 @@ static bool verify_grid(cudaGraph_t graph,bool linked) {
         cudaKernelNodeParams p{};
         check_cuda(cudaGraphKernelNodeGetParams(node,&p));
         if(p.blockDim.x!=128 || p.blockDim.y!=1 || p.gridDim.z!=1) continue;
-        if(p.gridDim.x==32 && p.gridDim.y==32) {
-            if(p.sharedMemBytes==4*72*128) gate++;
-            if(p.sharedMemBytes==2*64*128+4*8*128) down++;
-        }
+        if(p.gridDim.x==64 && p.gridDim.y==16 && p.sharedMemBytes==6*72*128) gate++;
+        if(p.gridDim.x==256 && p.gridDim.y==4 && p.sharedMemBytes==2*64*128+4*8*128) down++;
         if(p.gridDim.x==32+256 && p.gridDim.y==1) mid++;
     }
     if(gate==int(linked) && mid==int(linked) && down==int(linked)) return true;
@@ -195,11 +193,14 @@ int main(int argc,char **argv) {
                 if(tile.x<0 || tile.x>=256 || seen[tile.x] || tile.z<1 || tile.z>m ||
                    tile.y<0 || tile.y>ranks-tile.z) return 13;
                 seen[tile.x]=true;
+                unsigned peers=0;
                 for(int t=0;t<tile.z;t++) {
                     int rank=ws.sorted[tile.y+t];
                     if(rank<0 || rank>=ranks || by_rank[rank]!=-1) return 14;
                     by_rank[rank]=tile.x;
+                    peers|=1u<<rank;
                 }
+                if(mask==2 && unsigned(tile.w)!=peers) return 17;
             }
             for(size_t i=ex::bytes(m);i<temp.n;i++) if(temp[i]!=0xcd) return 6;
             for(size_t i=m*10240;i<scratch.n;i++) {
