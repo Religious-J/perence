@@ -64,3 +64,48 @@ perence_test_seconds_sum 1
                 "prefill_resume_wait_seconds_count": 1,
             },
         )
+
+    def test_readouts_cover_draft_rows_and_extra_rows_in_partial_packs(self):
+        trace = [
+            {"prefill": 128, "packed": 1, "emitted": 0},
+            {"prefill": 768, "packed": 2, "emitted": 1},
+            {"mixed_rows": 0, "mixed_output": False, "packed": 0, "batch": 1, "drafted": 3},
+            {"mixed_rows": 1024, "mixed_output": True, "packed": 2, "batch": 1, "drafted": 3},
+            {"mixed_rows": 256, "mixed_output": False, "packed": 1, "batch": 3, "drafted": 0},
+        ]
+        self.assertEqual(
+            ap.readouts(trace),
+            {
+                "greedy_rows_total": 15,
+                "ranked_rows_total": 0,
+                "full_logit_rows_total": 0,
+                "decode_sampling_seconds_count": 3,
+            },
+        )
+        with self.assertRaises(ValueError):
+            ap.readouts([dict(trace[2], stochastic=True)])
+
+    def test_live_and_completed_metrics_match_without_cancellations(self):
+        actual = {
+            "emitted_tokens_total": 12,
+            "prompt_preparation_seconds_count": 3,
+            "preparation_wait_seconds_count": 3,
+            "prepared_image_tokens_total": 0,
+        }
+        samples = {(k, ()): n for k, n in actual.items()}
+        self.assertEqual(ap.additional(samples, 3, 12), actual)
+        self.assertEqual(ap.additional({}, 3, 12), {})
+
+    def test_old_scrapes_have_no_dispatch_estimate_in_compatibility_mode(self):
+        expected = {
+            "generation_tokens_total": 7,
+            "prefill_wait_seconds_count": 3,
+            "prefill_resume_wait_seconds_count": 2,
+        }
+        before = {("generation_tokens_total", ()): 0}
+        with self.assertRaisesRegex(ValueError, "dispatch"):
+            ap.dispatch_available(before, expected, False)
+        self.assertFalse(ap.dispatch_available(before, expected, True))
+        self.assertEqual(expected, {"generation_tokens_total": 7})
+        with self.assertRaisesRegex(ValueError, "dispatch"):
+            ap.dispatch_available({("prefill_wait_seconds_count", ()): 0}, expected, True)

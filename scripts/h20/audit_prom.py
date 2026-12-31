@@ -88,7 +88,54 @@ def expected_steps(trace):
     return result
 
 
-def audit(folder):
+def readouts(trace):
+    """The matrix sends only greedy text with no stop before the token limit."""
+    rows = samples = 0
+    for event in trace:
+        check(not event.get("stochastic"), "expected greedy text")
+        if "prefill" in event:
+            emit = event["emitted"] > 0
+        else:
+            rows += event["batch"] + event["drafted"]
+            samples += 1
+            emit = event["mixed_output"]
+        # If any prompt finishes, every segment participates in the final
+        # readout. An intermediate row is discarded after this point.
+        if emit:
+            rows += event["packed"]
+    return {
+        "greedy_rows_total": rows,
+        "ranked_rows_total": 0,
+        "full_logit_rows_total": 0,
+        "decode_sampling_seconds_count": samples,
+    }
+
+
+def additional(samples, count, total):
+    """Allow comparison against older builds with only part of this telemetry."""
+    extra = {
+        "emitted_tokens_total": total,
+        "prompt_preparation_seconds_count": count,
+        "preparation_wait_seconds_count": count,
+        "prepared_images_total": 0,
+        "prepared_image_tokens_total": 0,
+        "encoded_images_total": 0,
+        "vision_encode_seconds_count": 0,
+    }
+    return {k: n for k, n in extra.items() if (k, ()) in samples}
+
+
+def dispatch_available(before, expected, legacy):
+    keys = ("prefill_wait_seconds_count", "prefill_resume_wait_seconds_count")
+    if all((name, ()) in before for name in keys):
+        return True
+    check(legacy and all((name, ()) not in before for name in keys), "missing dispatch histograms")
+    for name in keys:
+        expected.pop(name, None)
+    return False
+
+
+def audit(folder, legacy=False):
     before, after = [parse((folder / (k + ".prom")).read_text()) for k in ("before", "after")]
     check(before.keys() == after.keys(), "series changed")
 
@@ -117,11 +164,16 @@ def audit(folder):
     expect["draft_tokens_total"] = expect["accepted_tokens_total"] + expect.pop(
         "rejected_tokens_total"
     )
+    expect.update(additional(before, n, total))
     filename = folder / "trace.json"
     if filename.exists():
-        steps = expected_steps(json.loads(filename.read_text()))
+        trace = json.loads(filename.read_text())
+        steps = expected_steps(trace)
+        if ("greedy_rows_total", ()) in before:
+            expect.update(readouts(trace))
         check(steps["prefill_wait_seconds_count"] == n, "missing first prefill")
         expect.update(steps)
+    dispatch = dispatch_available(before, expect, legacy)
     for k, v in expect.items():
         check(delta(k) == v, f"{folder.name} {k} {delta(k)} expected {v}")
     for op in OPERATIONS:
@@ -147,9 +199,11 @@ def audit(folder):
         "series": len(after),
         "tokens": total,
         "queued_ms": 1000 * delta("queue_duration_seconds_sum") / n,
-        "dispatch_ms": 1000 * delta("prefill_wait_seconds_sum") / n,
-        "resumes": delta("prefill_resume_wait_seconds_count"),
-        "resume_ms_per_request": 1000 * delta("prefill_resume_wait_seconds_sum") / n,
+        "dispatch_ms": 1000 * delta("prefill_wait_seconds_sum") / n if dispatch else None,
+        "resumes": delta("prefill_resume_wait_seconds_count") if dispatch else None,
+        "resume_ms_per_request": 1000 * delta("prefill_resume_wait_seconds_sum") / n
+        if dispatch
+        else None,
         "first_ms": 1000 * delta("time_to_first_token_seconds_sum") / n,
         "prefill_ms": 1000 * delta("prefill_step_seconds_sum"),
         "mixed_ms": 1000 * delta("mixed_step_seconds_sum"),
@@ -160,8 +214,12 @@ def audit(folder):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("roots", type=Path, nargs="+")
-    for root in cli.parse_args().roots:
+    cli.add_argument(
+        "--legacy", action="store_true", help="Allow scrapes predating dispatch timing"
+    )
+    args = cli.parse_args()
+    for root in args.roots:
         dirs = sorted(root.glob("r*_c*"))
         check(dirs, f"No run folders in {root}")
         for d in dirs:
-            print(json.dumps(audit(d)))
+            print(json.dumps(audit(d, args.legacy)))
