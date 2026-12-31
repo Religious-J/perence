@@ -248,6 +248,56 @@ __device__ __forceinline__ void plan_warp(int id,int lane,int *sorted,int4 *tile
     sorted[base+__popc(peers&((1u<<lane)-1))]=lane;
 }
 
+// The FP32 row router cannot fit a complete score and an ID in one
+// 32-bit key. Consecutive lanes own consecutive groups of eight experts.
+// Pop only the lowest winning lane, even on an all-equal input.
+__device__ __forceinline__ void row_top8(const float *low,int *ids,float *scores,int lane,int b) {
+    auto row=reinterpret_cast<const float4*>(low+b*256+8*lane);
+    float4 a=row[0],c=row[1];
+    float x[8]={a.x,a.y,a.z,a.w,c.x,c.y,c.z,c.w};
+    unsigned k[8];
+    int id[8];
+    #pragma unroll
+    for(int j=0;j<8;j++) {
+        unsigned u=__float_as_uint(x[j]);
+        k[j]=x[j]==0?0x80000000u:(u>>31?~u:u^0x80000000u);
+        id[j]=lane*8+j;
+    }
+    auto order=[&](int l,int r) {
+        bool swap=k[l]<k[r] || (k[l]==k[r] && id[l]>id[r]);
+        int a=id[l],b=id[r];
+        id[l]=swap?b:a;id[r]=swap?a:b;
+        unsigned hi=max(k[l],k[r]),lo=min(k[l],k[r]);
+        k[l]=hi;k[r]=lo;
+    };
+    order(0,2);order(1,3);order(4,6);order(5,7);
+    order(0,4);order(1,5);order(2,6);order(3,7);
+    order(0,1);order(2,3);order(4,5);order(6,7);
+    order(2,4);order(3,5);order(1,4);order(3,6);
+    order(1,2);order(3,4);order(5,6);
+    unsigned selected=0;
+    int source=0;
+    #pragma unroll
+    for(int r=0;r<8;r++) {
+        unsigned high=__reduce_max_sync(0xffffffff,k[0]);
+        int owner=__ffs(__ballot_sync(0xffffffff,k[0]==high))-1;
+        int at=__shfl_sync(0xffffffff,id[0],owner);
+        if(lane==r) {selected=high;source=at;}
+        #pragma unroll
+        for(int j=0;j<7;j++)if(lane==owner) {
+            k[j]=k[j+1];
+            id[j]=id[j+1];
+        }
+        if(lane==owner) k[7]=0;
+    }
+    if(lane<8)ids[b*8+lane]=source;
+    float top=__uint_as_float(selected>>31?selected^0x80000000u:~selected);
+    float highest=__shfl_sync(0xffffffff,top,0);
+    float prob=lane<8?__expf(top-highest):0.f;
+    float sum=warp_sum(prob);
+    if(lane<8)scores[b*8+lane]=prob/sum;
+}
+
 // Native row FP8 routes on unrounded FP32 scores. Keep the 16 dot
 // partials and their order. The last of 32 projection CTAs owns Top-8.
 // A second set of CTAs computes the shared gate and per-token E4M3 input.
@@ -300,9 +350,9 @@ __global__ void row_router(const BF *input,const BF *router,float *low,experts::
     __syncthreads();
     if(ticket!=31) return;
     if constexpr(Rows==1) {
-        if(!warp) best_eight(low,ws.sorted,scores,lane,0);
+        if(!warp) row_top8(low,ws.sorted,scores,lane,0);
     } else {
-        if(warp<4) best_eight(low,ids,scores,lane,warp);
+        if(warp<4) row_top8(low,ids,scores,lane,warp);
         __syncthreads();
         if(!warp) plan_warp(ids[lane],lane,ws.sorted,ws.tiles);
     }
