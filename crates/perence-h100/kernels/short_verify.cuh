@@ -163,7 +163,7 @@ __global__ void verify_pv(const Row *rows,const int *pages,const BF *cache,const
     }
 }
 
-// Every row in the four-row window has four live partitions. Prefetch the
+// Every row in this short window has four live partitions. Prefetch the
 // gate from QKV, then consume the partition results in the original order.
 __device__ __forceinline__ float merged4(const float *qkv,const float *partial,const float2 *stats) {
     int t=threadIdx.x,r=blockIdx.x;
@@ -201,20 +201,22 @@ __global__ void row_merge4(const float *qkv,const float *partial,const float2 *s
 }
 
 template<class Out>
-inline cudaError_t project_short4(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
+inline cudaError_t project_short(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
         const BF *qn,const BF *kn,float *query,BF *cache,const float *ix,const BF *ikn,
-        BF *raw,BF *blocks,Out *out,float *scratch) {
-    auto *stats=reinterpret_cast<float2*>(scratch+4*16*4*256);
-    auto *tiles=reinterpret_cast<float4*>(stats+4*16*4);
-    auto *peak=reinterpret_cast<float2*>(tiles+8*score_tiles*32);
-    save_heads<true><<<dim3(19,4),128,0,s>>>(rows,pages,qkv,qn,kn,query,cache,ix,ikn,raw,blocks,4);
-    verify_qk<true><<<dim3(8,score_tiles),32,0,s>>>(rows,pages,query,cache,tiles,peak);
-    auto rc=hopper::dependent(s,dim3(8,4,16),32,0,verify_pv<true>,rows,pages,cache,tiles,peak,scratch,stats);
+        BF *raw,BF *blocks,Out *out,int m,float *scratch) {
+    // verify_window admits exactly one sequence and one to four rows.
+    // Size each view by the live rows, including on a one-row CUDA graph.
+    auto *stats=reinterpret_cast<float2*>(scratch+m*16*4*256);
+    auto *tiles=reinterpret_cast<float4*>(stats+m*16*4);
+    auto *peak=reinterpret_cast<float2*>(tiles+m*2*score_tiles*32);
+    save_heads<true><<<dim3(19,m),128,0,s>>>(rows,pages,qkv,qn,kn,query,cache,ix,ikn,raw,blocks,m);
+    verify_qk<true><<<dim3(m*2,score_tiles),32,0,s>>>(rows,pages,query,cache,tiles,peak);
+    auto rc=hopper::dependent(s,dim3(m*2,4,16),32,0,verify_pv<true>,rows,pages,cache,tiles,peak,scratch,stats);
     if(rc!=cudaSuccess)return rc;
     if constexpr(std::is_same_v<Out,BF>)
-        return hopper::dependent(s,64,256,0,verify_merge4,qkv,scratch,stats,out);
+        return hopper::dependent(s,m*16,256,0,verify_merge4,qkv,scratch,stats,out);
     else
-        return hopper::dependent(s,64,256,0,row_merge4,qkv,scratch,stats,out);
+        return hopper::dependent(s,m*16,256,0,row_merge4,qkv,scratch,stats,out);
 }
 
 template<class Out>

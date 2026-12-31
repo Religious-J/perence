@@ -514,17 +514,15 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
             if constexpr(std::is_pointer_v<Cache>) {
-                if(m==4 && h20.row && window && !l.out.bf16)
-                    return check(sparse80::project_short4(stream,rows,pages,buf,l.qn,l.kn,aux,
-                                cache,ix,l.ikn,raw,blocks,gated,scores));
-                if(m==4 && packed_out && window && h20.split)
-                    return check(sparse80::project_short4(stream,rows,pages,buf,l.qn,l.kn,aux,
-                                cache,ix,l.ikn,raw,blocks,bf_input,scores));
+                if(window && h20.row && !l.out.bf16)
+                    return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
+                                cache,ix,l.ikn,raw,blocks,gated,m,scores));
+                if(window && h20.split && (packed_out || (m==1 && l.out.bf16)))
+                    return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
+                                cache,ix,l.ikn,raw,blocks,bf_input,m,scores));
             }
             save_heads<<<dim3(19,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,ix,l.ikn,raw,blocks,len);
             if constexpr(std::is_pointer_v<Cache>) {
-                if(window && h20.row && !l.out.bf16)
-                    return check(sparse80::short_verify(stream,rows,pages,buf,aux,cache,gated,m,scores));
                 if(window && (packed_out || (m==1 && l.out.bf16)))
                     return check(sparse80::short_verify(stream,rows,pages,buf,aux,cache,bf_input,m,scores));
             }
