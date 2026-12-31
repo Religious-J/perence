@@ -57,6 +57,33 @@ static bool rank_cases() {
     return true;
 }
 
+// Check the graph topology separately from numeric equivalence. The
+// unlinked and general-purpose fallbacks must not use the four-row grids.
+static bool verify_grid(cudaGraph_t graph,bool linked) {
+    size_t count=0;
+    check_cuda(cudaGraphGetNodes(graph,nullptr,&count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    check_cuda(cudaGraphGetNodes(graph,nodes.data(),&count));
+    int gate=0,mid=0,down=0;
+    for(auto node:nodes) {
+        cudaGraphNodeType type;
+        check_cuda(cudaGraphNodeGetType(node,&type));
+        if(type!=cudaGraphNodeTypeKernel) continue;
+        cudaKernelNodeParams p{};
+        check_cuda(cudaGraphKernelNodeGetParams(node,&p));
+        if(p.blockDim.x!=128 || p.blockDim.y!=1 || p.gridDim.z!=1) continue;
+        if(p.gridDim.x==32 && p.gridDim.y==32) {
+            if(p.sharedMemBytes==4*72*128) gate++;
+            if(p.sharedMemBytes==2*64*128+4*8*128) down++;
+        }
+        if(p.gridDim.x==32+256 && p.gridDim.y==1) mid++;
+    }
+    if(gate==int(linked) && mid==int(linked) && down==int(linked)) return true;
+    std::fprintf(stderr,"verify graph linked=%d gate=%d quant+shared=%d down=%d\n",
+                 int(linked),gate,mid,down);
+    return false;
+}
+
 int main(int argc,char **argv) {
     hopper::SharedSchedule sched;
     unsetenv("PERENCE_MOE_VERIFY4_GROUPED");
@@ -124,6 +151,7 @@ int main(int argc,char **argv) {
         check_cuda(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
         run(mask);
         check_cuda(cudaStreamEndCapture(s,&graph));
+        if(!verify_grid(graph,mask==2)) return 17;
         check_cuda(cudaGraphInstantiate(&executable[mask],graph,0));
         check_cuda(cudaGraphDestroy(graph));
     }
