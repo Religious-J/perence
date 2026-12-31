@@ -12,8 +12,10 @@ TESTS = Path(__file__).resolve().parents[1] / "tests"
 CASES = ("attention attention_bench attention_memory attention_projection block block_ple delta draft experts "
          "graphs hyper hyper_prompt hyper_sigmoid linear loading pages primitives router sampling verify "
          "vision vision_fused vision_model vision_rgb").split()
-HOPPER_CASES = ("contract dense draft experts graphs heads history index links loading pages prompt route "
-                "verify vision windows").split()
+HOPPER_CASES = ("contract dense draft experts graphs heads history index links loading official pages prompt "
+                "prompt_project route spec_head_round verify verify4_grouped verify_attention verify_commit "
+                "verify_draft verify_exchange verify_gdn verify_out verify_pipeline verify_prefill verify_qkv "
+                "verify_split vision windows").split()
 DATA_START = 2 << 20
 ARGS = {
     "attention_bench": ("1x1x4096 16x1x32768 1x8x4096 1x8x8192 1x8x16384 1x8x131072 1x8x1000053 "

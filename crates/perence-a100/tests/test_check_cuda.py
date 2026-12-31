@@ -133,7 +133,8 @@ class CudaSuite(unittest.TestCase):
         self.assertIn("loading", self.runs)
         self.assertNotIn("vision", self.runs)
         self.assertNotIn("loading_image", self.runs)
-        self.assertEqual(len(self.runs), 15)
+        sources = checks.TESTS.parents[1] / "perence-h100" / "tests"
+        self.assertEqual(set(self.runs), {p.stem for p in sources.glob("*.cu")} - {"vision"})
 
     def test_image_and_rust_fixture_are_used_without_copying_weights(self):
         image = self.image(b"PRCA8I01")
