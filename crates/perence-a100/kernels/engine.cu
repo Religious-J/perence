@@ -384,6 +384,7 @@ struct Engine:Device {
         check(cublasGetVersion(handle,&version));
         h20=hopper::H20Verify::select(std::getenv("PERENCE_H20_VERIFY"),sms,
                                      head.bf16 && layers[0].gu.block128,version);
+        if(drafting) draft.h20_compact=h20.enabled;
         const char *out_flag=std::getenv("PERENCE_DFLASH_OUT");
         verify_output=!out_flag || std::strcmp(out_flag,"0")!=0;
         const char *schedule=std::getenv("PERENCE_MOE_SCHEDULE");

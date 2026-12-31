@@ -27,11 +27,14 @@ __device__ __forceinline__ float rounded(float x) {
     return float(__float2bfloat16_rn(x));
 }
 
-template<bool Input>
+template<bool Input,bool Next=false>
 __global__ void entry(const float *__restrict__ x,const BF *__restrict__ weight,
                       BF *__restrict__ out,BF *__restrict__ residual,
                       const Row *__restrict__ rows,const BF *__restrict__ embed,
                       float2 *__restrict__ phase,int count) {
+#ifdef PERENCE_HOPPER
+    if constexpr(Next) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     if(Input ? threadIdx.x<64 : blockIdx.x>=count) {
         int token=Input?blockIdx.x:(blockIdx.x-count)*4+threadIdx.x/64;
         if(token>=count) return;
@@ -76,10 +79,13 @@ __device__ __forceinline__ float2 pair_at(const BF *p) {
     return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
 }
 
-template<int Threads,class Out>
+template<int Threads,class Out,bool Next=false>
 __global__ void post_pair(const float *__restrict__ src,const BF *__restrict__ norm,
                           BF *__restrict__ res,const float *__restrict__ c,
                           const BF *__restrict__ w,Out *__restrict__ y,int length) {
+#ifdef PERENCE_HOPPER
+    if constexpr(Next) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     constexpr bool Tail=std::is_same_v<Out,float>;
     __shared__ float scratch[Threads/32];
     __shared__ __align__(8) float packed[2048];
@@ -132,9 +138,17 @@ __global__ void post_pair(const float *__restrict__ src,const BF *__restrict__ n
 
 template<class Out>
 inline void post_norm(cudaStream_t s,dim3 grid,const float *x,const BF *norm,BF *res,
-                      const float *coeff,const BF *kernel,Out *out,int steps=0) {
+                      const float *coeff,const BF *kernel,Out *out,int steps=0,bool next=false) {
     int length=grid.x;
     if constexpr(std::is_same_v<Out,float>) grid.x=steps?steps:length-1;
+#ifdef PERENCE_HOPPER
+    if constexpr(!std::is_same_v<Out,float>) {
+        if(next) {
+            post_pair<512,Out,true><<<grid,512,0,s>>>(x,norm,res,coeff,kernel,out,length);
+            return;
+        }
+    }
+#endif
     if(grid.x*grid.y>256) post_pair<256><<<grid,256,0,s>>>(x,norm,res,coeff,kernel,out,length);
     else post_pair<512><<<grid,512,0,s>>>(x,norm,res,coeff,kernel,out,length);
 }
@@ -469,7 +483,44 @@ inline void project(D &d,const BF *x,const BF *w,float *out,int m,int n,int k) {
     else if(m>32 || !a100_bf_packed(d.stream,x,w,out,m,n,k)) d.gemm_bf(x,w,out,m,n,k);
 }
 
-__global__ void project_conv(const BF *__restrict__ x,const BF *__restrict__ weight,
+#ifdef PERENCE_HOPPER
+// Only the weights are independent of the preceding grid. Keep hc80::dot's
+// warp partition and MMA sequence, including the order of the two outputs.
+template<int Warps,int Early>
+__device__ __forceinline__ float4 linked_pair(const BF *w,const BF *other,const BF *x) {
+    constexpr int step=Warps*32;
+    uint4 first[Early],second[Early];
+    #pragma unroll
+    for(int i=0;i<Early;i++) {
+        first[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*step));
+        second[i]=__ldcs(reinterpret_cast<const uint4*>(other+i*step));
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<2048/step;i++) {
+        auto v=hc80::fetch16(x+i*step);
+        auto a=i<Early?first[i]:__ldcs(reinterpret_cast<const uint4*>(w+i*step));
+        auto b=i<Early?second[i]:__ldcs(reinterpret_cast<const uint4*>(other+i*step));
+        hc80::mma(d,{a.x,b.x,a.y,b.y},v.x,v.y);
+        hc80::mma(d,{a.z,b.z,a.w,b.w},v.z,v.w);
+    }
+    return d;
+}
+
+__global__ __launch_bounds__(256,4) void linked_gate(const BF *x,const BF *w,BF *out,int m) {
+    int warp=threadIdx.x/32,lane=threadIdx.x%32,g=lane/4,col=blockIdx.x*8+g;
+    int k=warp*32+(lane%4)*8;
+    auto *a=w+col*2048+k,*b=x+min(g,m-1)*2048+k;
+    auto d=hc80::reduce<8,true>(linked_pair<8,3>(a,a+6144*2048,b),lane,warp);
+    int r=2*(lane%4);
+    if(!warp && r<m) out[r*6144+col]=swish(rounded(d.x))*rounded(d.z);
+    if(!warp && r+1<m) out[(r+1)*6144+col]=swish(rounded(d.y))*rounded(d.w);
+}
+#endif
+
+template<bool Linked>
+__device__ __forceinline__ void conv_tile(const BF *x,const BF *__restrict__ weight,
                              const BF *__restrict__ kernel,float *__restrict__ coeff,
                              BF *__restrict__ y,int m,int n) {
     int t=threadIdx.x,warp=t/32,lane=t%32,g=lane/4;
@@ -478,7 +529,14 @@ __global__ void project_conv(const BF *__restrict__ x,const BF *__restrict__ wei
     int col=base+g+post*256,k=warp*32+lane%4*8;
     auto *w=weight+col*2048+k;
     auto *v=x+min(start+g,m-1)*2048+k;
-    auto p=hc80::dot<2048,16,true>(w,v,w+128*2048);
+    float4 p;
+#ifdef PERENCE_HOPPER
+    if constexpr(Linked) {
+        cudaTriggerProgrammaticLaunchCompletion();
+        p=linked_pair<16,4>(w,w+128*2048,v);
+    } else
+#endif
+    p=hc80::dot<2048,16,true>(w,v,w+128*2048);
     __shared__ float4 part[16][32];
     __shared__ float2 projected[64];
     part[warp][lane]=p;
@@ -513,8 +571,28 @@ __global__ void project_conv(const BF *__restrict__ x,const BF *__restrict__ wei
     convolve4(x+at,kernel+j,y+at,projected[warp*8+g],row%n!=0);
 }
 
+__global__ void project_conv(const BF *__restrict__ x,const BF *__restrict__ weight,
+                             const BF *__restrict__ kernel,float *__restrict__ coeff,
+                             BF *__restrict__ y,int m,int n) {
+    conv_tile<false>(x,weight,kernel,coeff,y,m,n);
+}
+
+#ifdef PERENCE_HOPPER
+__global__ void linked_conv(const BF *x,const BF *weight,const BF *kernel,float *coeff,BF *y,int m) {
+    conv_tile<true>(x,weight,kernel,coeff,y,m,m);
+}
+#endif
+
 template<class D>
-inline void prepare(D &d,const BF *x,const BF *weight,const BF *kernel,float *coeff,BF *y,int m,int length) {
+inline void prepare(D &d,const BF *x,const BF *weight,const BF *kernel,float *coeff,BF *y,int m,int length,
+                    bool linked=false) {
+#ifdef PERENCE_HOPPER
+    if(linked) {
+        auto status=hopper::dependent(d.stream,32,512,0,linked_conv,x,weight,kernel,coeff,y,m);
+        if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        return;
+    }
+#endif
     if(m<=32) project_conv<<<dim3(32,(m+7)/8),512,0,d.stream>>>(x,weight,kernel,coeff,y,m,length);
     else {
         d.gemm_bf(x,weight,coeff,m,512,2048);
@@ -850,6 +928,14 @@ __global__ void choose(const Row *__restrict__ anchors,const float *__restrict__
 }
 
 struct A100Draft {
+#ifdef PERENCE_HOPPER
+    bool h20_compact=false;
+    // Attention masks future keys. Both convolutions use the current and
+    // preceding rows only. Position zero is the anchor, 1..steps are read.
+    static constexpr int prefix_rows(bool compact,int batch,int steps) {
+        return compact && batch==1 && steps>=1 && steps<=3 ? steps+1 : 8;
+    }
+#endif
     static constexpr size_t slot_values=draft80::slot_size;
     struct Layer {
         const BF *input_norm,*post_norm,*attn_proj,*attn_conv,*mlp_proj,*mlp_conv;
@@ -997,21 +1083,36 @@ struct A100Draft {
             (temperatures && !uniforms) || (use_shortlist && !subset_size))
             return cudaErrorInvalidValue;
         auto s=d.stream;
+#ifdef PERENCE_HOPPER
+        const int length=prefix_rows(h20_compact && bf_head,batch,steps);
+#else
         constexpr int length=8;
+#endif
+        const bool compact=length<8;
         int m=batch*length,rows=batch*steps;
         dim3 groups(length,batch);
         float *tail=work+m*2048;
         BF *conv=block,*mid=norm;
+#ifdef PERENCE_HOPPER
+        if(compact) draft80::entry<true,true><<<groups,256,0,s>>>(nullptr,layers[0].input_norm,norm,residual,anchors,embed,phase,length);
+        else
+#endif
         draft80::entry<true><<<groups,256,0,s>>>(nullptr,layers[0].input_norm,norm,residual,anchors,embed,phase,length);
         for (int i=0;i<5;++i) {
             auto &l=layers[i];
-            draft80::prepare(d,norm,l.attn_proj,l.attn_conv,coeff,conv,m,length);
+            draft80::prepare(d,norm,l.attn_proj,l.attn_conv,coeff,conv,m,length,compact);
             draft80::project(d,conv,l.qkv,work,m,2560,2048);
             draft80::rotate<false><<<(m*18+3)/4,128,0,s>>>(nullptr,phase,work,l.qn,k_norm,block,m,i);
             draft80::attention(s,anchors,block,ring,i,conv,logits,batch,length);
             draft80::project(d,conv,l.out,work,m,2048,2048);
-            draft80::post_norm(s,groups,work,l.post_norm,residual,coeff,l.attn_conv,norm);
-            draft80::prepare(d,norm,l.mlp_proj,l.mlp_conv,coeff,conv,m,length);
+            draft80::post_norm(s,groups,work,l.post_norm,residual,coeff,l.attn_conv,norm,0,compact);
+            draft80::prepare(d,norm,l.mlp_proj,l.mlp_conv,coeff,conv,m,length,compact);
+#ifdef PERENCE_HOPPER
+            if(compact) {
+                auto status=hopper::dependent(s,768,256,0,draft80::linked_gate,conv,l.gate_up,mid,m);
+                if(status!=cudaSuccess) return status;
+            } else
+#endif
             if (m<=32) draft80::feed_gate(s,conv,l.gate_up,mid,m);
             else {
                 d.gemm_bf(conv,l.gate_up,work,m,12288,2048);
@@ -1019,7 +1120,7 @@ struct A100Draft {
             }
             draft80::project(d,mid,l.down,work,m,2048,6144);
             if(i==4) draft80::post_norm(s,groups,work,final_norm,residual,coeff,l.mlp_conv,tail,steps);
-            else draft80::post_norm(s,groups,work,layers[i+1].input_norm,residual,coeff,l.mlp_conv,norm);
+            else draft80::post_norm(s,groups,work,layers[i+1].input_norm,residual,coeff,l.mlp_conv,norm,0,compact);
         }
         d.gemm(tail,projection,coeff,rows,256,2048);
         if(bf_head) {
