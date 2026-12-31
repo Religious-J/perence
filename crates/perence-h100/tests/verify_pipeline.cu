@@ -18,12 +18,13 @@ struct State {
     int *ready;
     explicit State(Device &d):
         qkv(d.alloc<float>(12288*4+64)),side(d.alloc<float>(640*4+64)),inj(d.alloc<float>(4*4)),
-        raw(d.alloc<float>(2048*4)),aux(d.alloc<float>(8192*4)),
+        raw(d.alloc<float>(2048*4+64)),aux(d.alloc<float>(8192*4)),
         packed(d.alloc<BF>(8192*4)),tap(d.alloc<BF>(10240*4)),ready(d.alloc<int>(1)){}
     void reset(int sentinel){
         check(cudaMemset(qkv,sentinel,(12288*4+64)*sizeof(float)));
         check(cudaMemset(side,sentinel,(640*4+64)*sizeof(float)));
         check(cudaMemset(tap,0,10240*4*sizeof(BF)));
+        check(cudaMemset(raw,sentinel,(2048*4+64)*sizeof(float)));
     }
 };
 template<typename T>
@@ -118,7 +119,14 @@ static void check_links(cudaStream_t s,const Weights &w,State z,int m,bool injec
            && p.blockDim.x==128) ++down;
         if(p.gridDim.y!=1 || p.gridDim.z!=1) continue;
         if(p.gridDim.x==130 && p.blockDim.x==512) ++fused;
-        if(p.gridDim.x==128 && p.blockDim.x==256) ++up;
+        if(p.func==reinterpret_cast<void*>(hc80::verify_up4)) {
+            // 20 warps per CTA. The last CTA has only four live warps.
+            if(p.gridDim.x!=52 || p.blockDim.x!=640) {
+                std::fprintf(stderr,"unexpected HC Up launch %u x %u\n",p.gridDim.x,p.blockDim.x);
+                std::exit(10);
+            }
+            ++up;
+        }
     }
     check(cudaGraphDestroy(g));
     int expected=m==4 && inject;
@@ -206,6 +214,7 @@ int main() {
                 same("side",ref.side,got.side,640*4+64);
                 same("inj",ref.inj,got.inj,4*m);
                 same("HC FP32",ref.raw,got.raw,2048*m);
+                same("HC Up tail",ref.raw+2048*4,got.raw+2048*4,64);
                 same("HC BF16",ref.packed+256*m,got.packed+256*m,2048*m);
                 if(!width) same("shared SwiGLU",ref.packed+m*2304,got.packed+m*2304,m*512);
                 same("tap",ref.tap,got.tap,10240*4);

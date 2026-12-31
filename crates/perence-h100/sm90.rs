@@ -155,6 +155,22 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     }) {
         return Err("expected ordered HC pair loads and at most three shuffles".into());
     }
+    // HC Up may prefetch all weight pairs. Low channels and normalized
+    // strands are not valid until the preceding pair reduction is complete.
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|n| n.contains("hc8010verify_up4E"))
+            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                before.contains("PREEXIT")
+                    && before.matches("LDG.E.EF.128").count() == 8
+                    && !before.contains(".STRONG.SM")
+                    && after.contains("LDG.E.128.STRONG.SM")
+                    && after.contains("LDG.E.STRONG.SM")
+            })
+    }) {
+        return Err("expected streaming HC Up weights before the dependency".into());
+    }
     // Only immutable BF16 weights can be staged before the HC dependency.
     for (symbol, early) in [
         ("hopper15verify_four_qkvILi3EE", 6),

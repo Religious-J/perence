@@ -185,7 +185,17 @@ Function : _ZN4hc8012verify_pair4E
 /*0297*/ SHFL.IDX ;
 Function : _ZN4hc8010verify_up4E
 /*0280*/ PREEXIT ;
+/*0340*/ LDG.E.EF.128 ;
+/*0341*/ LDG.E.EF.128 ;
+/*0342*/ LDG.E.EF.128 ;
+/*0343*/ LDG.E.EF.128 ;
+/*0344*/ LDG.E.EF.128 ;
+/*0345*/ LDG.E.EF.128 ;
+/*0346*/ LDG.E.EF.128 ;
+/*0347*/ LDG.E.EF.128 ;
 /*0281*/ ACQBULK ;
+/*0348*/ LDG.E.128.STRONG.SM ;
+/*0349*/ LDG.E.STRONG.SM ;
 /*0282*/ HMMA.16816.F32.BF16 ;
 Function : _ZN6hopper7experts7verify47gate_upE
 /*02a0*/ ACQBULK ;
@@ -353,6 +363,24 @@ fn paired_hc_down_prefetches_weights_then_waits_for_activations() {
     assert!(sm90::verify(&redundant, REPORT).is_err());
     let early = CODE.replace("ACQBULK ;\n/*0292*/ PREEXIT", "PREEXIT ;\n/*0292*/ ACQBULK");
     assert!(sm90::verify(&early, REPORT).is_err());
+}
+
+#[test]
+fn four_row_hc_up_prefetches_weight_pairs_before_consuming_the_low_channels() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for i in 0..10 {
+        let mark = format!("/*034{i}*/");
+        let changed = CODE
+            .lines()
+            .filter(|s| !s.contains(&mark))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{mark}");
+    }
+    for op in ["LDG.E.128.STRONG.SM", "LDG.E.STRONG.SM"] {
+        let early = CODE.replace("/*0281*/ ACQBULK", &format!("{op} ;\n/*0281*/ ACQBULK"));
+        assert!(sm90::verify(&early, REPORT).is_err());
+    }
 }
 
 #[test]

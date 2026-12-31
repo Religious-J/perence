@@ -194,22 +194,25 @@ void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
 // Pack the two independent K stripes into opposite quadrants of m16n8.
 // A diagonal pair then reproduces the original two FP32 partial sums.
 // No cross-warp reduction or intermediate global buffer is required.
-__global__ __launch_bounds__(256)
+constexpr int up_warps=20;
+__global__ __launch_bounds__(up_warps*32)
 void verify_up4(const float *normalized,const BF *low,const BF *w,
                 float *out,BF *packed,BF *tap,int *ready) {
     int t=threadIdx.x,warp=t/32,lane=t%32,group=lane/4;
     int strand=group/2,channel=group%2;
-    int first=(blockIdx.x*8+warp)*2,col=first+channel;
+    int first=(blockIdx.x*up_warps+warp)*2,col=first+channel;
     int k=(lane%4)*8,row=2*(lane%2);
-    const BF *weights=w+(strand*2048+col)*256+k;
     // Successors may prefetch weights. This grid and its successors must
     // each wait for the respective producer before accessing live data.
     cudaTriggerProgrammaticLaunchCompletion();
+    if(first>=2048) return;  // Warp-uniform tail in the last block.
+    // Eight lanes load both K stripes in a single aligned 128-byte line.
+    const BF *weights=w+(strand*2048+first)*256+lane%8*8;
     uint4 lo[4],hi[4];
     #pragma unroll
     for(int i=0;i<4;i++) {
         lo[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*64));
-        hi[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*64+32));
+        hi[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*64+256));
     }
     cudaGridDependencySynchronize();
     if(ready && !t && !blockIdx.x) *ready=0;
@@ -224,18 +227,22 @@ void verify_up4(const float *normalized,const BF *low,const BF *w,
         mma(d,{lo[i].z,hi[i].z,lo[i].w,hi[i].w},a.z,a.w);
     }
     auto take=[](float v,int src){return __shfl_sync(0xffffffff,v,src);};
-    // Keep the product rounded before adding the four strands in order.
-    float x=__fmul_rn(gx,sigmoid(d.x+take(d.z,lane|2)));
-    float y=__fmul_rn(gy,sigmoid(d.y+take(d.w,lane|2)));
+    // In each octet, lanes 0/1 own the first channel and 6/7 the second.
+    // Exchange their diagonal terms with all lanes active. For both
+    // channels add the low stripe first, then round the gated product.
+    float ax=d.x+take(d.x,lane^6),ay=d.y+take(d.y,lane^6);
+    float bx=take(d.z,lane^6)+d.z,by=take(d.w,lane^6)+d.w;
+    float x=__fmul_rn(gx,sigmoid(channel?bx:ax));
+    float y=__fmul_rn(gy,sigmoid(channel?by:ay));
     float a=x,b=y;
-    int home=4*channel+lane%2;
+    int home=6*channel+lane%2;
     #pragma unroll
     for(int i=1;i<4;i++) {
         a+=take(x,home+8*i);
         b+=take(y,home+8*i);
     }
     a*=.25f;b*=.25f;
-    float c=take(a,lane|4),e=take(b,lane|4);
+    float c=take(a,lane|6),e=take(b,lane|6);
     if(lane>=2) return;
     auto send=[&](int r,float f,float g) {
         int i=r*2048+first;
@@ -256,7 +263,8 @@ inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF
         auto *low=reinterpret_cast<BF*>(buf);
         auto st=hopper::dependent(s,130,512,0,verify_pair4,scratch,down_w,inject,low,inj);
         if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
-        st=hopper::dependent(s,128,256,0,verify_up4,aux,low,up_w,out,scratch+1024,tap,ready);
+        st=hopper::dependent(s,(1024+up_warps-1)/up_warps,up_warps*32,0,
+                             verify_up4,aux,low,up_w,out,scratch+1024,tap,ready);
         if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
         return;
     }
