@@ -2,6 +2,7 @@
 #include "check.cuh"
 #include "../../perence-a100/kernels/attention.cuh"
 #include "../kernels/short_verify.cuh"
+#include "../kernels/history.cuh"
 #include <cstring>
 
 namespace {
@@ -23,28 +24,40 @@ template<class T> bool exact(const T *a,const T *b,size_t n,const char *which){
 }
 // Compare all persisted KV/index state and the input to the BF16 output
 // projection. The optimized path stores the two BF16 query parts once.
-template<class Out>
+template<class Out,bool Bytes=false>
 static void projection_chain(cudaStream_t s,int m) {
     constexpr int raw_size=Pages*256*raw_width,key_size=Pages*256*32;
-    Buffer<int> pages(4096);
+    Buffer<int> pages(4096),top(4*512);
+    std::fill_n(top.p,top.n,0);
     Buffer<Row> rows(4);
     Buffer<float> qkv(4*9216),ix(4*128),q(4*4096),packed(4*4096);
-    Buffer<BF> qn(256),kn(256),ikn(128),cache(Stride),test(Stride);
+    Buffer<BF> qn(256),kn(256),ikn(128);
+    using Cell=std::conditional_t<Bytes,int8_t,BF>;
+    Buffer<Cell> cache(Stride),test(Stride);
+    Buffer<float> scales(Stride/256),test_scales(Stride/256);
+    auto view=[](Cell *data,float *scale) {
+        if constexpr(Bytes) return hopper::History{data,scale};
+        else return data;
+    };
     Buffer<BF> raw(raw_size),other_raw(raw_size),keys(key_size),other_keys(key_size);
     Buffer<float> a(Words+256),b(Words+256);
     Buffer<Out> ref(4*4096+32),got(4*4096+32);
     for(int i=0;i<Pages;i++)pages[i]=(i*7+4)%Pages;
     for(int i=0;i<256;i++){qn[i]=BF(sample(i+5));kn[i]=BF(sample(i+7));}
     for(int i=0;i<128;i++)ikn[i]=BF(sample(i+103));
-    for(int i=0;i<Stride;i++)cache[i]=test[i]=BF(sample(i+733)*2.f);
+    for(int i=0;i<Stride;i++) {
+        if constexpr(Bytes) cache[i]=test[i]=e4(sample(i+733)*436.f);
+        else cache[i]=test[i]=BF(sample(i+733)*2.f);
+    }
+    for(size_t i=0;i<scales.n;i++)scales[i]=test_scales[i]=(1.1f+sample(i+21))*.004f;
     // Start with valid metadata for a partial group at a page boundary.
     for(int i=0;i<raw_size;i++)raw[i]=other_raw[i]=BF(0.f);
     for(int i=0;i<key_size;i++)keys[i]=other_keys[i]=BF(0.f);
     auto run=[&]{
-        save_heads<<<dim3(19,m),128,0,s>>>(rows.p,pages.p,qkv.p,qn.p,kn.p,q.p,cache.p,ix.p,
+        save_heads<<<dim3(19,m),128,0,s>>>(rows.p,pages.p,qkv.p,qn.p,kn.p,q.p,view(cache.p,scales.p),ix.p,
                                             ikn.p,raw.p,keys.p,m);
-        check_cuda(sparse80::short_verify(s,rows.p,pages.p,qkv.p,q.p,cache.p,ref.p,m,a.p));
-        check_cuda(sparse80::project_short(s,rows.p,pages.p,qkv.p,qn.p,kn.p,packed.p,test.p,
+        sparse80::split_grouped(s,rows.p,pages.p,qkv.p,q.p,view(cache.p,scales.p),top.p,ref.p,m,a.p,4);
+        check_cuda(sparse80::project_short(s,rows.p,pages.p,qkv.p,qn.p,kn.p,packed.p,view(test.p,test_scales.p),
                     ix.p,ikn.p,other_raw.p,other_keys.p,got.p,m,b.p));
     };
     auto g=make_graph(s,run);
@@ -65,13 +78,14 @@ static void projection_chain(cudaStream_t s,int m) {
         }
         if(!exact(ref.p,got.p,got.n,"projection input") ||
            !exact(a.p,b.p,m*16*4*258,"pre-merge") ||
-           std::memcmp(cache.p,test.p,Stride*sizeof(BF)) ||
+           std::memcmp(cache.p,test.p,Stride*sizeof(Cell)) ||
+           std::memcmp(scales.p,test_scales.p,scales.n*sizeof(float)) ||
            std::memcmp(raw.p,other_raw.p,raw_size*sizeof(BF)) ||
            std::memcmp(keys.p,other_keys.p,key_size*sizeof(BF))) std::exit(11);
         for(size_t j=Words*m/4;j<b.n;j++)if(b[j]!=0.f) std::exit(12);
     }
     check_cuda(cudaGraphExecDestroy(g));
-    std::printf("PASS QSA m=%d out=%zu-byte projection, query components, KV and index\n",m,sizeof(Out));
+    std::printf("PASS QSA m=%d out=%zu-byte projection, query components, %zu-byte KV and index\n",m,sizeof(Out),sizeof(Cell));
 }
 int main(int argc,char**){
     for(int pos:{1,64,128,129,2048,2051,2052,4096})
@@ -87,6 +101,8 @@ int main(int argc,char**){
     for(int m:{1,2,3,4}) {
         projection_chain<BF>(s,m);
         projection_chain<float>(s,m);
+        projection_chain<BF,true>(s,m);
+        projection_chain<float,true>(s,m);
     }
     Buffer<Row> rows(Max);
     Buffer<int> pages(Slots*4096),top(Max*512);

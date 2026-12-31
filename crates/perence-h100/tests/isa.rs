@@ -161,14 +161,24 @@ Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1EEEv
 /*0272*/ ACQBULK ;
 /*0273*/ LDG.E.128.STRONG.SM R8 ;
 /*0274*/ LDG.E.128.STRONG.SM R12 ;
-Function : _ZN8sparse809verify_qkILb1EEEv
+Function : _ZN8sparse809verify_qkILb1EP13__nv_bfloat16EEv
 /*02d0*/ PREEXIT ;
-Function : _ZN8sparse809verify_pvILb1EEEv
+Function : _ZN8sparse809verify_pvILb1EP13__nv_bfloat16EEv
 /*02d1*/ LDGSTS.E.BYPASS.128 ;
 /*02d2*/ PREEXIT ;
 /*02d3*/ ACQBULK ;
 /*02d4*/ LDG.E.128.STRONG.SM ;
 /*02d5*/ LDG.E.64.STRONG.SM ;
+Function : _ZN8sparse809verify_qkILb1EN6hopper7HistoryEEEv
+/*04a0*/ PREEXIT ;
+/*04a1*/ F2FP.F16.E4M3.UNPACK_B ;
+Function : _ZN8sparse809verify_pvILb1EN6hopper7HistoryEEEv
+/*04b1*/ LDGSTS.E.BYPASS.128 ;
+/*04b2*/ PREEXIT ;
+/*04b3*/ ACQBULK ;
+/*04b4*/ LDG.E.128.STRONG.SM ;
+/*04b5*/ LDG.E.64.STRONG.SM ;
+/*04b6*/ F2FP.F16.E4M3.UNPACK_B ;
 Function : _ZN8sparse8013verify_merge4E
 /*02e1*/ PREEXIT ;
 /*02e2*/ ACQBULK ;
@@ -616,6 +626,25 @@ fn hopper_waits_before_reading_dependent_results() {
     }
     let reversed = CODE.replace("ACQBULK ;\n/*0170*/ PREEXIT", "PREEXIT ;\n/*0170*/ ACQBULK");
     assert!(sm90::verify(&reversed, REPORT).is_err());
+}
+
+#[test]
+fn fp8_and_bf16_kv_must_each_have_an_ordered_attention_chain() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for marker in [
+        "02d0", "02d1", "02d2", "02d3", "02d4", "02d5", "04a0", "04a1", "04b1", "04b2", "04b3",
+        "04b4", "04b5", "04b6",
+    ] {
+        let tag = format!("/*{marker}*/");
+        let code = CODE
+            .lines()
+            .filter(|line| !line.starts_with(&tag))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&code, REPORT).is_err(), "{marker}");
+    }
+    let early = CODE.replace("/*04b2*/", "/*0000*/ LDG.E.128.STRONG.SM ;\n/*04b2*/");
+    assert!(sm90::verify(&early, REPORT).is_err());
 }
 
 #[test]

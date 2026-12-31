@@ -87,7 +87,16 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             "QGMMA.64x8x32.F32.E4M3.E4M3",
             ["LDGSTS", "ACQBULK"].as_slice(),
         ),
-        ("sparse809verify_qkILb1E", "PREEXIT", &[][..]),
+        (
+            "sparse809verify_qkILb1EP13__nv_bfloat16",
+            "PREEXIT",
+            &[][..],
+        ),
+        (
+            "sparse809verify_qkILb1EN6hopper7History",
+            "PREEXIT",
+            ["F2FP.F16.E4M3"].as_slice(),
+        ),
         ("hopper12verify_head4E", "HMMA.16816.F32.BF16", &[][..]),
         ("hc804downILb1E", "PREEXIT", &[][..]),
         ("hc802upILb0ELb0ELb1E", "ACQBULK", &[][..]),
@@ -219,7 +228,8 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     // QSA may stage V or read the gate in parallel with its predecessor,
     // but scores and partition outputs are not valid until the PDL wait.
     for (symbol, pv) in [
-        ("sparse809verify_pvILb1E", true),
+        ("sparse809verify_pvILb1EP13__nv_bfloat16", true),
+        ("sparse809verify_pvILb1EN6hopper7History", true),
         ("sparse8013verify_merge4E", false),
         ("sparse8010row_merge4E", false),
     ] {
@@ -233,6 +243,7 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
                 && f.split_once("ACQBULK").is_some_and(|(before, after)| {
                     before.contains("PREEXIT")
                         && (!pv || before.contains("LDGSTS.E"))
+                        && (!symbol.contains("History") || after.contains("F2FP.F16.E4M3"))
                         && !before.contains(".STRONG.SM")
                         && after.contains(data)
                         && after.contains("LDG.E.64.STRONG.SM")
