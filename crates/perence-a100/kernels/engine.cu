@@ -475,6 +475,10 @@ struct Engine:Device {
         if(verify) {
             transitions.trace(stream,rows,batch,len,buf,l.conv,cv,aux,
                 convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j,linked);
+#ifdef PERENCE_HOPPER
+        } else if(h20.split && m==1 && batch==1 && l.qkv.bf16 && l.out.bf16) {
+            check(hopper::decode_gdn<30>(stream,rows,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid));
+#endif
         } else if(batch) {
             fast_gdn<30>(stream,rows,batch,len,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid,workspace);
         }
