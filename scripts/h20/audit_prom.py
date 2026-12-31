@@ -28,6 +28,7 @@ def parse(text):
 
     result = {}
     buckets = defaultdict(list)
+    server_info = False
     for family in text_string_to_metric_families(text):
         for sample in family.samples:
             name, labels, n = sample.name, sample.labels, sample.value
@@ -41,6 +42,22 @@ def parse(text):
                     and labels["outcome"] in OUTCOMES,
                     "unknown request labels",
                 )
+            elif name == "server_info":
+                fields = {
+                    "weights": {"int8", "official_fp8", "row_fp8"},
+                    "kv": {"bf16", "fp8_e4m3"},
+                    "scheduler": {"legacy", "h20"},
+                    "draft": {"auto", *(str(i) for i in range(8))},
+                    "loader": {"direct", "image"},
+                }
+                check(
+                    not server_info
+                    and n == 1
+                    and labels.keys() == fields.keys()
+                    and all(labels[k] in values for k, values in fields.items()),
+                    "unexpected runtime configuration",
+                )
+                server_info = True
             elif name.endswith("_bucket"):
                 check(set(labels) == {"le"}, "wrong histogram labels")
                 buckets[name[:-7]].append((float(labels["le"]), n))

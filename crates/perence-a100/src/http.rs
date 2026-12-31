@@ -383,6 +383,12 @@ async fn metrics<const ADMIN: bool>(State(s): State<Arc<Server>>) -> Response {
     );
     s.metrics
         .render_token_limits(&mut output, s.max_seq_len, s.max_output_tokens);
+    crate::metrics::seconds(
+        &mut output,
+        "queue_timeout_seconds",
+        "Admission deadline for preparation, queueing and slot acquisition.",
+        s.limits.queue_timeout,
+    );
     Metrics::render_input_limits(
         &mut output,
         s.limits.max_preparing,

@@ -4,6 +4,34 @@ import audit_prom as ap
 
 
 class TestProm(unittest.TestCase):
+    def test_bounded_modes_accept_one_server_info_and_reject_dynamic_values(self):
+        line = 'perence_server_info{weights="official_fp8",kv="bf16",scheduler="h20",draft="3",loader="direct"} 1'
+        samples = ap.parse(line)
+        self.assertEqual(
+            ap.get(
+                samples,
+                "server_info",
+                weights="official_fp8",
+                kv="bf16",
+                scheduler="h20",
+                draft="3",
+                loader="direct",
+            ),
+            1,
+        )
+        for invalid in (
+            line.replace("3", "8"),
+            line.replace("bf16", "int4"),
+            line.replace("official_fp8", "hostname"),
+            line.replace('="h20"', '="pod_42"'),
+            line.replace('="direct"', '="/local/path"'),
+            line.replace("} 1", ',user="a"} 1'),
+            line.replace("} 1", "} 0"),
+            line + "\n" + line.replace("bf16", "fp8_e4m3"),
+        ):
+            with self.assertRaises(ValueError):
+                ap.parse(invalid)
+
     def test_read_fixed_labels_and_counters(self):
         samples = ap.parse("""# HELP perence_requests_total Ended
 # TYPE perence_requests_total counter

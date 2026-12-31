@@ -233,9 +233,25 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             t.elapsed().as_secs_f64() * 1e3
         );
     }
+    let ready = Instant::now();
+    worker.metrics.runtime.set(crate::metrics::RuntimeInfo {
+        format,
+        official,
+        kv: cache,
+        schedule,
+        steps: cfg.steps,
+        direct,
+        graphs,
+        chunk,
+        active_chunk: cfg.active_chunk,
+        prefixes: cfg.prefixes,
+        started: start,
+        ready,
+        drain: drain_timeout,
+    }).map_err(|_| anyhow::anyhow!("runtime metrics already initialized"))?;
     eprintln!(
         "ready_s={:.6} device_bytes={} kv_reserved_bytes={} index_reserved_bytes={} bind={} slots={} capacity={} chunk={} active_chunk={} draft={} shortlist={} graphs={} local_cpus={local_cpus} format={format:?} kv={cache:?} scheduler={schedule:?}",
-        start.elapsed().as_secs_f64(),
+        ready.duration_since(start).as_secs_f64(),
         bytes,
         kv_reserved,
         index_reserved,

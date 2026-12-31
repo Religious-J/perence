@@ -12,6 +12,8 @@ use std::{
 };
 
 mod engine;
+mod info;
+pub(crate) use info::RuntimeInfo;
 #[cfg(target_os = "linux")]
 mod process;
 #[cfg(all(target_os = "linux", test))]
@@ -55,42 +57,68 @@ pub(crate) enum Outcome {
 
 // Record non-cumulative buckets. A token adds to just one bucket, not to every
 // larger one. The scrape builds a monotone cumulative series from the snapshot.
-const MICROS: [u64; 29] = [
+const MICROS: [u64; 47] = [
     100,
     250,
     500,
     1_000,
+    1_500,
     2_000,
+    2_500,
     3_000,
+    3_500,
     4_000,
     5_000,
+    6_000,
     8_000,
     10_000,
+    12_000,
     15_000,
     20_000,
+    25_000,
     30_000,
+    40_000,
     50_000,
+    60_000,
     75_000,
     100_000,
+    125_000,
     150_000,
+    200_000,
     250_000,
+    350_000,
     500_000,
     750_000,
     1_000_000,
+    1_500_000,
     2_000_000,
     3_000_000,
+    4_000_000,
     5_000_000,
+    7_500_000,
     10_000_000,
+    15_000_000,
     20_000_000,
+    25_000_000,
     30_000_000,
+    45_000_000,
     60_000_000,
+    90_000_000,
     120_000_000,
 ];
 
-#[derive(Default)]
 struct Histogram {
     buckets: [AtomicU64; MICROS.len() + 1],
     sum: AtomicU64,
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Histogram {
@@ -126,6 +154,11 @@ fn gauge(text: &mut String, name: &str, help: &str, value: u64) {
     let _ = writeln!(text, "perence_{name} {value}");
 }
 
+pub(crate) fn seconds(text: &mut String, name: &str, help: &str, value: std::time::Duration) {
+    family(text, name, help, "gauge");
+    let _ = writeln!(text, "perence_{name} {}", value.as_secs_f64());
+}
+
 fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
     family(text, name, help, "counter");
     let _ = writeln!(text, "perence_{name} {}", value.load(Relaxed));
@@ -133,6 +166,7 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 
 #[derive(Default)]
 pub(crate) struct Metrics {
+    pub(crate) runtime: std::sync::OnceLock<RuntimeInfo>,
     pub(crate) engine: engine::Engine,
     pub(crate) sockets: Arc<Sockets>,
     pub(crate) transport: Arc<Transport>,
@@ -282,8 +316,17 @@ impl Metrics {
         let live = connected && busy < worker_timeout;
         let draining = self.is_draining();
         let ready = live && !draining;
-        let mut text = String::with_capacity(22_528);
+        let mut text = String::with_capacity(64 * 1024);
         let t = &mut text;
+        if let Some(info) = self.runtime.get() {
+            info.render(t);
+        }
+        seconds(
+            t,
+            "worker_timeout_seconds",
+            "Maximum busy interval without worker progress.",
+            worker_timeout,
+        );
         gauge(
             t,
             "ready",
@@ -592,6 +635,92 @@ impl Drop for Request {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn native_settings_report_only_bounded_modes_and_process_timings() {
+        use crate::{policy::PrefillSchedule, weights::Format};
+        use qwen4_core::KvCacheDType;
+        let now = Instant::now();
+        for (format, official, kv, steps, expected) in [
+            (
+                Format::Fp8,
+                true,
+                KvCacheDType::BF16,
+                Some(3),
+                "weights=\"official_fp8\",kv=\"bf16\",scheduler=\"h20\",draft=\"3\",loader=\"direct\"",
+            ),
+            (
+                Format::Fp8,
+                false,
+                KvCacheDType::FP8E4M3,
+                None,
+                "weights=\"row_fp8\",kv=\"fp8_e4m3\",scheduler=\"h20\",draft=\"auto\",loader=\"image\"",
+            ),
+            (
+                Format::Int8,
+                false,
+                KvCacheDType::BF16,
+                Some(0),
+                "weights=\"int8\",kv=\"bf16\",scheduler=\"legacy\",draft=\"0\",loader=\"image\"",
+            ),
+        ] {
+            let m = Metrics::default();
+            let scrape = || m.render(true, 64, 256, 0, 320, Duration::from_secs(60));
+            assert!(!scrape().contains("perence_server_info"));
+            m.runtime
+                .set(RuntimeInfo {
+                    format,
+                    official,
+                    kv,
+                    direct: official,
+                    steps,
+                    schedule: PrefillSchedule::select(true, format == Format::Fp8, 78, None),
+                    graphs: true,
+                    chunk: 8192,
+                    active_chunk: None,
+                    prefixes: 12,
+                    started: now - Duration::from_secs(2),
+                    ready: now,
+                    drain: Duration::from_millis(1234),
+                })
+                .unwrap();
+            let text = scrape();
+            assert!(text.contains(&format!("perence_server_info{{{expected}}} 1\n")));
+            for line in [
+                "perence_cuda_graphs_enabled 1",
+                "perence_chunk_tokens 8192",
+                "perence_active_chunk_tokens 0",
+                "perence_prefix_slots 12",
+                "perence_startup_duration_seconds 2",
+                "perence_worker_timeout_seconds 60",
+                "perence_drain_timeout_seconds 1.234",
+            ] {
+                assert!(text.lines().any(|l| l == line), "{line}");
+            }
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.starts_with("perence_server_info{"))
+                    .count(),
+                1
+            );
+            assert!(text.lines().any(|l| {
+                l.strip_prefix("perence_uptime_seconds ")
+                    .is_some_and(|n| n.parse::<f64>().unwrap() >= 2.0)
+            }));
+            assert!(text.lines().filter(|l| !l.starts_with('#')).count() < 1600);
+        }
+    }
+
+    #[test]
+    fn serving_buckets_cover_decode_and_multisecond_queue_tails() {
+        assert!(MICROS.windows(2).all(|w| w[0] < w[1]));
+        for bound in [
+            1500, 2500, 3500, 12000, 25000, 40000, 125000, 200000, 350000, 1500000, 4000000,
+            7500000, 15000000, 25000000, 45000000, 90000000,
+        ] {
+            assert!(MICROS.contains(&bound), "{bound}");
+        }
+    }
 
     #[test]
     fn engine_snapshot_distinguishes_idle_slots_kv_and_step_kinds() {

@@ -39,13 +39,177 @@
     {
       "id": 1,
       "type": "row",
-      "title": "服务状态与延迟",
+      "title": "运行配置",
       "collapsed": false,
       "panels": [],
       "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 }
     },
     {
       "id": 2,
+      "title": "权重、KV 与调度",
+      "description": "每个进程一条配置序列。草稿为启动上限或自动模式。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 1, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_server_info{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "{{weights}} · KV {{kv}} · {{scheduler}} · 草稿 {{draft}} · {{loader}} · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "预填充与前缀容量",
+      "description": "解码时固定分块为 0 表示自动选择。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 1, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_chunk_tokens{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "总行数 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_active_chunk_tokens{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "解码时固定分块 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_prefix_slots{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "前缀槽位 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "启动耗时",
+      "description": "包含模型加载和恢复。更换权重或镜像后结合日志比对。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 9, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_startup_duration_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "启动至就绪 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "服务超时配置",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 9, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "perence_queue_timeout_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "准入 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "perence_worker_timeout_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "工作线程 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "perence_drain_timeout_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "排空 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "服务状态与延迟",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": { "x": 0, "y": 17, "w": 24, "h": 1 }
+    },
+    {
+      "id": 7,
       "title": "探针与排空",
       "description": "排空期间就绪为 0，存活可保持 1。缺失数据需检查采集目标。",
       "type": "timeseries",
@@ -53,7 +217,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 1, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 18, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -94,11 +258,18 @@
           "legendFormat": "排空中 · {{instance}}",
           "range": true,
           "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "expr": "perence_cuda_graphs_enabled{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "启用 CUDA Graph · {{instance}}",
+          "range": true,
+          "editorMode": "code"
         }
       ]
     },
     {
-      "id": 3,
+      "id": 8,
       "title": "模型请求 · 5 分钟速率",
       "description": "有效请求包括成功、过载、超时及服务错误，排除客户端取消和无效请求。",
       "type": "timeseries",
@@ -106,7 +277,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 1, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 18, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "reqps",
@@ -137,7 +308,7 @@
       ]
     },
     {
-      "id": 4,
+      "id": 9,
       "title": "首字、排队和端到端 · P95",
       "description": "按实例取 5 分钟直方图分位。各阶段分位数不可相加。",
       "type": "timeseries",
@@ -145,7 +316,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 9, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 26, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -183,7 +354,7 @@
       ]
     },
     {
-      "id": 5,
+      "id": 10,
       "title": "生成间隔 · P95",
       "description": "每个请求的平均生成间隔与所有输出事件间隔分开统计。",
       "type": "timeseries",
@@ -191,7 +362,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 9, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 26, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -222,7 +393,7 @@
       ]
     },
     {
-      "id": 6,
+      "id": 11,
       "title": "有效吞吐与实时输出",
       "description": "实时输出包括随后取消的请求，成功口径在请求结束时记账。",
       "type": "timeseries",
@@ -230,7 +401,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 17, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 34, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "suffix: tok/s",
@@ -275,7 +446,7 @@
       ]
     },
     {
-      "id": 7,
+      "id": 12,
       "title": "草稿验证与采样路径",
       "description": "",
       "type": "timeseries",
@@ -283,7 +454,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 17, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 34, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -342,15 +513,15 @@
       ]
     },
     {
-      "id": 8,
+      "id": 13,
       "type": "row",
       "title": "准入、调度与 GPU",
       "collapsed": false,
       "panels": [],
-      "gridPos": { "x": 0, "y": 25, "w": 24, "h": 1 }
+      "gridPos": { "x": 0, "y": 42, "w": 24, "h": 1 }
     },
     {
-      "id": 9,
+      "id": 14,
       "title": "准入与等待",
       "description": "",
       "type": "timeseries",
@@ -358,7 +529,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 26, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 43, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -417,7 +588,7 @@
       ]
     },
     {
-      "id": 10,
+      "id": 15,
       "title": "GPU 槽位与阻塞",
       "description": "",
       "type": "timeseries",
@@ -425,7 +596,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 26, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 43, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -484,7 +655,7 @@
       ]
     },
     {
-      "id": 11,
+      "id": 16,
       "title": "最久未推进时间",
       "description": "",
       "type": "timeseries",
@@ -492,7 +663,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 34, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 51, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -530,7 +701,7 @@
       ]
     },
     {
-      "id": 12,
+      "id": 17,
       "title": "准备与预填充等待 · P95",
       "description": "",
       "type": "timeseries",
@@ -538,7 +709,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 34, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 51, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -583,7 +754,7 @@
       ]
     },
     {
-      "id": 13,
+      "id": 18,
       "title": "调度步骤耗时 · P95",
       "description": "服务侧步骤计时，包含同步与主机处理。",
       "type": "timeseries",
@@ -591,7 +762,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 42, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 59, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -636,7 +807,7 @@
       ]
     },
     {
-      "id": 14,
+      "id": 19,
       "title": "预填充与解码速率",
       "description": "",
       "type": "timeseries",
@@ -644,7 +815,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 42, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 59, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -689,7 +860,7 @@
       ]
     },
     {
-      "id": 15,
+      "id": 20,
       "title": "KV 容量",
       "description": "单位为 token。空闲页与承诺给运行请求的预算应分开看。",
       "type": "timeseries",
@@ -697,7 +868,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 50, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 67, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -742,7 +913,7 @@
       ]
     },
     {
-      "id": 16,
+      "id": 21,
       "title": "设备分配与预留",
       "description": "引擎内部分配快照。整卡显存、带宽、功率及 Xid 另看 DCGM。",
       "type": "timeseries",
@@ -750,7 +921,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 50, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 67, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -788,7 +959,7 @@
       ]
     },
     {
-      "id": 17,
+      "id": 22,
       "title": "视觉请求与编码",
       "description": "",
       "type": "timeseries",
@@ -796,7 +967,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 58, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 75, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -827,7 +998,7 @@
       ]
     },
     {
-      "id": 18,
+      "id": 23,
       "title": "视觉编码耗时 · P95",
       "description": "",
       "type": "timeseries",
@@ -835,7 +1006,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 58, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 75, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -859,7 +1030,7 @@
       ]
     },
     {
-      "id": 19,
+      "id": 24,
       "title": "单请求 token 上限",
       "description": "单请求上限独立于 KV 池总容量。最后一次采样无需写入 KV。",
       "type": "timeseries",
@@ -867,7 +1038,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 66, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 83, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -898,7 +1069,7 @@
       ]
     },
     {
-      "id": 20,
+      "id": 25,
       "title": "单请求超限拒绝",
       "description": "这些请求计入无效输入，可与服务端处理错误区分。",
       "type": "timeseries",
@@ -906,7 +1077,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 66, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 83, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "reqps",
@@ -937,15 +1108,15 @@
       ]
     },
     {
-      "id": 21,
+      "id": 26,
       "type": "row",
       "title": "HTTP、实时连接与进程",
       "collapsed": false,
       "panels": [],
-      "gridPos": { "x": 0, "y": 74, "w": 24, "h": 1 }
+      "gridPos": { "x": 0, "y": 91, "w": 24, "h": 1 }
     },
     {
-      "id": 22,
+      "id": 27,
       "title": "连接与限额",
       "description": "",
       "type": "timeseries",
@@ -953,7 +1124,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 75, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 92, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -998,7 +1169,7 @@
       ]
     },
     {
-      "id": 23,
+      "id": 28,
       "title": "上传缓冲预算",
       "description": "",
       "type": "timeseries",
@@ -1006,7 +1177,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 75, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 92, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1044,7 +1215,7 @@
       ]
     },
     {
-      "id": 24,
+      "id": 29,
       "title": "网络错误与拒绝",
       "description": "",
       "type": "timeseries",
@@ -1052,7 +1223,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 83, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 100, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1111,7 +1282,7 @@
       ]
     },
     {
-      "id": 25,
+      "id": 30,
       "title": "WebSocket 异常",
       "description": "",
       "type": "timeseries",
@@ -1119,7 +1290,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 83, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 100, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1164,7 +1335,7 @@
       ]
     },
     {
-      "id": 26,
+      "id": 31,
       "title": "进程 CPU 使用核数",
       "description": "",
       "type": "timeseries",
@@ -1172,7 +1343,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 91, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 108, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1196,7 +1367,7 @@
       ]
     },
     {
-      "id": 27,
+      "id": 32,
       "title": "常驻内存",
       "description": "",
       "type": "timeseries",
@@ -1204,7 +1375,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 91, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 108, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1228,7 +1399,7 @@
       ]
     },
     {
-      "id": 28,
+      "id": 33,
       "title": "文件描述符与线程",
       "description": "",
       "type": "timeseries",
@@ -1236,7 +1407,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 99, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 116, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1274,7 +1445,7 @@
       ]
     },
     {
-      "id": 29,
+      "id": 34,
       "title": "进程采样距今",
       "description": "采样周期为 5 秒，超过 30 秒时应检查采样失败计数。",
       "type": "timeseries",
@@ -1282,7 +1453,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 99, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 116, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",

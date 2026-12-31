@@ -53,6 +53,10 @@ class DashboardChecks(unittest.TestCase):
             "perence_process_open_fds",
             "perence_process_resident_memory_bytes",
             "perence_process_cpu_seconds_total",
+            "perence_server_info",
+            "perence_startup_duration_seconds",
+            "perence_queue_timeout_seconds",
+            "perence_worker_timeout_seconds",
             "perence_worker_live",
             "perence_vision_encode_seconds_bucket",
         ):
