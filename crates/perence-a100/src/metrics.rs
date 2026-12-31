@@ -131,6 +131,10 @@ pub(crate) struct Metrics {
     pub(crate) sockets: Arc<Sockets>,
     pub(crate) progress: Progress,
     stalled: AtomicU64,
+    preparing: AtomicU64,
+    prepared_images: AtomicU64,
+    image_tokens: AtomicU64,
+    preparation: Histogram,
     outcomes: [[AtomicU64; OUTCOMES.len()]; OPERATIONS.len()],
     in_flight: AtomicU64,
     prompt: AtomicU64,
@@ -302,6 +306,25 @@ impl Metrics {
             "Accepted speculative tokens in successful generations.",
             &self.accepted,
         );
+        gauge(
+            t,
+            "preparing_requests",
+            "Submitted CPU prompt preparation tasks, including blocked and detached tasks.",
+            self.preparing.load(Relaxed),
+        );
+        self.preparation.render(t,"prompt_preparation_seconds","Blocking task submission to prompt preparation exit, including executor wait and invalid inputs.");
+        counter(
+            t,
+            "prepared_images_total",
+            "Images in successfully prepared prompts before checking the prefix cache.",
+            &self.prepared_images,
+        );
+        counter(
+            t,
+            "prepared_image_tokens_total",
+            "Image tokens in successfully prepared prompts, including potential cache hits.",
+            &self.image_tokens,
+        );
         self.engine.render(t);
         counter(
             t,
@@ -336,6 +359,49 @@ impl Metrics {
 /// The blocking tokenizer may still own input after its HTTP peer goes away.
 /// Hold capacity until both the request and its detached preparation are gone.
 pub(crate) struct Lease(Arc<Metrics>);
+
+/// Moves into spawn_blocking. Dropping the async requester cannot stop work
+/// already running on a blocking thread or prematurely release the lease.
+pub(crate) struct Preparation {
+    lease: Arc<Lease>,
+    start: Instant,
+}
+
+impl Lease {
+    pub(crate) fn preparing(self: Arc<Self>) -> Preparation {
+        self.0.preparing.fetch_add(1, Relaxed);
+        Preparation {
+            lease: self,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Preparation {
+    pub(crate) fn images(&self, frames: &[crate::resize::Frame]) {
+        if !frames.is_empty() {
+            let tokens = frames
+                .iter()
+                .map(|frame| {
+                    let (t, h, w) = frame.grid_thw;
+                    t * h * w / 4
+                })
+                .sum::<usize>();
+            let m = &self.lease.0;
+            m.prepared_images.fetch_add(frames.len() as u64, Relaxed);
+            m.image_tokens.fetch_add(tokens as u64, Relaxed);
+        }
+    }
+}
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        let m = &self.lease.0;
+        m.preparation
+            .observe(self.start.elapsed().as_micros() as u64);
+        m.preparing.fetch_sub(1, Relaxed);
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -428,9 +494,18 @@ mod tests {
         m.engine.step(7, 0, elapsed);
         m.engine.evicted();
         m.engine.deferred();
+        m.engine
+            .backlog(2, Duration::from_millis(57), Duration::from_millis(1200));
+        m.engine.encoded(3, elapsed);
         let text = m.render(true, 16, 64, 1, 80, Duration::from_secs(120));
         for item in [
             "waiting_requests 7",
+            "waiting_vision_requests 2",
+            "oldest_waiting_seconds 0.057",
+            "oldest_prefill_seconds 1.2",
+            "encoded_images_total 3",
+            "vision_encode_seconds_count 1",
+            "vision_encode_seconds_sum 0.027",
             "running_requests 5",
             "prefilling_requests 2",
             "decoding_requests 3",
@@ -461,8 +536,12 @@ mod tests {
             );
         }
         m.engine.state(0, 0, 0, 16384, 0);
+        m.engine.backlog(0, Duration::ZERO, Duration::ZERO);
         let text = m.render(true, 16, 64, 0, 80, Duration::from_secs(120));
         assert!(text.contains("perence_running_requests 0\n"));
+        assert!(text.contains("perence_oldest_waiting_seconds 0\n"));
+        assert!(text.contains("perence_waiting_vision_requests 0\n"));
+        assert!(text.contains("perence_oldest_prefill_seconds 0\n"));
         assert!(text.contains("perence_kv_free_tokens 16384\n"));
     }
 

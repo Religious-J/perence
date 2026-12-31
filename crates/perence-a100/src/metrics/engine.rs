@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[derive(Default)]
 pub(crate) struct Engine {
     waiting: AtomicU64,
+    waiting_vision: AtomicU64,
+    oldest_waiting_us: AtomicU64,
+    oldest_prefill_us: AtomicU64,
+    images: AtomicU64,
+    encoding: Histogram,
     prefill: AtomicU64,
     decode: AtomicU64,
     capacity: AtomicU64,
@@ -46,6 +51,24 @@ impl Engine {
         self.decode.store(decode as u64, Relaxed);
         self.free.store(free as u64, Relaxed);
         self.reserved.store(reserved as u64, Relaxed);
+    }
+
+    pub(crate) fn backlog(
+        &self,
+        images: usize,
+        oldest: std::time::Duration,
+        prefill: std::time::Duration,
+    ) {
+        self.waiting_vision.store(images as u64, Relaxed);
+        self.oldest_waiting_us
+            .store(oldest.as_micros() as u64, Relaxed);
+        self.oldest_prefill_us
+            .store(prefill.as_micros() as u64, Relaxed);
+    }
+
+    pub(crate) fn encoded(&self, images: usize, elapsed: std::time::Duration) {
+        self.images.fetch_add(images as u64, Relaxed);
+        self.encoding.observe(elapsed.as_micros() as u64);
     }
 
     pub(crate) fn admitted(&self, wait: std::time::Duration) {
@@ -90,6 +113,11 @@ impl Engine {
                 "waiting_requests",
                 "Requests waiting inside the worker, excluding the ingress channel.",
                 self.waiting.load(Relaxed),
+            ),
+            (
+                "waiting_vision_requests",
+                "Requests with images inside the worker waiting for a slot.",
+                self.waiting_vision.load(Relaxed),
             ),
             (
                 "running_requests",
@@ -139,6 +167,33 @@ impl Engine {
         ] {
             gauge(t, key, help, n);
         }
+        for (name, help, age) in [
+            (
+                "oldest_waiting_seconds",
+                "Age since submission of the oldest job waiting inside the worker at its last dispatch.",
+                &self.oldest_waiting_us,
+            ),
+            (
+                "oldest_prefill_seconds",
+                "Age since submission of the oldest slot still awaiting prefill completion at the last dispatch.",
+                &self.oldest_prefill_us,
+            ),
+        ] {
+            use std::fmt::Write;
+            super::family(t, name, help, "gauge");
+            let _ = writeln!(t, "perence_{name} {}", age.load(Relaxed) as f64 / 1e6);
+        }
+        counter(
+            t,
+            "encoded_images_total",
+            "Images processed by completed vision encoder calls, excluding cache hits.",
+            &self.images,
+        );
+        self.encoding.render(
+            t,
+            "vision_encode_seconds",
+            "Host wall time per completed vision encoder invocation inside prefill.",
+        );
         counter(
             t,
             "prefill_tokens_total",

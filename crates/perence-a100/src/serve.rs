@@ -102,7 +102,27 @@ impl Worker {
     }
 
     fn observe_state(&self) {
-        let decoding = self.active.iter().filter(|s| s.decoding()).count();
+        let now = Instant::now();
+        let mut oldest = now;
+        let mut images = 0;
+        for job in &self.waiting {
+            oldest = oldest.min(job.response.submitted);
+            images += usize::from(!job.images.is_empty());
+        }
+        let mut first = now;
+        let mut decoding = 0;
+        for s in &self.active {
+            if s.decoding() {
+                decoding += 1;
+            } else {
+                first = first.min(s.job.response.submitted);
+            }
+        }
+        self.metrics.engine.backlog(
+            images,
+            now.duration_since(oldest),
+            now.duration_since(first),
+        );
         self.metrics.engine.state(
             self.waiting.len(),
             self.active.len() - decoding,
@@ -458,7 +478,11 @@ impl Worker {
                 if s.cancelled() {
                     return Ok(());
                 }
+                let encode_at = Instant::now();
                 self.dev.encode_images(frames)?;
+                self.metrics
+                    .engine
+                    .encoded(frames.len(), encode_at.elapsed());
             }
         }
         let mut rows = Vec::with_capacity(work.prompt.rows);

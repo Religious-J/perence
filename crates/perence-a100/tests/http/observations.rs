@@ -128,6 +128,10 @@ async fn service_scoped_metrics_include_generation_and_exclude_sensitive_fields(
     histogram(&text, "time_to_first_token", 2);
     histogram(&text, "time_per_output_token", 2);
     histogram(&text, "inter_token", 4);
+    histogram(&text, "prompt_preparation", 2);
+    assert_eq!(value(&text, "perence_preparing_requests"), 0.);
+    assert_eq!(value(&text, "perence_prepared_images_total"), 0.);
+    assert_eq!(value(&text, "perence_encoded_images_total"), 0.);
     histogram(&text, "request_duration", 2);
     for private in [
         "unique-person",
@@ -438,6 +442,9 @@ fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
         assert!(futures_util::poll!(&mut pending).is_pending());
         drop(pending);
         assert_eq!(rx.capacity(), 1);
+        let text = scrape(&app).await;
+        assert_eq!(value(&text, "perence_preparing_requests"), 1.);
+        histogram(&text, "prompt_preparation", 0);
         let rejected = app.clone().oneshot(chat(json!({}), &[])).await.unwrap();
         assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
         release.send(()).unwrap();
@@ -446,8 +453,37 @@ fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
         let text = scrape(&app).await;
         assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
         assert_eq!(count(&text, "chat", "cancelled"), 1.);
+        assert_eq!(value(&text, "perence_preparing_requests"), 0.);
+        histogram(&text, "prompt_preparation", 1);
         assert!(rx.is_empty());
     });
+}
+
+#[tokio::test]
+async fn vision_inputs_and_encoding_are_distinct_even_for_multi_image_requests() {
+    use base64::Engine;
+    let (app, mut rx) = server();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(128, 128)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+    let image =
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}});
+    let req = chat(
+        json!({"messages":[{"role":"user","content":[image,image,{"type":"text","text":"Describe."}]}]}),
+        &[],
+    );
+    let (job, resp) = submit(&app, &mut rx, req).await;
+    let text = scrape(&app).await;
+    assert_eq!(job.images.len(), 2);
+    assert_eq!(value(&text, "perence_prepared_images_total"), 2.);
+    assert_eq!(value(&text, "perence_prepared_image_tokens_total"), 128.);
+    assert_eq!(value(&text, "perence_encoded_images_total"), 0.);
+    assert!(!text.contains(&data));
+    histogram(&text, "prompt_preparation", 1);
+    histogram(&text, "vision_encode", 0);
+    resp.abort();
 }
 
 fn ws_app(max: usize, idle: u64, bytes: usize) -> (Router, mpsc::Receiver<Job>) {

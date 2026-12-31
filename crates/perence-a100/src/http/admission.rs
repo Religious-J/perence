@@ -144,15 +144,17 @@ impl Payload {
         self,
         s: &Server,
         action: Action,
-        _lease: Arc<Lease>,
+        task: crate::metrics::Preparation,
     ) -> Result<(Prepared, Generation), String> {
-        match &self {
+        let result = match &self {
             Self::Body(headers, body) => s.prepare(headers, body, action),
             Self::Event(headers, body) => {
                 let raw = Zeroizing::new(serde_json::to_vec(body).map_err(|e| e.to_string())?);
                 s.prepare(headers, &raw, action)
             }
-        }
+        }?;
+        task.images(&result.0.job.images);
+        Ok(result)
     }
 }
 
@@ -282,8 +284,9 @@ impl Server {
                 .map_err(|_| Rejection::Unavailable)?
         };
         let state = self.clone();
+        let task = lease.preparing();
         let (mut prepared, mut output) =
-            tokio::task::spawn_blocking(move || data.prepare(&state, action, lease))
+            tokio::task::spawn_blocking(move || data.prepare(&state, action, task))
                 .await
                 .map_err(|_| Rejection::Preparation)?
                 .map_err(Rejection::Invalid)?;
