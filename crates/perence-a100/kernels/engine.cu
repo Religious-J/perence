@@ -535,6 +535,14 @@ struct Engine:Device {
         BF *raw=raw_keys+size_t(j)*layer_span*256*raw_width;
         BF *blocks=keys+size_t(j)*layer_span*256*32;
 #ifdef PERENCE_HOPPER
+        if(window && stride>512) {
+            sparse80::save_indexed<<<dim3(23,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,
+                                           ix,l.iqn,l.ikn,raw,blocks,len);
+            select_index(stream,rows,pages,ix,blocks,m,len,stride,scores,top);
+            if(packed_out || (m==1 && l.out.bf16))
+                return check(sparse80::indexed_verify<2>(stream,rows,pages,buf,aux,cache,top,bf_input,m,scores));
+            return check(sparse80::indexed_verify<2>(stream,rows,pages,buf,aux,cache,top,gated,m,scores));
+        }
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
             if(window && ((h20.row && !l.out.bf16) || (h20.enabled && m>len && l.out.bf16)))
                 return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
@@ -913,7 +921,8 @@ struct Engine:Device {
         prefix_commit=h20.commit_prefix(batch,len,tail,mode&8);
         window=(h20.enabled || h20.row) && (len==1 || ((mode&8) && verify_output))
             && (sparse80::verify_window(batch,len,tail,max_pos) ||
-                sparse80::batch_window(batch,len,tail,min_pos,max_pos));
+                sparse80::batch_window(batch,len,tail,min_pos,max_pos) ||
+                sparse80::indexed_window(batch,len,tail,max_pos));
 #endif
         if(job) {
             Prefill probe(poll,job,len);

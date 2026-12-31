@@ -88,12 +88,22 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             ["LDGSTS", "ACQBULK"].as_slice(),
         ),
         (
-            "sparse809verify_qkILb1EP13__nv_bfloat16",
+            "sparse809verify_qkILb1EP13__nv_bfloat16Lb0E",
             "PREEXIT",
             &[][..],
         ),
         (
-            "sparse809verify_qkILb1EN6hopper7History",
+            "sparse809verify_qkILb1EN6hopper7HistoryELb0E",
+            "PREEXIT",
+            ["F2FP.F16.E4M3"].as_slice(),
+        ),
+        (
+            "sparse809verify_qkILb1EP13__nv_bfloat16Lb1E",
+            "PREEXIT",
+            &[][..],
+        ),
+        (
+            "sparse809verify_qkILb1EN6hopper7HistoryELb1E",
             "PREEXIT",
             ["F2FP.F16.E4M3"].as_slice(),
         ),
@@ -228,8 +238,10 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     // QSA may stage V or read the gate in parallel with its predecessor,
     // but scores and partition outputs are not valid until the PDL wait.
     for (symbol, pv) in [
-        ("sparse809verify_pvILb1EP13__nv_bfloat16", true),
-        ("sparse809verify_pvILb1EN6hopper7History", true),
+        ("sparse809verify_pvILb1EP13__nv_bfloat16Li1ELb0E", true),
+        ("sparse809verify_pvILb1EN6hopper7HistoryELi1ELb0E", true),
+        ("sparse809verify_pvILb1EP13__nv_bfloat16Li2ELb1E", true),
+        ("sparse809verify_pvILb1EN6hopper7HistoryELi2ELb1E", true),
         ("sparse8013verify_merge4E", false),
         ("sparse8010row_merge4E", false),
     ] {

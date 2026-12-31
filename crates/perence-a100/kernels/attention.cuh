@@ -157,11 +157,11 @@ __global__ void save_heads(const Row *rows,const int *pages,const float *qkv,con
     store_raw(rows[i],pages,ix+i*128,raw);
 }
 
-__global__ void index_store(const Row *rows,const int *pages,float *ix,const BF *w,const BF *kn,
-                            BF *raw,BF *keys,int len,int width) {
-    int h=blockIdx.x,i=blockIdx.y,c=threadIdx.x;
+__device__ __forceinline__ void write_index(const Row *rows,const int *pages,float *ix,const BF *w,
+                                             const BF *kn,BF *raw,BF *keys,int len,int width,int h) {
+    int i=blockIdx.y,c=threadIdx.x;
     Row r=rows[i];
-    if(h==gridDim.x-1) {
+    if(blockIdx.x==gridDim.x-1) {
         const float *x=ix+(i+1)*width-128;
         if(len && len<=8) compress_at(rows,pages,raw,kn,keys,ix,len,width,i);
         if(len?(i%len)+12<len:i+12<int(gridDim.y) && rows[i+12].slot==r.slot) return;
@@ -173,6 +173,11 @@ __global__ void index_store(const Row *rows,const int *pages,float *ix,const BF 
     float inv=norm_inv(v*v,128);
     float value=rotation(v*inv*(1.f+float(w[c])),other*inv*(1.f+float(w[c^32])),r,c);
     sparse80::pack_query(x,c,value);
+}
+
+__global__ void index_store(const Row *rows,const int *pages,float *ix,const BF *w,const BF *kn,
+                            BF *raw,BF *keys,int len,int width) {
+    write_index(rows,pages,ix,w,kn,raw,keys,len,width,blockIdx.x);
 }
 
 __device__ __forceinline__ int inclusive_count(int n) {
@@ -873,12 +878,8 @@ inline int index_width(int m,int stride) {
     return m<=1024 && stride<=512?128:640;
 }
 
-inline void launch_index(cudaStream_t stream,const Row *rows,const int *pages,float *ix,
-                         const BF *qn,const BF *kn,BF *raw,BF *blocks,int m,int len,
-                         int stride,float *scores,int *top,int width=640) {
-    if(!len || len>8) compress_keys<<<m,128,0,stream>>>(rows,pages,raw,kn,blocks,ix,len,width);
-    index_store<<<dim3(stride>512?5:1,m),128,0,stream>>>(rows,pages,ix,qn,kn,raw,blocks,len,width);
-    if(stride<=512 || !len) return;
+inline void select_index(cudaStream_t stream,const Row *rows,const int *pages,float *ix,
+                         BF *blocks,int m,int len,int stride,float *scores,int *top) {
     int panel=score_panel(stride);
     for(int i=0;i<m;) {
         int count=len>panel?std::min(panel,len-i%len):std::min((panel/len)*len,m-i);
@@ -888,6 +889,15 @@ inline void launch_index(cudaStream_t stream,const Row *rows,const int *pages,fl
         launch_select(stream,rows+i,scores,count,stride,top+i*512,counted,marks);
         i+=count;
     }
+}
+
+inline void launch_index(cudaStream_t stream,const Row *rows,const int *pages,float *ix,
+                         const BF *qn,const BF *kn,BF *raw,BF *blocks,int m,int len,
+                         int stride,float *scores,int *top,int width=640) {
+    if(!len || len>8) compress_keys<<<m,128,0,stream>>>(rows,pages,raw,kn,blocks,ix,len,width);
+    index_store<<<dim3(stride>512?5:1,m),128,0,stream>>>(rows,pages,ix,qn,kn,raw,blocks,len,width);
+    if(stride<=512 || !len) return;
+    select_index(stream,rows,pages,ix,blocks,m,len,stride,scores,top);
 }
 
 namespace sparse80 {
