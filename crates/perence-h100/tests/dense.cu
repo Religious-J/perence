@@ -1,4 +1,5 @@
 #include "check.cuh"
+#include <cstring>
 #include "../kernels/linear.cuh"
 #include "../kernels/gate.cuh"
 
@@ -138,7 +139,11 @@ int main() {
     check_cuda(cudaGetDeviceProperties(&props,0));
     printf("device=%s capability=%d.%d sm=%d memory=%zu l2=%d\n",props.name,props.major,props.minor,
            props.multiProcessorCount,props.totalGlobalMem,props.l2CacheSize);
-    if(props.major!=9 || props.minor || props.multiProcessorCount!=132) return 2;
+    const bool h20=props.multiProcessorCount==78 && std::strcmp(props.name,"NVIDIA H20-3e")==0;
+    if(props.major!=9 || props.minor || (props.multiProcessorCount!=132 && !h20)) return 2;
+    tile_check(128,12288,2048,h20);
+    tile_check(192,12288,2048,!h20);
+    tile_check(640,2048,4096,h20);
     if(hopper::wide_panel(256,2048,4096) || hopper::wide_panel(31,12288,2048)
        || hopper::wide_panel(1024,9216,256) || hopper::wide_panel(1024,12280,2048)) return 1;
     tile_check(885,12288,2048);

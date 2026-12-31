@@ -375,7 +375,9 @@ struct Engine:Device {
         a100_project(*this,x,l.router,low,m,256);
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
-        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,xq,xs,hopper::experts::layout(workspace,m));
+        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,xq,xs,
+                                                hopper::experts::layout(workspace,m),l.gu.block128);
+        if(l.gu.block128) dispatch.block_input=x;
         if(!dispatch.prepared)
 #endif
         router<<<a100_route_grid(m),256,0,stream>>>(low,ids,routing,x,l.shared,ab,xq,xs);

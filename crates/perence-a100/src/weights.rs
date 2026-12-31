@@ -72,6 +72,7 @@ impl Format {
     }
 }
 
+const BLOCK128_MAGIC: &[u8; 8] = b"PRCH8B01";
 const DATA_START: usize = 2 << 20;
 const BLOCK: usize = 8 << 20;
 const SHARD_PREFIX: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
@@ -151,7 +152,21 @@ fn projection(name: &str) -> bool {
     )
 }
 
-fn validate(format: Format, tensors: &Tensors, size: usize) -> Result<()> {
+fn routed_block_shape(name: &str) -> Option<[usize; 3]> {
+    let (id, projection) = name.strip_prefix("model.language_model.layers.")?.split_once('.')?;
+    let layer = id.parse::<usize>().ok()?;
+    if layer >= 40 || id != layer.to_string() {
+        return None;
+    }
+    match projection {
+        "mlp.experts.gate_up_proj" => Some([256, 8, 16]),
+        "mlp.experts.down_proj" => Some([256, 16, 4]),
+        _ => None,
+    }
+}
+
+fn validate(format: Format, tensors: &Tensors, size: usize, block128: bool) -> Result<()> {
+    let mut blocked = 0;
     let mut ordered: Vec<_> = tensors.iter().collect();
     ordered.sort_unstable_by_key(|(_, t)| t.offset);
     let mut end = 0;
@@ -182,12 +197,22 @@ fn validate(format: Format, tensors: &Tensors, size: usize) -> Result<()> {
             let scales = tensors
                 .get(&format!("{name}.scale"))
                 .with_context(|| format!("missing scales for {name}"))?;
-            ensure!(
-                scales.kind == Kind::F32 && scales.shape == [t.bytes / t.shape[t.shape.len() - 1]],
-                "invalid scale array for {name}"
-            );
+            if let Some([e, n, k]) = routed_block_shape(name).filter(|_| block128) {
+                ensure!(
+                    format == Format::Fp8 && t.shape == [e, n * 128, k * 128]
+                        && scales.kind == Kind::F32 && scales.shape == [e, n, k],
+                    "invalid block-128 matrix or scale array for {name}"
+                );
+                blocked += 1;
+            } else {
+                ensure!(
+                    scales.kind == Kind::F32 && scales.shape == [t.bytes / t.shape[t.shape.len() - 1]],
+                    "invalid scale array for {name}"
+                );
+            }
         }
     }
+    ensure!(!block128 || blocked == 80, "expected 40 pairs of routed block-128 matrices");
     let table = tensors.get(PLE_TABLE).context("missing ngram table")?;
     ensure!(
         table.kind == Kind::BF16
@@ -205,8 +230,9 @@ impl Format {
     pub fn open(self, path: &Path) -> Result<Image> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let mapping = unsafe { Mmap::map(&file)? };
+        let block128 = self == Self::Fp8 && mapping.starts_with(BLOCK128_MAGIC);
         ensure!(
-            mapping.len() >= DATA_START && &mapping[..8] == self.magic(),
+            mapping.len() >= DATA_START && (block128 || &mapping[..8] == self.magic()),
             "invalid {self:?} image"
         );
         let len = usize::try_from(u64::from_le_bytes(mapping[8..16].try_into()?))?;
@@ -217,7 +243,7 @@ impl Format {
             "model header checksum mismatch"
         );
         let header: Header = serde_json::from_slice(json)?;
-        validate(self, &header.tensors, mapping.len() - DATA_START)?;
+        validate(self, &header.tensors, mapping.len() - DATA_START, block128)?;
         Ok(Image {
             format: self,
             file,
@@ -476,7 +502,7 @@ fn plan<'a>(
             PLE_HEAD_DIM,
         ],
     )?;
-    validate(format, &tensors, size)?;
+    validate(format, &tensors, size, false)?;
     let mut parts = Vec::new();
     for s in sources {
         let t = &tensors[&s.name];
@@ -707,6 +733,7 @@ impl Image {
     }
 
     pub fn audit(&self, model: &Path, dflash: &Path) -> Result<serde_json::Value> {
+        ensure!(!self.mapping.starts_with(BLOCK128_MAGIC), "use --verify and compare against the official FP8 shards for a block-128 image");
         let base = open_source(model)?;
         let draft = open_source(dflash)?;
         let mut jobs = Vec::new();
@@ -770,5 +797,60 @@ impl Format {
         }
         eprintln!("completed in {:.3}s", start.elapsed().as_secs_f64());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests_block128 {
+    use super::*;
+
+    #[test]
+    fn scale_geometry_is_specific_to_routed_experts() {
+        let gu = "model.language_model.layers.12.mlp.experts.gate_up_proj";
+        let down = "model.language_model.layers.12.mlp.experts.down_proj";
+        assert_eq!(routed_block_shape(gu), Some([256, 8, 16]));
+        assert_eq!(routed_block_shape(down), Some([256, 16, 4]));
+        for name in [
+            "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+            "model.language_model.layers.40.mlp.experts.down_proj",
+            "lm_head.weight",
+            "dflash.mlp.experts.gate_up_proj",
+        ] {
+            assert_eq!(routed_block_shape(name), None);
+        }
+    }
+
+    #[test]
+    fn block_image_rejects_missing_or_transposed_grids_and_wrong_magic() {
+        let mut tensors = Tensors::new();
+        let mut offset = 0;
+        for layer in 0..40 {
+            for (projection, n, k) in [("gate_up_proj", 1024, 2048), ("down_proj", 2048, 512)] {
+                let name = format!("model.language_model.layers.{layer}.mlp.experts.{projection}");
+                for (key, shape, kind) in [
+                    (name.clone(), vec![256, n, k], Kind::E4M3),
+                    (format!("{name}.scale"), vec![256, n / 128, k / 128], Kind::F32),
+                ] {
+                    let bytes = byte_size(&shape, kind).unwrap();
+                    tensors.insert(key, Tensor { offset, shape, bytes, kind });
+                    offset += bytes;
+                }
+            }
+        }
+        let shape = vec![PLE_SPLIT_NGRAM_PARTS, PLE_HEAD_DIM];
+        let bytes = byte_size(&shape, Kind::BF16).unwrap();
+        let table = Tensor { offset, shape, bytes, kind: Kind::BF16 };
+        tensors.insert(PLE_TABLE.to_string(), table);
+        let size = offset + bytes;
+        validate(Format::Fp8, &tensors, size, true).unwrap();
+        assert!(validate(Format::Fp8, &tensors, size, false).is_err());
+        let key = "model.language_model.layers.39.mlp.experts.down_proj";
+        let scales = format!("{key}.scale");
+        tensors.get_mut(&scales).unwrap().shape.swap(1, 2);
+        assert!(validate(Format::Fp8, &tensors, size, true).is_err());
+        tensors.remove(&scales);
+        assert!(validate(Format::Fp8, &tensors, size, true).is_err());
+        tensors.remove(key);
+        assert!(validate(Format::Fp8, &tensors, size, true).is_err());
     }
 }

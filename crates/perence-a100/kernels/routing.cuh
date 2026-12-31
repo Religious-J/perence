@@ -71,12 +71,28 @@ __global__ void router(const float *__restrict__ logits,int *__restrict__ ids,fl
 namespace hopper {
 __global__ void route_eight(const float *__restrict__ logits,float *__restrict__ scores,
                        const float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ raw,
-                       int8_t *__restrict__ q,float *__restrict__ scales,int *sorted,int4 *tiles,int m) {
+                       int8_t *__restrict__ q,float *__restrict__ scales,int *sorted,int4 *tiles,int m,
+                       int8_t *grouped,float *groups) {
     int t=threadIdx.x,b=blockIdx.x;
     if(b<m) return shared_gate(b,t,x,w,raw,q,scales);
+    // Two additional CTAs per token quantize the routed input alongside the shared gate.
+    if(b>m) {
+        int i=(b-m-1)*256+t;
+        float4 v=reinterpret_cast<const float4*>(x)[i];
+        float s=experts::group_scale128(v);
+        if(!(t%32)) groups[i/32]=s;
+        reinterpret_cast<int*>(grouped)[i]=pack4(v,__frcp_rn(s));
+        return;
+    }
     __shared__ int index[64],counts[256];
     __shared__ int2 prefixes[8];
     int lane=t%32,warp=t/32;
+    // A warp per token writes route IDs directly into the existing
+    // rank workspace. No histogram, sorted tiles or inverse permutation.
+    if(grouped && experts::warp_rows(m)) {
+        if(warp<m) best_eight(logits,sorted,scores,lane,warp);
+        return;
+    }
     counts[t]=0;
     __syncthreads();
     if(warp<m) {
@@ -113,10 +129,40 @@ __global__ void route_eight(const float *__restrict__ logits,float *__restrict__
     if(t<m*8)sorted[atomicAdd(&counts[index[t]],1)]=t;
 }
 
+// Use separate blocks for the shared gate, 128-wide input scales and Top-8.
+// Sorting stays in a separate CTA so repeated experts share their weights.
+__global__ void route_input(const float *logits,float *scores,const float *x,const BF *w,float *raw,
+                            int8_t *q,float *scales,experts::Workspace ws,int *ids) {
+    int t=threadIdx.x,b=blockIdx.x,m=ws.m;
+    if(b<m) return shared_gate(b,t,x,w,raw,q,scales);
+    if(b<3*m) {
+        int i=(b-m)*256+t;
+        float4 v=reinterpret_cast<const float4*>(x)[i];
+        float s=experts::group_scale128(v);
+        if(!(t%32)) experts::routed_scales(ws)[i/32]=s;
+        reinterpret_cast<int*>(experts::routed_input(ws))[i]=pack4(v,__frcp_rn(s));
+        return;
+    }
+    int row=(b-3*m)*8+t/32;
+    if(row<m) best_eight(logits,ids,scores,t%32,row);
+}
+
 inline bool route_plan(cudaStream_t s,const float *logits,float *scores,const float *x,const BF *w,float *raw,
-                       int8_t *q,float *scales,experts::Workspace ws) {
+                       int8_t *q,float *scales,experts::Workspace ws,bool block128=false) {
+    if(block128 && ws.m>=9 && ws.m<=32) {
+        // ws.hq is free until after Gate/Up. The plan consumes the IDs here
+        // before the intermediate activations are quantized on this stream.
+        static_assert(experts::total*experts::width>=experts::routes*sizeof(int));
+        auto ids=reinterpret_cast<int*>(ws.hq);
+        route_input<<<ws.m*3+(ws.m+7)/8,256,0,s>>>(logits,scores,x,w,raw,q,scales,ws,ids);
+        q4_plan::plan<8><<<1,256,0,s>>>(ids,ws.sorted,ws.tiles,ws.m*8);
+        return true;
+    }
     if(ws.m<1 || ws.m>8) return false;
-    route_eight<<<ws.m+1,256,0,s>>>(logits,scores,x,w,raw,q,scales,ws.sorted,ws.tiles,ws.m);
+    int blocks=ws.m+1+(block128?ws.m*2:0);
+    route_eight<<<blocks,256,0,s>>>(logits,scores,x,w,raw,q,scales,ws.sorted,ws.tiles,ws.m,
+                                    block128?experts::routed_input(ws):nullptr,
+                                    block128?experts::routed_scales(ws):nullptr);
     return true;
 }
 }

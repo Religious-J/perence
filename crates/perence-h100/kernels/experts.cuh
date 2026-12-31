@@ -11,20 +11,24 @@ constexpr int width=512;
 constexpr int routes=8;
 constexpr int total=routes+1;
 
-inline int tile_height(int m) {
+inline int tile_height(int m,bool block=false) {
     if(m<=192) return m<=112?8:16;
+    // Prefill with 128-column scales accumulates after every K panel.
+    // A 32-row tile bounds register and shared-memory demand on SM90.
+    if(block) return 32;
     if(m<1536) return m<992?32:48;
     return m<7680?64:96;
 }
 
-inline int capacity(int m) {
-    return m*routes<=256?m*routes:256+(m*routes-256)/tile_height(m);
+inline int capacity(int m,bool block=false) {
+    return m*routes<=256?m*routes:256+(m*routes-256)/tile_height(m,block);
 }
 
 inline size_t bytes(int m) {
     if(m<1 || m>8192) return 0;
-    constexpr size_t per_token=total*(hidden*sizeof(float)+width+sizeof(float))+routes*sizeof(int);
-    return size_t(m)*per_token+(1+capacity(m))*sizeof(int4);
+    constexpr size_t per_token=total*(hidden*sizeof(float)+width+4*sizeof(float))+routes*sizeof(int);
+    // The block path has the smaller tile height, so it bounds both layouts.
+    return size_t(m)*per_token+(1+capacity(m,true))*sizeof(int4);
 }
 
 struct Panel {
@@ -37,20 +41,22 @@ struct Panel {
 struct Routes {
     const int *ids;
     bool prepared=false;
+    // Non-null selects routed block quantization. When prepared, route_plan also packed this input.
+    const float *block_input=nullptr;
 };
 
 struct Workspace {
     int4 *tiles;
-    int *sorted;
+    int *sorted; // Direct expert IDs in Top-8 order for prepared warp decode, sorted ranks otherwise.
     float *terms;
     int8_t *hq;
     float *hs;
     int m;
 };
 
-inline Workspace layout(void *base,int m) {
+inline Workspace layout(void *base,int m,bool block=false) {
     auto tiles=static_cast<int4*>(base);
-    auto sorted=reinterpret_cast<int*>(tiles+capacity(m)+1);
+    auto sorted=reinterpret_cast<int*>(tiles+capacity(m,block)+1);
     auto terms=reinterpret_cast<float*>(sorted+m*routes);
     auto hq=reinterpret_cast<int8_t*>(terms+m*total*hidden);
     auto hs=reinterpret_cast<float*>(hq+m*total*width);
@@ -88,25 +94,86 @@ __global__ void reduce(Reduction pending,float4 *y,int m) {
     y[t]=pending.sum_at(t/(hidden/4),t%(hidden/4),m);
 }
 
-template<bool Gate,int Rows>
+// The four-stage Gate pipeline is for short block-scaled tiles only.
+constexpr int gate_depth=4;
+constexpr int down_depth=2;
+constexpr int prefill_depth=2;
+
+// The weight panels stream through L2. Prefer keeping activations and scales.
+__device__ __forceinline__ void stream_weight(unsigned dst,const int8_t *src) {
+    unsigned long long hint;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(hint));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0],[%1],16,%2;" ::
+                 "r"(dst),"l"(src),"l"(hint):"memory");
+}
+template<bool Gate,int Rows,bool Block>
 __device__ __forceinline__ void stage(unsigned dst,const int8_t *matrix,
-                                      const int8_t *const (&src)[(Rows+15)/16],int p) {
+                                      const int8_t *const (&src)[(Rows+15)/16],int p,int limit) {
     constexpr int K=Gate?hidden:width;
-    const int row=threadIdx.x/8,seg=threadIdx.x%8;
+    const int row=(threadIdx.x%128)/8,seg=threadIdx.x%8;
     const int offset=p+seg*16;
     #pragma unroll
     for(int i=0;i<64;i+=16) {
         int channel=Gate?i/2+row%8+(row/8)*width:i+row;
-        asm volatile("cp.async.cg.shared.global [%0],[%1],16;"
-            :: "r"(dst+swizzle(i+row,seg)),"l"(matrix+channel*K+offset) : "memory");
+        if constexpr(Block && (Rows==8 || Rows==32))
+            stream_weight(dst+swizzle(i+row,seg),matrix+channel*K+offset);
+        else
+            asm volatile("cp.async.cg.shared.global [%0],[%1],16;"
+                :: "r"(dst+swizzle(i+row,seg)),"l"(matrix+channel*K+offset) : "memory");
     }
     #pragma unroll
     for(int i=0;i<Rows;i+=16) {
-        if(Rows>=16 || row<Rows)
+        // Zero-fill inactive rows instead of duplicating the last live input.
+        if constexpr(Block && Rows==8) {
+            if(row<8) copy16(dst+8192+swizzle(row,seg),src[0]+offset,row<limit);
+        } else if constexpr(Block && Rows==32 && Gate) {
+            copy16(dst+8192+swizzle(i+row,seg),src[i/16]+offset,i+row<limit);
+        } else if(Rows>=16 || row<Rows)
             asm volatile("cp.async.cg.shared.global [%0],[%1],16;"
                 :: "r"(dst+8192+swizzle(i+row,seg)),"l"(src[i/16]+offset) : "memory");
     }
 }
+
+// Gate writes only the first m*9*512 floats of terms; down reuses the rest after quant_mid128.
+__host__ __device__ inline int8_t *routed_input(Workspace ws) {
+    return reinterpret_cast<int8_t*>(ws.terms+ws.m*total*width);
+}
+__host__ __device__ inline float *routed_scales(Workspace ws) {
+    return reinterpret_cast<float*>(routed_input(ws)+ws.m*hidden);
+}
+static_assert(total*(hidden-width)*sizeof(float)>=hidden+hidden/128*sizeof(float));
+
+__device__ __forceinline__ float group_scale128(float4 v) {
+    float peak=__uint_as_float(__reduce_max_sync(0xffffffff,__float_as_uint(peak4(v))));
+    return peak_scale(peak);
+}
+
+__global__ void quant_input128(const float4 *__restrict__ x,int *__restrict__ q,float *__restrict__ scales) {
+    int i=(blockIdx.y*4+blockIdx.x)*128+threadIdx.x;
+    float4 v=x[i];
+    float s=group_scale128(v);
+    if(!(threadIdx.x&31)) scales[i/32]=s;
+    q[i]=pack4(v,__frcp_rn(s));
+}
+
+// Signal the next grid before consuming Gate. Do not mark the PDL-produced
+// input (or grouped xs below) restrict. A read-only load can move before wait.
+template<bool Linked>
+__global__ void quant_mid128(const float4 *x,int *__restrict__ q,float *__restrict__ scales) {
+    if constexpr(Linked) {
+        cudaTriggerProgrammaticLaunchCompletion();
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+    int i=blockIdx.x*128+threadIdx.x;
+    float4 v=x[i];
+    // Each of 4 warps owns one K block. The shared expert keeps its original one-scale-per-token path.
+    bool routed=blockIdx.x<(gridDim.x/total)*routes;
+    float s=routed?group_scale128(v):peak_scale(block_peak<128>(peak4(v)));
+    if(!(threadIdx.x&31)) scales[i/32]=s;
+    q[i]=pack4(v,__frcp_rn(s));
+}
+
+#include "warp_decode.cuh"
 
 struct Views {
     CUtensorMap x,routed,shared;
@@ -114,22 +181,43 @@ struct Views {
 
 struct Simple {};
 
+// Every lane in this warpgroup sees the same tile. The first 16 output
+// rows use the same accumulator layout for m64n16 and m64n32.
+template<int Rows,bool Block>
+__device__ __forceinline__ void expert_product(float (&product)[Rows/2],unsigned at,int live) {
+    if constexpr(Block && Rows==32) {
+        if(live<=16) {
+            float partial[8]={};
+            multiply_tile(partial,at,at+8192);
+            #pragma unroll
+            for(int i=0;i<8;i++) product[i]=partial[i];
+            return;
+        }
+    }
+    multiply_tile(product,at,at+8192);
+}
+
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows>
+template<bool Gate,int Rows,bool Block>
 __global__ __launch_bounds__(128)
-void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel experts,
+void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
+    // Traverse expert groups first to interleave unused capacity with useful
+    // CTAs, and keep adjacent tiles of the same expert near each other.
+    constexpr bool transposed=Block && Rows==8;
+    const int column=transposed?blockIdx.y:blockIdx.x;
+    const int group=transposed?blockIdx.x:blockIdx.y;
     constexpr int K=Gate?hidden:width;
     constexpr int Outputs=Gate?2*width:hidden;
     constexpr int Size=(64+Rows)*128;
     if constexpr(Gate && Rows<=16) cudaTriggerProgrammaticLaunchCompletion();
     const int routed=ws.tiles[0].x;
-    const bool common=int(blockIdx.y)>=routed;
-    const int start=(int(blockIdx.y)-routed)*Rows;
+    const bool common=group>=routed;
+    const int start=(group-routed)*Rows;
     if(common && start>=ws.m) return;
-    const int4 tile=common?make_int4(0,0,min(Rows,ws.m-start),0):ws.tiles[blockIdx.y+1];
+    const int4 tile=common?make_int4(0,0,min(Rows,ws.m-start),0):ws.tiles[group+1];
     const int lane=threadIdx.x%32,warp=threadIdx.x/32;
     auto sorted=[&](int row) {
         return common?ws.m*routes+start+row:tile.y+row;
@@ -142,28 +230,120 @@ void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel exp
         if constexpr(Gate) return sorted(row);
         return common?ws.m*routes+start+row:ws.sorted[tile.y+row];
     };
+    const bool blocked=Block && !common;
+    if constexpr(Block && Gate) {
+        if(blocked) { x=routed_input(ws); xs=routed_scales(ws); }
+    }
     const int8_t *src[(Rows+15)/16];
     #pragma unroll
     for(int j=0;j<Rows;j+=16) src[j/16]=x+input(min(j+int(threadIdx.x/8),tile.z-1))*K;
     const Panel weights=common?shared:experts;
-    const int offset=tile.x*Outputs+blockIdx.x*(Gate?32:64);
+    const int offset=tile.x*Outputs+column*(Gate?32:64);
     const int8_t *w=(Gate?weights.gu:weights.down)+size_t(offset)*K;
-    const float *scale=(Gate?weights.gs:weights.ds)+offset;
+    const float *scale=(Gate?weights.gs:weights.ds)+(blocked?(offset/128)*(K/128):offset);
     const int local=warp*(Gate?8:16)+lane/4;
-    const int col=blockIdx.x*(Gate?32:64)+local;
-    float sg=scale[local],su=scale[local+(Gate?width:8)];
+    const int col=column*(Gate?32:64)+local;
+    float sg=blocked?1.f:scale[local],su=blocked?1.f:scale[local+(Gate?width:8)];
     extern __shared__ __align__(1024) int8_t storage[];
     auto base=static_cast<unsigned>(__cvta_generic_to_shared(storage));
     float d[Rows/2]={};
-    if constexpr(!Gate && Rows<=16) cudaGridDependencySynchronize();
+    // Only weights are independent of quant_mid128. Fill two K panels first.
+    auto fetch=[&](int k) {
+        int row=threadIdx.x/8,seg=threadIdx.x%8;
+        unsigned at=base+k%down_depth*Size;
+        #pragma unroll
+        for(int i=0;i<64;i+=16) {
+            stream_weight(at+swizzle(row+i,seg),w+(row+i)*width+k*128+seg*16);
+        }
+    };
+    if constexpr(!Gate && Block && Rows==8) {
+        #pragma unroll
+        for(int i=0;i<down_depth;i++) fetch(i);
+    }
+    if constexpr(!Gate && Rows<=16) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
     int2 destinations[(Rows+31)/32];
     #pragma unroll
     for(int k=0;k<Rows;k+=32) {
         int r=min(k+lane,tile.z-1);
-        destinations[k/32]={output(r),__float_as_int(xs[input(r)])};
+        int source=input(r);
+        destinations[k/32]={output(r),blocked?source:__float_as_int(xs[source*((Block && !Gate)?4:1)])};
     }
+    // On short tiles each warp can cache every K scale before issuing the first MMA.
+    float wg=0.f,wu=0.f;
+    float xlo[2]={},xhi[2]={};
+    if constexpr(Block && Rows==8) {
+        if(blocked) {
+            int part=lane%(K/128);
+            wg=scale[part];
+            wu=Gate?scale[(width/128)*(K/128)+part]:wg;
+            #pragma unroll
+            for(int r=0;r<2;r++) {
+                int source=__shfl_sync(0xffffffff,destinations[0].y,(lane%4)*2+r);
+                auto s=xs+source*(K/128)+(lane/4)%(K/128);
+                xlo[r]=s[0];
+                if constexpr(Gate) xhi[r]=s[8];
+            }
+        }
+    }
+    // Each warp fills two rows. Pad by one float to stagger bank indices.
+    // The first stage barrier publishes the scales before accumulate().
+    __shared__ float cache[Block && Rows>8 && Gate?Rows:1][17];
+    if constexpr(Block && Rows>8 && Gate) {
+        if(blocked) {
+            wg=scale[lane%16];
+            wu=scale[64+lane%16];
+            #pragma unroll
+            for(int i=0;i<Rows;i+=8) {
+                int r=i+threadIdx.x/16;
+                int k=threadIdx.x%16;
+                int index=__shfl_sync(0xffffffff,destinations[i/32].y,r%32);
+                cache[r][k]=xs[index*16+k];
+            }
+        }
+    }
+    // Down has four scales per row, so a warp holds eight rows per register.
+    float midscale[Rows/8];
+    if constexpr(Block && Rows>8 && !Gate) {
+        if(blocked) {
+            wg=scale[lane%4];
+            #pragma unroll
+            for(int i=0;i<Rows/8;i++) {
+                int source=__shfl_sync(0xffffffff,destinations[i/4].y,(i%4)*8+lane/4);
+                midscale[i]=xs[source*4+lane%4];
+            }
+        }
+    }
+    auto accumulate=[&](const float (&product)[Rows/2],int part) {
+        if(blocked) {
+            // All output columns in a CTA lie in one 128-row block per projection.
+            float a=__shfl_sync(0xffffffff,wg,part);
+            float b=Gate?__shfl_sync(0xffffffff,wu,part):a;
+            #pragma unroll
+            for(int i=0;i<Rows/8;i++) {
+                #pragma unroll
+                for(int r=0;r<2;r++) {
+                    int row=i*8+(lane%4)*2+r;
+                    float sx;
+                    if constexpr(Rows==8) {
+                        sx=__shfl_sync(0xffffffff,part<8?xlo[r]:xhi[r],(part%8)*4+lane%4);
+                    } else if constexpr(Gate) {
+                        sx=cache[row][part];
+                    } else {
+                        sx=__shfl_sync(0xffffffff,midscale[i],(row%8)*4+part);
+                    }
+                    d[4*i+r]=fmaf(product[4*i+r],sx*a,d[4*i+r]);
+                    d[4*i+2+r]=fmaf(product[4*i+2+r],sx*b,d[4*i+2+r]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for(int i=0;i<Rows/2;i++) d[i]+=product[i];
+        }
+    };
     if constexpr(!Gate && Rows>=16) {
-        constexpr int Steps=3;
+        constexpr int Steps=Block && Rows==32?prefill_depth:3;
         __shared__ uint64_t ready[Steps];
         unsigned bar=unsigned(__cvta_generic_to_shared(ready));
         auto load=[&](int slot,int p) {
@@ -181,22 +361,63 @@ void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel exp
             for(int i=0;i<Steps-1;i++) load(i,128*i);
         }
         __syncthreads();
-        #pragma unroll 1
+        #pragma unroll (Block?4:1)
         for(int p=0;p<4;p++) {
             int read=p%Steps;
             if(p+(Steps-1)<4 && !threadIdx.x) load((p+Steps-1)%Steps,(p+Steps-1)*128);
             await_tile(bar+read*8,(p/Steps)&1);
             unsigned addr=base+read*Size;
             float product[Rows/2]={};
-            multiply_tile(product,addr,addr+8192);
+            expert_product<Rows,Block>(product,addr,tile.z);
             if(p<4-Steps) __syncthreads();
-            #pragma unroll
-            for(int i=0;i<Rows/2;i++) d[i]+=product[i];
+            accumulate(product,p);
+        }
+    } else if constexpr(Block && !Gate && Rows==8) {
+        auto copy=[&](int k) {
+            int row=threadIdx.x/8,seg=threadIdx.x%8;
+            unsigned at=base+k%down_depth*Size;
+            if(row<8) copy16(at+8192+swizzle(row,seg),src[0]+k*128+seg*16,row<tile.z);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        };
+        #pragma unroll
+        for(int i=0;i<down_depth;i++) copy(i);
+        #pragma unroll
+        for(int i=0;i<4;i++) {
+            asm volatile("cp.async.wait_group %0;" :: "n"(down_depth-1):"memory");
+            __syncthreads();
+            unsigned at=base+i%down_depth*Size;
+            float product[4]={};
+            multiply_tile(product,at,at+8192);
+            accumulate(product,i);
+            if(i+down_depth<4) {
+                __syncthreads();
+                fetch(i+down_depth);
+                copy(i+down_depth);
+            } else asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+    } else if constexpr(Block && Gate && (Rows==8 || Rows==32)) {
+        constexpr int Depth=Rows==8?gate_depth:prefill_depth;
+        #pragma unroll
+        for(int i=0;i<Depth-1;i++) {
+            stage<true,Rows,true>(base+i*Size,w,src,i*128,tile.z);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+        #pragma unroll
+        for(int i=0;i<K/128;i++) {
+            asm volatile("cp.async.wait_group %0;" :: "n"(Depth-2) : "memory");
+            __syncthreads();
+            int next=i+Depth-1;
+            if(next<K/128) stage<true,Rows,true>(base+(next%Depth)*Size,w,src,next*128,tile.z);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            unsigned at=base+(i%Depth)*Size;
+            float product[Rows/2]={};
+            expert_product<Rows,Block>(product,at,tile.z);
+            accumulate(product,i);
         }
     } else {
         #pragma unroll
         for(int j=0;j<2;j++) {
-            stage<Gate,Rows>(base+j*Size,w,src,j*128);
+            stage<Gate,Rows,Block>(base+j*Size,w,src,j*128,tile.z);
             asm volatile("cp.async.commit_group;" ::: "memory");
         }
         unsigned read=0,write=2*Size;
@@ -204,12 +425,11 @@ void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel exp
         for(int p=0;p<K;p+=128) {
             asm volatile("cp.async.wait_group 1;" ::: "memory");
             __syncthreads();
-            if(p+256<K) stage<Gate,Rows>(base+write,w,src,p+256);
+            if(p+256<K) stage<Gate,Rows,Block>(base+write,w,src,p+256,tile.z);
             asm volatile("cp.async.commit_group;" ::: "memory");
             float product[Rows/2]={};
             multiply_tile(product,base+read,base+read+8192);
-            #pragma unroll
-            for(int i=0;i<Rows/2;i++) d[i]+=product[i];
+            accumulate(product,p/128);
             write=read;
             read=read==2*Size?0:read+Size;
         }
@@ -220,7 +440,7 @@ void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel exp
         for(int r=0;r<2;r++) {
             int row=i*8+(lane%4)*2+r;
             int index=__shfl_sync(0xffffffff,destinations[i/4].x,row&31);
-            float s=__int_as_float(__shfl_sync(0xffffffff,destinations[i/4].y,row&31));
+            float s=blocked?1.f:__int_as_float(__shfl_sync(0xffffffff,destinations[i/4].y,row&31));
             if(row>=tile.z) continue;
             float g=(d[4*i+r]*sg)*s,u=(d[4*i+2+r]*su)*s;
             if constexpr(Gate) {
@@ -233,14 +453,17 @@ void grouped(const int8_t *__restrict__ x,const float *__restrict__ xs,Panel exp
     }
 }
 
-template<int Rows>
+template<int Rows,bool Block>
 inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                    Panel routed,Panel common,Workspace ws) {
     constexpr int size=3*(64+Rows)*128;
+    constexpr int panel=(64+Rows)*128;
+    constexpr int down_size=Block && Rows==8?down_depth*panel:Block && Rows==32?prefill_depth*panel:size;
+    constexpr int gate_size=Block && Rows==8?gate_depth*panel:Block && Rows==32?prefill_depth*panel:size;
     if constexpr(size>=48*1024) {
-        static const auto up=cudaFuncSetAttribute(grouped<true,Rows>,cudaFuncAttributeMaxDynamicSharedMemorySize,size);
+        static const auto up=cudaFuncSetAttribute(grouped<true,Rows,Block>,cudaFuncAttributeMaxDynamicSharedMemorySize,size);
         if(up!=cudaSuccess)return up;
-        static const auto down=cudaFuncSetAttribute(grouped<false,Rows>,cudaFuncAttributeMaxDynamicSharedMemorySize,size);
+        static const auto down=cudaFuncSetAttribute(grouped<false,Rows,Block>,cudaFuncAttributeMaxDynamicSharedMemorySize,size);
         if(down!=cudaSuccess)return down;
     }
     Feed<false,Rows> maps{};
@@ -249,19 +472,23 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
            describe(maps.routed,routed.down,256*hidden,width,64)!=CUDA_SUCCESS ||
            describe(maps.shared,common.down,hidden,width,64)!=CUDA_SUCCESS) return cudaErrorInvalidValue;
     }
-    int groups=capacity(ws.m)+(ws.m+Rows-1)/Rows;
+    int groups=capacity(ws.m,Block)+(ws.m+Rows-1)/Rows;
     if(ids) q4_plan::plan<Rows><<<q4_plan::partitions<Rows>,q4_plan::workers<Rows>,0,stream>>>(
         ids,ws.sorted,ws.tiles,ws.m*routes);
-    grouped<true,Rows><<<dim3(width/32,groups),128,size,stream>>>(x,xs,routed,common,ws,{});
+    auto grid=[&](int columns) {
+        return Block && Rows==8?dim3(groups,columns):dim3(columns,groups);
+    };
+    grouped<true,Rows,Block><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
     auto values=reinterpret_cast<float4*>(ws.terms);
     auto quant=reinterpret_cast<int*>(ws.hq);
     if constexpr(Rows<=16) {
-        auto status=dependent(stream,ws.m*total,128,0,quant_vec<1,true>,values,quant,ws.hs);
+        auto status=dependent(stream,ws.m*total,128,0,Block?quant_mid128<true>:quant_vec<1,true>,values,quant,ws.hs);
         if(status!=cudaSuccess) return status;
-        return dependent(stream,dim3(hidden/64,groups),128,size,grouped<false,Rows>,ws.hq,ws.hs,routed,common,ws,maps);
+        return dependent(stream,grid(hidden/64),128,down_size,grouped<false,Rows,Block>,ws.hq,ws.hs,routed,common,ws,maps);
     }
-    quant_vec<1><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
-    grouped<false,Rows><<<dim3(hidden/64,groups),128,size,stream>>>(ws.hq,ws.hs,routed,common,ws,maps);
+    if constexpr(Block) quant_mid128<false><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
+    else quant_vec<1><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
+    grouped<false,Rows,Block><<<dim3(hidden/64,groups),128,down_size,stream>>>(ws.hq,ws.hs,routed,common,ws,maps);
     return cudaGetLastError();
 }
 
@@ -271,21 +498,32 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
                             const int8_t *shared_gu,const float *shared_gs,
                             const int8_t *shared_down,const float *shared_ds,const float *gate,
                             Reduction *pending) {
-    if(!bytes(m) || !x || !xs || !plan.ids || (plan.prepared && m>8) || !scores || !gu || !gs || !down || !ds || !y ||
+    if(!bytes(m) || !x || !xs || !plan.ids || (plan.prepared && m>(plan.block_input?32:8)) ||
+       !scores || !gu || !gs || !down || !ds || !y ||
        !workspace || !shared_gu || !shared_gs || !shared_down || !shared_ds || !gate)
         return cudaErrorInvalidValue;
     const Panel expert{gu,gs,down,ds},shared{shared_gu,shared_gs,shared_down,shared_ds};
-    Workspace ws=layout(workspace,m);
+    Workspace ws=layout(workspace,m,plan.block_input!=nullptr);
     const int *ids=plan.prepared?nullptr:plan.ids;
-    cudaError_t status;
-    switch(tile_height(m)) {
-        case 8: status=launch<8>(stream,x,xs,ids,expert,shared,ws); break;
-        case 16: status=launch<16>(stream,x,xs,ids,expert,shared,ws); break;
-        case 32: status=launch<32>(stream,x,xs,ids,expert,shared,ws); break;
-        case 48: status=launch<48>(stream,x,xs,ids,expert,shared,ws); break;
-        case 96: status=launch<96>(stream,x,xs,ids,expert,shared,ws); break;
-        default: status=launch<64>(stream,x,xs,ids,expert,shared,ws);
+    if(plan.block_input && !plan.prepared) {
+        quant_input128<<<dim3(4,m),128,0,stream>>>(reinterpret_cast<const float4*>(plan.block_input),
+                reinterpret_cast<int*>(routed_input(ws)),routed_scales(ws));
     }
+    auto dispatch=[&](auto mode) {
+        constexpr bool Block=decltype(mode)::value;
+        const int rows=tile_height(m,Block);
+        if(rows==8) return launch<8,Block>(stream,x,xs,ids,expert,shared,ws);
+        if(rows==16) return launch<16,Block>(stream,x,xs,ids,expert,shared,ws);
+        if constexpr(!Block) {
+            if(rows==48) return launch<48,false>(stream,x,xs,ids,expert,shared,ws);
+            if(rows==64) return launch<64,false>(stream,x,xs,ids,expert,shared,ws);
+            if(rows==96) return launch<96,false>(stream,x,xs,ids,expert,shared,ws);
+        }
+        return launch<32,Block>(stream,x,xs,ids,expert,shared,ws);
+    };
+    auto status=plan.block_input && warp_rows(m)
+        ?launch_warp(stream,x,xs,plan.prepared?ws.sorted:plan.ids,expert,shared,ws)
+        :plan.block_input?dispatch(std::true_type{}):dispatch(std::false_type{});
     if(status!=cudaSuccess)return status;
     Reduction result{reinterpret_cast<const float4*>(ws.terms),scores,gate};
     if(pending) *pending=result;

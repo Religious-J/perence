@@ -23,6 +23,10 @@ int main() {
     for(int m=1;m<=max_m;m++) {
         int rows=tile_height(m);
         int levels=std::min(8*m,256);
+        int block=tile_height(m,true);
+        if(block!=(m<=192?rows:32) || capacity(m,true)!=levels+(8*m-levels)/block)return 8;
+        size_t terms=size_t(m)*(9*(2048*sizeof(float)+512+4*sizeof(float))+8*sizeof(int));
+        if(bytes(m)<terms+(1+std::max(capacity(m),capacity(m,true)))*sizeof(int4))return 9;
         if(rows%8 || bytes(m)<=bytes(m-1) || capacity(m)!=levels+(8*m-levels)/rows)return 6;
     }
     Buffer<int8_t> w((active+1)*first),u((active+1)*second),x(hidden*max_m);
