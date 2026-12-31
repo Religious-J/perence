@@ -431,6 +431,21 @@ impl Worker {
     }
 
     fn finish_prompts(&mut self, work: &Work, out: Output, first: usize) -> Result<(usize, bool)> {
+        // The entire dispatch uses the most expressive requested readout.
+        // Count physical output rows, including unchecked proposals.
+        let rows = first
+            + if work.prompt.emit {
+                work.prompt.count
+            } else {
+                0
+            };
+        let engine = &self.metrics.engine;
+        match out {
+            Output::None => {}
+            Output::Greedy => engine.greedy(rows),
+            Output::Ranked => engine.ranked(rows),
+            Output::Logits => engine.logits(rows),
+        }
         let mut emitted = 0;
         let mut snapshot = false;
         let saves = crate::policy::snapshot_mask(
@@ -750,6 +765,7 @@ impl Worker {
             s.lookahead.observe(steps, s.accepted - prior);
         }
         let commit_at = Instant::now();
+        self.metrics.engine.sampled(commit_at - sample_at);
         if steps > 0 {
             self.dev.commit(&take)?;
         }

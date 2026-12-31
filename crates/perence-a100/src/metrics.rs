@@ -547,6 +547,12 @@ mod tests {
         m.engine
             .backlog(2, Duration::from_millis(57), Duration::from_millis(1200));
         m.engine.encoded(3, elapsed);
+        m.engine.greedy(17);
+        m.engine.greedy(3);
+        m.engine.ranked(13);
+        m.engine.logits(9);
+        m.engine.sampled(Duration::from_micros(95));
+        m.engine.sampled(Duration::from_micros(4905));
         let text = m.render(true, 16, 64, 1, 80, Duration::from_secs(120));
         for item in [
             "waiting_requests 7",
@@ -554,6 +560,11 @@ mod tests {
             "oldest_waiting_seconds 0.057",
             "oldest_prefill_seconds 1.2",
             "encoded_images_total 3",
+            "greedy_rows_total 20",
+            "ranked_rows_total 13",
+            "full_logit_rows_total 9",
+            "decode_sampling_seconds_count 2",
+            "decode_sampling_seconds_sum 0.005",
             "vision_encode_seconds_count 1",
             "vision_encode_seconds_sum 0.027",
             "running_requests 5",

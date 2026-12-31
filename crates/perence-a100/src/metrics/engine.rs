@@ -11,6 +11,10 @@ pub(crate) struct Engine {
     oldest_prefill_us: AtomicU64,
     images: AtomicU64,
     encoding: Histogram,
+    greedy_rows: AtomicU64,
+    ranked_rows: AtomicU64,
+    logit_rows: AtomicU64,
+    sampling: Histogram,
     prefill: AtomicU64,
     decode: AtomicU64,
     capacity: AtomicU64,
@@ -69,6 +73,22 @@ impl Engine {
     pub(crate) fn encoded(&self, images: usize, elapsed: std::time::Duration) {
         self.images.fetch_add(images as u64, Relaxed);
         self.encoding.observe(elapsed.as_micros() as u64);
+    }
+
+    pub(crate) fn greedy(&self, rows: usize) {
+        self.greedy_rows.fetch_add(rows as u64, Relaxed);
+    }
+
+    pub(crate) fn ranked(&self, rows: usize) {
+        self.ranked_rows.fetch_add(rows as u64, Relaxed);
+    }
+
+    pub(crate) fn logits(&self, rows: usize) {
+        self.logit_rows.fetch_add(rows as u64, Relaxed);
+    }
+
+    pub(crate) fn sampled(&self, elapsed: std::time::Duration) {
+        self.sampling.observe(elapsed.as_micros() as u64);
     }
 
     pub(crate) fn admitted(&self, wait: std::time::Duration) {
@@ -218,6 +238,25 @@ impl Engine {
             "Decode steps explicitly prioritized over eligible prefill requests.",
             &self.deferrals,
         );
+        counter(
+            t,
+            "greedy_rows_total",
+            "Target output rows returned as greedy token IDs, including verification rows.",
+            &self.greedy_rows,
+        );
+        counter(
+            t,
+            "ranked_rows_total",
+            "Target output rows returned as up to 32 ranked candidates, including verification rows.",
+            &self.ranked_rows,
+        );
+        counter(
+            t,
+            "full_logit_rows_total",
+            "Target output rows copied as full vocabulary scores to the host, including verification rows.",
+            &self.logit_rows,
+        );
+        self.sampling.render(t,"decode_sampling_seconds","Host sampling, grammar updates and token delivery per decode or mixed step, excluding KV commit.");
         self.queue.render(
             t,
             "queue_duration_seconds",
