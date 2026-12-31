@@ -20,14 +20,14 @@ int main() {
             }
             for(auto model:{cfg,row}) {
                 bool on=want && v==130101;
-                if(model.gdn_width(0,2048,2,1024)!=(on?1024:0) ||
-                   model.gdn_width(7,1024,0,0)!=(on?1024:0) ||
-                   model.gdn_width(512,2048,4,512)!=(on?512:0))return 8;
-                for(auto ignored:{model.gdn_width(0,1024,2,512),model.gdn_width(0,2047,2,1024),
-                         model.gdn_width(0,2050,2,1025),model.gdn_width(0,2046,2,1023),
-                         model.gdn_width(0,2304,2,1152),model.gdn_width(512,768,0,0),
-                         model.gdn_width(128,0,0,0),model.gdn_width(0,2048,0,0),
-                         model.gdn_width(513,2048,0,0)})
+                if(model.prompt_span(0,2048,2,1024)!=(on?1024:0) ||
+                   model.prompt_span(7,1024,0,0)!=(on?1024:0) ||
+                   model.prompt_span(512,2048,4,512)!=(on?512:0))return 8;
+                for(auto ignored:{model.prompt_span(0,1024,2,512),model.prompt_span(0,2047,2,1024),
+                         model.prompt_span(0,2050,2,1025),model.prompt_span(0,2046,2,1023),
+                         model.prompt_span(0,2304,2,1152),model.prompt_span(512,768,0,0),
+                         model.prompt_span(128,0,0,0),model.prompt_span(0,2048,0,0),
+                         model.prompt_span(513,2048,0,0)})
                     if(ignored)return 9;
             }
             for(int n:{128,239,255,256,272,511,512,1008,1024,1040,2048}) {

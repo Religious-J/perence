@@ -1028,7 +1028,8 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
                         const Raw *__restrict__ qkv,const float *__restrict__ query,
                         Cache cache,const int *__restrict__ top,
                         Raw *__restrict__ output,float2 *__restrict__ stats,int len=1) {
-    static_assert(std::is_same_v<Raw,float> || (Split && Warps==4));
+    static_assert(std::is_same_v<Raw,float> ||
+                  (std::is_same_v<Raw,BF> && Warps==4 && (Split || std::is_pointer_v<Cache>)));
     constexpr bool fused=Split && Warps>1,dense=!Split && Warps>1;
     constexpr bool staged=!dense && !std::is_pointer_v<Cache>;
     constexpr int width=dense?8192:4096;

@@ -416,8 +416,22 @@ struct Engine:Device {
             size_t first=size_t(layer/4)*layer_span*256;
             auto run=[&](auto cache){
                 qkv_store<<<dim3(18,m),128,0,stream>>>(rows,pages,raw,l.qn,l.kn,aux,cache);
-                launch_index(stream,rows,pages,ix,l.iqn,l.ikn,raw_keys+first*raw_width,keys+first*32,
-                             m,m,stride,scores,top,width);
+                auto *index_raw=raw_keys+first*raw_width;
+                auto *index_blocks=keys+first*32;
+                if constexpr(std::is_pointer_v<decltype(cache)>) {
+                    if(tail) {
+                        int n=batch*len;
+                        if(n) launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,
+                                           n,len,stride,scores,top,width);
+                        // A packed tail has several spans. Preserve len=0 in
+                        // the indexer to keep the previous-page filter local.
+                        launch_index(stream,rows+n,pages,ix+n*width,l.iqn,l.ikn,index_raw,index_blocks,
+                                     tail,span==tail?tail:0,stride,scores,top+n*512,width);
+                        return hopper::packed_qsa(stream,rows,pages,raw,aux,cache,top,bf_input,n,tail,
+                                                   span,bytes,gated,scores);
+                    }
+                }
+                launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,m,m,stride,scores,top,width);
                 sparse80::grouped<true,4><<<m*2,128,bytes,stream>>>(rows,pages,raw,aux,cache,top,bf_input,nullptr);
             };
             if(arena.scales()) run(hopper::History{reinterpret_cast<int8_t*>(kv)+first*1024,arena.scales()+first*4});
@@ -638,9 +652,10 @@ struct Engine:Device {
         q4::experts::Reduction pending{};
 #ifdef PERENCE_HOPPER
         const bool prompt=h20.pack_prompt(batch,len,tail,pack.count,verify) && workspace;
-        const int packed_width=workspace && (!n || verify) ? h20.gdn_width(n,tail,pack.count,pack.width) : 0;
-        const int bytes=prompt && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
-                                                   : sparse80::short_bytes<BF*,BF>()) : 0;
+        const int packed_width=workspace && (!n || verify) ? h20.prompt_span(n,tail,pack.count,pack.width) : 0;
+        const bool dense=prompt || (packed_width && !arena.scales());
+        const int bytes=dense && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
+                                                  : sparse80::short_bytes<BF*,BF>()) : 0;
         if(exchange.use(m,tail,outputs,mode,batch)) {
             decode_embeddings<<<dim3(9,m),256,0,stream>>>(exchange.mapped,embedding,images,rows,ngrams,res);
         } else
