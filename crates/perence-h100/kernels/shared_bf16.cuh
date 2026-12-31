@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda/atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -74,6 +75,99 @@ __global__ void shared_decode(const float *x,const BF *router,const BF *gu,
             mid[(row+8)*512+col]=product(g.z,u.z);
             mid[(row+8)*512+col+1]=product(g.w,u.w);
         }
+    }
+}
+
+// The single-row HC already packed its result. Read the two weight
+// panels before waiting for it, then reuse one activation for Gate and Up.
+__global__ __launch_bounds__(512,2)
+void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *mid,experts::Workspace ws,
+                   const float *x,const BF *gate_w,float *raw,float *scores) {
+    int t=threadIdx.x,lane=t%32,warp=t/32;
+    if(blockIdx.x>=96) {
+        cudaGridDependencySynchronize();
+        if(blockIdx.x==96) {
+            float4 v=reinterpret_cast<const float4*>(x)[t];
+            experts::pack_group(v,reinterpret_cast<int*>(experts::routed_input(ws)),
+                                experts::routed_scales(ws),t,true);
+        } else {
+            __shared__ float partial[8];
+            float z=0;
+            if(t<256) {
+                #pragma unroll
+                for(int i=0;i<8;i++) z=fmaf(float(BF(x[t+i*256])),float(gate_w[t+i*256]),z);
+                z=warp_sum(z);
+                if(!lane) partial[warp]=z;
+            }
+            __syncthreads();
+            if(!warp) {
+                z=warp_sum(t<8?partial[t]:0.f);
+                if(!t) raw[0]=z;
+            }
+        }
+        return;
+    }
+    bool route=blockIdx.x<32;
+    int col=(route?blockIdx.x:blockIdx.x-32)*8;
+    int k=warp*32+(lane%4)*8;
+    auto *w=(route?router:gu)+(col+lane/4)*2048+k;
+    // Leave one of four panels until after the wait. This reduces the
+    // simultaneous weight traffic with the preceding HC projection.
+    constexpr int Early=3;
+    uint4 gate[4],up[4];
+    #pragma unroll
+    for(int i=0;i<Early;i++) {
+        gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
+        if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
+    }
+    cudaGridDependencySynchronize();
+    float4 g{},u{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto v=hc80::fetch16(input+k+i*512);
+        if(i>=Early) {
+            gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
+            if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
+        }
+        hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
+        hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
+        if(!route) {
+            hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
+            hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+        }
+    }
+    __shared__ float4 sums[16][4];
+    if(lane<4) sums[warp][lane]={g.x,g.y,u.x,u.y};
+    __syncthreads();
+    if(warp) return;
+    if(t<4) {
+        #pragma unroll
+        for(int i=1;i<16;i++) {
+            float4 v=sums[i][t];
+            g.x+=v.x; g.y+=v.y;
+            u.x+=v.z; u.y+=v.w;
+        }
+        col+=2*t;
+        if(route) {
+            *reinterpret_cast<float2*>(low+col)={__uint_as_float(bf16_key(float(BF(g.x)),col)),
+                                                __uint_as_float(bf16_key(float(BF(g.y)),col+1))};
+        } else {
+            mid[col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
+            mid[col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+        }
+    }
+    if(!route) return;
+    // Release all 32 partial rows before the final warp reads low.
+    // No CTA spins, so occupancy cannot deadlock the grid.
+    __syncwarp();
+    int ticket=0;
+    if(!t) {
+        cuda::atomic_ref<int,cuda::thread_scope_device> counter(ws.tiles[0].x);
+        ticket=counter.fetch_add(1,cuda::memory_order_acq_rel);
+    }
+    if(__shfl_sync(0xffffffff,ticket,0)==31) {
+        __syncwarp();
+        best_eight<true>(low,ws.sorted,scores,t,0);
     }
 }
 

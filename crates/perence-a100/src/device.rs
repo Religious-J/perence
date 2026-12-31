@@ -414,12 +414,30 @@ impl Device {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
-            if format == Format::Fp8
+            let owned = format == Format::Fp8
                 && file
                     .metadata()
-                    .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
-            {
-                crate::resident::overlap(&image.data()[table_offset..], create)?;
+                    .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() });
+            let enabled = |key: &str| {
+                std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"))
+            };
+            let lock = enabled("PERENCE_LOCK_PLE");
+            ensure!(
+                !lock || (owned && ngram_lut.is_some()),
+                "PERENCE_LOCK_PLE needs a user-owned official FP8 PLE mapping"
+            );
+            if owned {
+                let data = &image.data()[table_offset..];
+                // mlock is opt-in: the H8 table occupies about 19 GiB on this
+                // model. The Image owns the mapping and munmap releases the lock.
+                if lock {
+                    crate::resident::lock_table(data)?;
+                    eprintln!("ple_locked_bytes={}", data.len());
+                    create()?;
+                } else {
+                    let warm = ngram_lut.is_some() && enabled("PERENCE_WARM_PLE");
+                    crate::resident::overlap(data, warm, create)?;
+                }
             } else {
                 create()?;
             }

@@ -6,13 +6,38 @@ inline dim3 a100_route_grid(int m) {
     return dim3(m,m<=32?2:1);
 }
 
+// Inputs have already been rounded to BF16. Fold signed zeros together
+// and prefer the lowest index on ties.
+__device__ __forceinline__ unsigned bf16_key(float x,int id) {
+    unsigned b=__float_as_uint(x);
+    unsigned k=x==0?0x80000000u:(b>>31?~b:b^0x80000000u);
+    return (k&0xffff0000u)|(0xffffu-id);
+}
+
+__device__ __forceinline__ float bf16_score(unsigned k) {
+    return __uint_as_float(k>>31?(k^0x80000000u)&0xffff0000u:(~k)&0xffff0000u);
+}
+
+template<bool Packed=false>
 __device__ __forceinline__ void best_eight(const float *logits,int *ids,float *scores,int t,int b) {
     unsigned keys[8];
-    #pragma unroll
-    for(int j=0;j<8;j++){
-        float v=logits[b*256+t+j*32];
-        unsigned bits=__float_as_uint(v);
-        keys[j]=v==0?0x80000000u:(bits>>31?~bits:bits^0x80000000u);
+    if constexpr(Packed) {
+        auto p=reinterpret_cast<const float4*>(logits);
+        #pragma unroll
+        for(int i=0;i<2;i++) {
+            float4 r=p[i*32+t];
+            keys[4*i]=__float_as_uint(r.x);
+            keys[4*i+1]=__float_as_uint(r.y);
+            keys[4*i+2]=__float_as_uint(r.z);
+            keys[4*i+3]=__float_as_uint(r.w);
+        }
+    } else {
+        #pragma unroll
+        for(int j=0;j<8;j++){
+            float v=logits[b*256+t+j*32];
+            unsigned bits=__float_as_uint(v);
+            keys[j]=v==0?0x80000000u:(bits>>31?~bits:bits^0x80000000u);
+        }
     }
     float top=0.f;
     #pragma unroll
@@ -25,13 +50,16 @@ __device__ __forceinline__ void best_eight(const float *logits,int *ids,float *s
             k=max(k,keys[j]);
         }
         unsigned high=__reduce_max_sync(0xffffffff,k);
-        int best=__reduce_min_sync(0xffffffff,k==high?id:256);
+        int best;
+        if constexpr(Packed) {
+            best=0xffff-(high&0xffff);
+        } else best=__reduce_min_sync(0xffffffff,k==high?id:256);
         if(t==r) {
             ids[b*8+r]=best;
-            top=__uint_as_float(high>>31?high^0x80000000u:~high);
+            top=Packed?bf16_score(high):__uint_as_float(high>>31?high^0x80000000u:~high);
         }
         #pragma unroll
-        for(int j=0;j<8;j++) if(t+32*j==best) keys[j]=0;
+        for(int j=0;j<8;j++) if(Packed?keys[j]==high:t+32*j==best) keys[j]=0;
     }
     float highest=__shfl_sync(0xffffffff,top,0);
     float prob=t<8?__expf(top-highest):0.f;
