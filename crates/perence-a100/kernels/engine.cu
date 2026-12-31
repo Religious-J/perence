@@ -311,7 +311,6 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         if(head.bf16 && use_graphs && !use_draft) exchange.setup(stream);
 #endif
-        if(head.bf16 && use_draft) throw std::runtime_error("BF16 head requires --draft 0");
         prefix+="layers.1.ple.";
         key=bf(prefix+"key_proj.weight",8192*2048);
         value=bf(prefix+"value_proj.weight",2048*2048);
@@ -332,7 +331,7 @@ struct Engine:Device {
         if(drafting){
             static_assert(A100Draft::slot_values*sizeof(BF)==(10ull<<20));
             auto *ring=static_cast<BF*>(rings.init(slots));
-            draft.init(*this,embedding,head.w,head.scale,ring,logits,parts,limit);
+            draft.init(*this,embedding,head.w,head.scale,ring,logits,parts,limit,head.bf16);
             int count=std::min(slots,64)*8;
             committed=alloc<Row>(count);
             transitions.init(*this,draft.max_batch);
@@ -579,6 +578,8 @@ struct Engine:Device {
             auto side=sparse?l.index+(640-width)*2048:l.ab;
             auto output=sparse?ix:ab;
             bool tap=(verify || feed) && i>=20 && i<=36 && i%4==0;
+            // At layer entry x is the mix of the preceding layer's output (19,23,27,31,35).
+            if(tap && l.qkv.bf16) save_tap<<<dim3(2,m),256,0,stream>>>(x,taps,i/4-5);
 #ifdef PERENCE_HOPPER
             if(m==1 && l.qkv.bf16) {
                 int grid=(l.qkv.n+width)/8;

@@ -234,6 +234,21 @@ static void full(TestDevice &d) {
     REQUIRE(draft.propose(d,anchors,1,8)==cudaErrorInvalidValue);
     REQUIRE(draft.propose(d,anchors,65,7)==cudaErrorInvalidValue);
     REQUIRE(draft.propose(d,anchors,1,7,temperatures,nullptr)==cudaErrorInvalidValue);
+#ifdef PERENCE_HOPPER
+    {
+        A100Draft bf_draft{};
+        auto *bf_head=d.alloc<BF>(248320*2048);
+        bf_draft.init(d,embed,nullptr,nullptr,ring,scratch,parts,512,bf_head);
+        check(cudaStreamSynchronize(d.stream));
+        put(bf_head+2048*4242,std::vector<BF>{BF(1.f)});
+        REQUIRE(bf_draft.set_shortlist(d,nullptr,32)==cudaErrorInvalidValue);
+        for(int b:{1,8,32,64}) {
+            check(bf_draft.propose(d,anchors,b,3));
+            check(cudaStreamSynchronize(d.stream));
+            REQUIRE(readback(bf_draft.tokens,b*3)==std::vector<int>(b*3,4242));
+        }
+    }
+#endif
     auto run=[&] {
         check(draft.ingest(d,rows,taps,2));
         check(draft.propose(d,anchors,2,7,temperatures,uniforms));

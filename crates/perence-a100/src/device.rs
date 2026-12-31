@@ -326,7 +326,21 @@ impl Device {
         drafting: bool,
         target: (Format, KvCacheDType),
     ) -> Result<Self> {
-        let (format, cache) = target;
+        Self::open_with_draft(path, slots, capacity, chunk, graphs, drafting, (target.0, target.1, None))
+    }
+
+    pub(crate) fn open_with_draft(
+        path: &Path,
+        slots: usize,
+        capacity: usize,
+        chunk: usize,
+        graphs: bool,
+        drafting: bool,
+        target: (Format, KvCacheDType, Option<&Path>),
+    ) -> Result<Self> {
+        let (format, cache, draft) = target;
+        ensure!(draft.is_none() || (drafting && format == Format::Fp8 && path.is_dir()),
+                "DFlash2 requires --direct-safetensors and --draft 1..7");
         ensure!(
             format == Format::Fp8 || cache == KvCacheDType::BF16,
             "Ampere requires a BF16 cache"
@@ -339,11 +353,11 @@ impl Device {
         };
         ensure!((slots..=8192).contains(&chunk), "invalid batch size");
         ensure!(!drafting || chunk >= 8, "DFlash2 requires at least 8 rows");
-        let image = Input::open(format, path)?;
+        let image = Input::open(format, path, draft)?;
         let table = image.tensor(PLE_TABLE)?;
         let table_offset = table.offset;
         let ngram_lut = if table.kind == Kind::E4M3 {
-            ensure!(!drafting, "official FP8 image contains only the target, use --draft 0");
+            ensure!(!drafting || draft.is_some(), "official FP8 image contains only the target, use --draft 0");
             let bits = u16::from_le_bytes(image.bytes(crate::weights::PLE_SCALE)?.try_into()?);
             let scale = half::bf16::from_bits(bits).to_f32();
             ensure!(scale > 0.0 && scale <= f32::MAX / 448.0, "invalid PLE scale");
@@ -501,7 +515,7 @@ impl Device {
             index_reserved: reserved[1],
         };
         if let Some(stamp) = stamp {
-            direct::check_snapshot(path, stamp)?;
+            direct::check_snapshot(path, draft, stamp)?;
         }
         Ok(device)
     }

@@ -751,6 +751,12 @@ __global__ void finish(const Key *partial,float *out,int *ids,int parts) {
     }
 }
 
+// The BF16 draft shares the official target head. Round before selection.
+__global__ void round_head(float *logits) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    logits[i]=rounded(logits[i]);
+}
+
 inline void select(cudaStream_t s,float *logits,const int *map,Key *partial,
                    float *values,int *ids,int rows,int stride,int count,Projection p={}) {
     int parts=(count+2047)/2048;
@@ -837,6 +843,7 @@ struct A100Draft {
     } layers[5];
     draft80::Pointers k_norm,kv;
     const BF *embed,*fc,*hidden_norm,*final_norm,*projection,*pred,*succ;
+    const BF *bf_head=nullptr;
     const int8_t *head;
     const float *head_scales;
     BF *ring,*block,*norm,*residual;
@@ -855,8 +862,10 @@ struct A100Draft {
 
     template<class D>
     void init(D &d,const BF *embeddings,const int8_t *lm_head,const float *lm_scales,
-              BF *history,float *scores=nullptr,draft80::Key *parts=nullptr,int limit=0) {
-        if (!history || !embeddings || !lm_head || !lm_scales || d.slots<=0 || d.chunk<8)
+              BF *history,float *scores=nullptr,draft80::Key *parts=nullptr,int limit=0,
+              const BF *bf_lm_head=nullptr) {
+        bool invalid_head=bf_lm_head ? (lm_head || lm_scales) : (!lm_head || !lm_scales);
+        if (!history || !embeddings || invalid_head || d.slots<=0 || d.chunk<8)
             throw std::runtime_error("invalid DFlash2 capacity or projection");
         max_ingest=std::min(d.chunk,2048);
         max_batch=std::min({d.slots,d.chunk/8,64});
@@ -865,6 +874,7 @@ struct A100Draft {
         if(bool(scores)!=bool(parts) || (scores && limit<max_batch*7))
             throw std::runtime_error("insufficient shared DFlash2 score storage");
         embed=embeddings;
+        bf_head=bf_lm_head;
         head=lm_head;
         head_scales=lm_scales;
         fc=d.bf("draft.fc.weight",2048*10240);
@@ -917,7 +927,7 @@ struct A100Draft {
 
     template<class D>
     cudaError_t set_shortlist(D &d,const int *host_ids,int count) {
-        if (!host_ids || subset || count<32 || count>draft80::vocabulary) return cudaErrorInvalidValue;
+        if (bf_head || !host_ids || subset || count<32 || count>draft80::vocabulary) return cudaErrorInvalidValue;
         std::vector<uint8_t> seen(draft80::vocabulary);
         for (int i=0;i<count;++i) {
             int id=host_ids[i];
@@ -998,6 +1008,18 @@ struct A100Draft {
             else draft80::post_norm(s,groups,work,layers[i+1].input_norm,residual,coeff,l.mlp_conv,norm);
         }
         d.gemm(tail,projection,coeff,rows,256,2048);
+        if(bf_head) {
+            // tail can alias logits. Copy the input out before overwriting the shared score buffer.
+            constexpr int n=draft80::vocabulary;
+            to_bf16<<<rows*2,256,0,s>>>(tail,norm,rows*2048);
+            if(rows>32 || !a100_bf_packed(s,norm,bf_head,logits,rows,n,2048))
+                d.gemm_bf(norm,bf_head,logits,rows,n,2048);
+            draft80::round_head<<<rows*n/256,256,0,s>>>(logits);
+            draft80::select(s,logits,nullptr,partial,values,ids,rows,n,n);
+            draft80::choose<<<batch,256,0,s>>>(anchors,coeff,pred,succ,values,ids,temperatures,
+                                              uniforms,tokens,probs,steps);
+            return cudaGetLastError();
+        }
         int valid=use_shortlist ? subset_size : draft80::vocabulary;
         int prefix=use_shortlist?subset_prefix:0;
         int width=prefix?((valid+127)&~127):((valid+7)&~7);
