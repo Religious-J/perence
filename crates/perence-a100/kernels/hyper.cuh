@@ -192,7 +192,7 @@ inline void project_quant(cudaStream_t s,const float *raw,const BF *packed,const
     else side_quant<true><<<dim3(n/8+(m<16?m:16),(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
 }
 
-template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false>
+template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false,bool RoundAdd=false>
 __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ out,
                      BF *__restrict__ rounded,const float *__restrict__ prev,const float *__restrict__ inj,
                      q4::experts::Reduction reduced={}) {
@@ -212,6 +212,10 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
             auto hi=load4(prev+2048+4*t);
             previous={float(BF(previous.x+hi.x)),float(BF(previous.y+hi.y)),
                       float(BF(previous.z+hi.z)),float(BF(previous.w+hi.w))};
+        } else if constexpr(RoundAdd) {
+            // Round at the same boundary as round_bf16, before residual scaling.
+            previous={float(BF(previous.x)),float(BF(previous.y)),
+                      float(BF(previous.z)),float(BF(previous.w))};
         }
     }
     #pragma unroll

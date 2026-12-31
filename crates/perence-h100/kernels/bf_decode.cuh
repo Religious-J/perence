@@ -88,10 +88,56 @@ void decode_qkv(const BF *x,const BF *__restrict__ main_w,
     reinterpret_cast<float2*>(out+col)[t]={float(BF(d.x)),float(BF(d.y))};
 }
 
+// Single-request DFlash2 verification, 2..4 rows from the HC's packed output.
+// Keep hc80::project's K partition, FP32 reduction order and BF16 boundary.
+// Side CTAs run first and compute 16 partials with the same 8 warps as main.
+__global__ __launch_bounds__(256,4)
+void verify_qkv(const BF *__restrict__ x,const BF *__restrict__ main_w,
+                const BF *__restrict__ side_w,float *__restrict__ out,
+                float *__restrict__ aux,int m,int n,int width) {
+    constexpr int K=2048;
+    int t=threadIdx.x,warp=t/32,lane=t%32,row=lane/4,k=warp*32+(lane%4)*8;
+    int col=blockIdx.x*8;
+    auto *a=x+min(row,m-1)*K+k;
+    if(col<width) {
+        auto *b=side_w+(col+row)*K+k;
+        __shared__ float2 partial[16][16];
+        #pragma unroll
+        for(int i=0;i<2;i++) {
+            auto d=hc80::dot<K,16>(a+i*256,b+i*256);
+            if(row<m) partial[warp+i*8][lane]={d.x,d.y};
+        }
+        __syncthreads();
+        if(t<4*m) {
+            auto v=partial[0][t];
+            #pragma unroll 2
+            for(int j=1;j<16;j++) {
+                v.x+=partial[j][t].x;
+                v.y+=partial[j][t].y;
+            }
+            reinterpret_cast<float2*>(aux+row*width+col)[lane%4]={float(BF(v.x)),float(BF(v.y))};
+        }
+        return;
+    }
+    col-=width;
+    auto *b=main_w+(col+row)*K+k;
+    auto d=hc80::reduce<8>(hc80::dot<K,8>(a,b),lane,warp);
+    if(!warp && row<m)
+        reinterpret_cast<float2*>(out+row*n+col)[lane%4]={float(BF(d.x)),float(BF(d.y))};
+}
+
 // Same delta_values as the normal GDN path. Write the GEMM input directly.
 __global__ void delta_pack(const float *raw,const float *x,const BF *norm,BF *packed) {
     int t=blockIdx.x*128+threadIdx.x;
     auto f=delta_values(raw,x,norm,0,4*t);
     reinterpret_cast<uint2*>(packed)[t]={hc80::pair(f.x,f.y),hc80::pair(f.z,f.w)};
+}
+
+// Verify uses the same delta normalization as delta_norm, packing each row
+// directly for the BF16 GEMM instead of materializing an FP32 activation.
+__global__ void delta_pack_rows(const float *raw,const float *x,const BF *norm,BF *packed) {
+    int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x;
+    auto f=delta_values(raw,x,norm,row,4*t);
+    reinterpret_cast<uint2*>(packed)[row*1024+t]={hc80::pair(f.x,f.y),hc80::pair(f.z,f.w)};
 }
 }

@@ -60,6 +60,7 @@ struct Routes {
     cudaEvent_t join=nullptr;
     // Optional non-aliasing storage for the 8 x 512 BF16-rounded values.
     float *warp_mid=nullptr;
+    bool verify4_grouped=false;
 };
 
 struct Workspace {
@@ -257,7 +258,7 @@ __device__ __forceinline__ void expert_product(float (&product)[Rows/2],unsigned
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows,bool Block,bool Extra=false>
+template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false>
 __global__ __launch_bounds__(128)
 void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
@@ -276,7 +277,11 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
             return shared_tile<Gate>(ws,(group-ws.m*routes)*gridDim.y+column);
     }
     const int routed=ws.tiles[0].x;
-    const bool common=group>=routed;
+    // The verify specialization always has a separate BF16 shared Down.
+    // There are no FP8 common tiles or unrounded outputs in this grid.
+    static_assert(!Verify || (Extra && Block && Rows==8));
+    if constexpr(Verify) if(group>=routed) return;
+    const bool common=!Verify && group>=routed;
     const int start=(group-routed)*Rows;
     if(common && (ws.bf16_shared || start>=ws.m)) return;
     const int4 tile=common?make_int4(0,0,min(Rows,ws.m-start),0):ws.tiles[group+1];
@@ -506,16 +511,16 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
             if(row>=tile.z) continue;
             float g=(d[4*i+r]*sg)*s,u=(d[4*i+2+r]*su)*s;
             if constexpr(Gate) {
-                ws.terms[index*width+col]=gated_product(g,u,ws.bf16_shared);
+                ws.terms[index*width+col]=gated_product(g,u,Verify || ws.bf16_shared);
             } else {
-                ws.terms[index*hidden+col]=ws.bf16_shared?rounded(g):g;
-                ws.terms[index*hidden+col+8]=ws.bf16_shared?rounded(u):u;
+                ws.terms[index*hidden+col]=(Verify || ws.bf16_shared)?rounded(g):g;
+                ws.terms[index*hidden+col+8]=(Verify || ws.bf16_shared)?rounded(u):u;
             }
         }
     }
 }
 
-template<int Rows,bool Block,bool Extra=false>
+template<int Rows,bool Block,bool Extra=false,bool Verify=false>
 inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                    Panel routed,Panel common,Workspace ws) {
     constexpr int size=3*(64+Rows)*128;
@@ -543,14 +548,14 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
         if constexpr(Block && Rows==8) return dim3(groups,columns);
         return dim3(columns,groups);
     };
-    grouped<true,Rows,Block,Extra><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
+    grouped<true,Rows,Block,Extra,Verify><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
     auto values=reinterpret_cast<float4*>(ws.terms);
     auto quant=reinterpret_cast<int*>(ws.hq);
     if constexpr(Rows<=16) {
         auto kernel=ws.bf16_shared?quant_mid128<true,true>:(Block?quant_mid128<true>:quant_vec<1,true>);
         auto status=dependent(stream,count,128,0,kernel,values,quant,ws.hs);
         if(status!=cudaSuccess) return status;
-        return dependent(stream,grid(hidden/64),128,down_size,grouped<false,Rows,Block,Extra>,ws.hq,ws.hs,routed,common,ws,maps);
+        return dependent(stream,grid(hidden/64),128,down_size,grouped<false,Rows,Block,Extra,Verify>,ws.hq,ws.hs,routed,common,ws,maps);
     }
     if constexpr(Block) {
         if(ws.bf16_shared) quant_mid128<false,true><<<count,128,0,stream>>>(values,quant,ws.hs);
@@ -588,6 +593,8 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         constexpr bool Block=decltype(mode)::value;
         const int rows=tile_height(m,Block);
         if constexpr(Block) {
+            if(plan.verify4_grouped && m==4 && plan.bf16_shared && plan.extra.mid && !plan.extra.gu)
+                return launch<8,true,true,true>(stream,x,xs,ids,expert,shared,ws);
             if(plan.extra.mid) return launch<8,true,true>(stream,x,xs,ids,expert,shared,ws);
         }
         if(rows==8) return launch<8,Block>(stream,x,xs,ids,expert,shared,ws);

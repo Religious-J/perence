@@ -13,7 +13,17 @@ struct SharedSchedule {
     cudaStream_t side{};
     cudaEvent_t ready{},done{};
 
+    bool verify4_grouped=true;
+
+    bool use_grouped(int m,bool verify_single,bool official) const {
+        return verify4_grouped && m==4 && verify_single && official && mode==Schedule::Down;
+    }
+
     void configure(const char *s) {
+        const char *v=std::getenv("PERENCE_MOE_VERIFY4_GROUPED");
+        verify4_grouped=!v || !std::strcmp(v,"1");
+        if(!verify4_grouped && std::strcmp(v,"0"))
+            throw std::invalid_argument("PERENCE_MOE_VERIFY4_GROUPED must be 0 or 1");
         if(!s || !std::strcmp(s,"serial")) mode=Schedule::Serial;
         else if(!std::strcmp(s,"stream")) mode=Schedule::Stream;
         else if(!std::strcmp(s,"cta")) mode=Schedule::Cta;

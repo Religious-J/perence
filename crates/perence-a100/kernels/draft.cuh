@@ -632,7 +632,7 @@ struct Projection {
     const float *xs,*ws;
 };
 
-template<bool Indexed>
+template<bool Indexed,bool Round=false>
 __global__ void bounds(float *__restrict__ logits,const int *__restrict__ ids,Key *floor,int stride,int n,
                        int rows=0,int blocks=0,Projection p={}) {
     if constexpr(Indexed) {
@@ -672,6 +672,7 @@ __global__ void bounds(float *__restrict__ logits,const int *__restrict__ ids,Ke
     for(int i=0;i<Samples;++i) {
         int j=i*step+t*4;
         float4 x=load4(logits+blockIdx.x*stride+j);
+        if constexpr(Round) x={rounded(x.x),rounded(x.y),rounded(x.z),rounded(x.w)};
         int4 m=ids?*reinterpret_cast<const int4*>(ids+j):make_int4(j,j+1,j+2,j+3);
         best=max(best,key(x.x,m.x));
         best=max(best,key(x.y,m.y));
@@ -714,17 +715,18 @@ __device__ __forceinline__ Key select_block(Key (&a)[8],int warp,int lane,const 
     return best;
 }
 
-template<int Warps=8>
+template<int Warps=8,bool Round=false>
 __global__ void rank(const float *logits,const int *map,Key *partial,int stride,int count,
                      const Key *cutoff=nullptr,int prefix=0) {
-    if constexpr(Warps==16) if((blockIdx.x+1)*Warps*256<=prefix) map=nullptr;
+    if constexpr(Warps==16 && !Round) if((blockIdx.x+1)*Warps*256<=prefix) map=nullptr;
     int lane=threadIdx.x%32,warp=threadIdx.x/32;
     int start=blockIdx.x*Warps*256+threadIdx.x;
     Key a[8];
     #pragma unroll
     for(int i=0;i<8;++i) {
         int col=start+i*Warps*32;
-        a[i]=col<count?key(logits[blockIdx.y*stride+col],map?map[col]:col):0;
+        if constexpr(Round) a[i]=col<count?key(rounded(logits[blockIdx.y*stride+col]),col):0;
+        else a[i]=col<count?key(logits[blockIdx.y*stride+col],map?map[col]:col):0;
     }
     Key best=select_block<Warps>(a,warp,lane,cutoff);
     if(!warp) partial[(blockIdx.y*gridDim.x+blockIdx.x)*32+lane]=best;
@@ -772,6 +774,18 @@ inline void select(cudaStream_t s,float *logits,const int *map,Key *partial,
     if (parts<=16) finish<8><<<rows,256,0,s>>>(partial,values,ids,parts);
     else finish<16><<<rows,512,0,s>>>(partial,values,ids,parts);
 }
+
+#ifdef PERENCE_HOPPER
+// A full-vocabulary BF16 draft must round both the sampled cutoff and
+// every ranked score. No other consumer needs the rounded logits.
+inline void select_bf16(cudaStream_t s,float *logits,Key *partial,float *values,int *ids,int rows) {
+    constexpr int parts=(vocabulary+4095)/4096;
+    auto *cutoff=reinterpret_cast<Key*>(values);
+    bounds<false,true><<<rows,256,0,s>>>(logits,nullptr,cutoff,vocabulary,vocabulary);
+    rank<16,true><<<dim3(parts,rows),512,0,s>>>(logits,nullptr,partial,vocabulary,vocabulary,cutoff);
+    finish<16><<<rows,512,0,s>>>(partial,values,ids,parts);
+}
+#endif
 
 __global__ void choose(const Row *__restrict__ anchors,const float *__restrict__ projected,
                        const BF *__restrict__ pred,const BF *__restrict__ succ,
@@ -1014,8 +1028,15 @@ struct A100Draft {
             to_bf16<<<rows*2,256,0,s>>>(tail,norm,rows*2048);
             if(rows>32 || !a100_bf_packed(s,norm,bf_head,logits,rows,n,2048))
                 d.gemm_bf(norm,bf_head,logits,rows,n,2048);
-            draft80::round_head<<<rows*n/256,256,0,s>>>(logits);
-            draft80::select(s,logits,nullptr,partial,values,ids,rows,n,n);
+#ifdef PERENCE_HOPPER
+            if(batch==1 && (rows==3 || rows==4))
+                draft80::select_bf16(s,logits,partial,values,ids,rows);
+            else
+#endif
+            {
+                draft80::round_head<<<rows*n/256,256,0,s>>>(logits);
+                draft80::select(s,logits,nullptr,partial,values,ids,rows,n,n);
+            }
             draft80::choose<<<batch,256,0,s>>>(anchors,coeff,pred,succ,values,ids,temperatures,
                                               uniforms,tokens,probs,steps);
             return cudaGetLastError();
