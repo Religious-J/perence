@@ -120,13 +120,7 @@ impl Worker {
                 reason: "stop".into(),
                 cached_tokens: 0,
             });
-        } else if job.tokens.is_empty()
-            || job
-                .tokens
-                .len()
-                .saturating_add(job.max_tokens.saturating_sub(1))
-                > self.cfg.capacity
-        {
+        } else if !job.fits_context(self.cfg.capacity) {
             let _ = job.response.send(Event::Error(
                 "requested sequence exceeds available context".into(),
             ));

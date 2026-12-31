@@ -253,3 +253,24 @@ async fn slow_consumer_terminates_once_and_is_observable() {
     assert_eq!(value(&text, "perence_stalled_responses_total"), 1.);
     assert_eq!(count(&text, "chat", "error"), 1.);
 }
+
+#[tokio::test]
+async fn prompt_plus_output_must_fit_before_submission_including_last_unwritten_token() {
+    let (app, mut rx) = server();
+    let (job, response) = submit(&app, &mut rx, chat(json!({"max_tokens":1}), &[])).await;
+    let maximum = 65536 + 1 - job.tokens.len();
+    done(&job, 0);
+    assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+    let (job, response) = submit(&app, &mut rx, chat(json!({"max_tokens":maximum}), &[])).await;
+    assert_eq!(job.max_tokens, maximum);
+    done(&job, 0);
+    assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+    let request = chat(json!({"max_tokens":maximum+1}), &[]);
+    let response = timeout(Duration::from_secs(1), app.clone().oneshot(request))
+        .await
+        .expect("submitted impossible sequence")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(rx.is_empty());
+    assert_eq!(count(&scrape(&app).await, "chat", "invalid"), 1.);
+}

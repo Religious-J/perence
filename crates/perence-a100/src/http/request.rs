@@ -349,10 +349,11 @@ impl Server {
             job.tokens.zeroize();
             job.tokens = expanded;
         }
-        if job.tokens.is_empty() || job.tokens.len() >= self.max_seq_len {
+        if !job.fits_context(self.max_seq_len) {
             return Err(format!(
-                "prompt length {} is outside the context limit of {}",
+                "prompt length {} with max_tokens {} is outside the context limit of {}",
                 job.tokens.len(),
+                job.max_tokens,
                 self.max_seq_len
             ));
         }

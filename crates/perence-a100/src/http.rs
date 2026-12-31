@@ -32,6 +32,16 @@ pub struct Job {
 }
 
 impl Job {
+    // The final sampled token is returned to the client without a KV write.
+    pub(crate) fn fits_context(&self, capacity: usize) -> bool {
+        !self.tokens.is_empty()
+            && self
+                .tokens
+                .len()
+                .saturating_add(self.max_tokens.saturating_sub(1))
+                <= capacity
+    }
+
     pub fn clear_images(&mut self) {
         self.images.clear();
     }
