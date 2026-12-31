@@ -1,5 +1,5 @@
 use anyhow::Result;
-use image::RgbImage;
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use qwen4_server::qwen4_vision::{
     VIT_DEFAULT_MAX_PIXELS, VIT_DEFAULT_MIN_PIXELS, VIT_PATCH_SIZE, VIT_SMART_RESIZE_FACTOR,
     smart_resize,
@@ -94,9 +94,24 @@ pub fn batches(frames: &[Frame], hopper: bool) -> impl Iterator<Item = &[Frame]>
         })
 }
 
+pub const DEFAULT_SOURCE_PIXELS: u64 = 32 << 20;
+
 pub fn prepare(bytes: &[u8]) -> Result<Frame> {
-    let mut rgb = image::load_from_memory(bytes)?.into_rgb8();
-    let (w, h) = rgb.dimensions();
+    let mut pixels = DEFAULT_SOURCE_PIXELS;
+    prepare_with_budget(bytes, &mut pixels)
+}
+
+/// Compressed byte counts do not bound decoded memory. Inspect the same
+/// decoder that will produce the image, before allocating its output raster.
+pub fn prepare_with_budget(bytes: &[u8], remaining: &mut u64) -> Result<Frame> {
+    let reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    let pixels = u64::from(w) * u64::from(h);
+    anyhow::ensure!(
+        pixels > 0 && pixels <= *remaining,
+        "image pixel budget exceeded"
+    );
     let (dh, dw) = smart_resize(
         h,
         w,
@@ -104,10 +119,16 @@ pub fn prepare(bytes: &[u8]) -> Result<Frame> {
         VIT_DEFAULT_MIN_PIXELS,
         VIT_DEFAULT_MAX_PIXELS,
     );
-    if w == 0 || h == 0 || u64::from(dw) * u64::from(dh) > VIT_DEFAULT_MAX_PIXELS {
-        rgb.as_mut().zeroize();
-        anyhow::bail!("unsupported image dimensions");
-    }
+    anyhow::ensure!(
+        u64::from(dw) * u64::from(dh) <= VIT_DEFAULT_MAX_PIXELS,
+        "unsupported image dimensions"
+    );
+    // Keep the image crate's default allocation accounting as a second bound.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let mut rgb = DynamicImage::from_decoder(decoder)?.into_rgb8();
+    *remaining -= pixels;
     if w > 3 * dw || h > 3 * dh {
         let target = resample(&rgb, dw, dh);
         rgb.as_mut().zeroize();

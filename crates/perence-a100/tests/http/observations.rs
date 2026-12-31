@@ -486,6 +486,120 @@ async fn vision_inputs_and_encoding_are_distinct_even_for_multi_image_requests()
     resp.abort();
 }
 
+fn input_app(cap: usize, bytes: usize, pixels: u64) -> (Router, mpsc::Receiver<Job>) {
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, rx) = mpsc::channel(8);
+    let app = Limits::new(8, 3000)
+        .unwrap()
+        .with_input_limits(cap, bytes, pixels)
+        .unwrap()
+        .router(
+            tokenizer(),
+            tx,
+            65536,
+            8,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Format::Fp8,
+        );
+    (app, rx)
+}
+
+#[test]
+fn input_limits_keep_request_and_preparation_limits_separate() {
+    use perence_a100::http::Limits;
+    let limits = Limits::new(8, 5000).unwrap();
+    for (tasks, bytes, pixels) in [
+        (0, 2048, 16),
+        (9, 2048, 16),
+        (3, 1023, 128),
+        (2, 65 << 20, 8),
+        (1, 1024, 0),
+        (1, 1024, 1 << 27),
+    ] {
+        assert!(limits.with_input_limits(tasks, bytes, pixels).is_err());
+    }
+    assert!(limits.with_input_limits(8, 64 << 20, 1 << 26).is_ok());
+}
+
+#[test]
+fn detached_preparation_holds_its_own_permit_until_the_blocking_task_exits() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (app, rx) = input_app(1, 4096, 65536);
+        let (release, hold) = std::sync::mpsc::channel();
+        let occupied = tokio::task::spawn_blocking(move || hold.recv());
+        let mut a = Box::pin(app.clone().oneshot(chat(json!({}), &[])));
+        assert!(futures_util::poll!(&mut a).is_pending());
+        drop(a);
+        let mut b = Box::pin(app.clone().oneshot(chat(json!({}), &[])));
+        assert!(futures_util::poll!(&mut b).is_pending());
+        let text = scrape(&app).await;
+        assert_eq!(value(&text, "perence_max_preparing"), 1.);
+        assert_eq!(value(&text, "perence_preparing_requests"), 1.);
+        assert_eq!(value(&text, "perence_waiting_preparation_requests"), 1.);
+        assert_eq!(value(&text, "perence_requests_in_flight"), 2.);
+        drop(b);
+        let text = scrape(&app).await;
+        assert_eq!(value(&text, "perence_waiting_preparation_requests"), 0.);
+        release.send(()).unwrap();
+        occupied.await.unwrap().unwrap();
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        let text = scrape(&app).await;
+        histogram(&text, "preparation_wait", 2);
+        histogram(&text, "prompt_preparation", 1);
+        assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
+        assert_eq!(value(&text, "perence_preparing_requests"), 0.);
+        assert_eq!(rx.capacity(), 8);
+        assert_eq!(count(&text, "chat", "cancelled"), 2.);
+    })
+}
+
+#[tokio::test]
+async fn limits_reject_oversize_body_and_cumulative_decoded_pixels_before_submission() {
+    use base64::Engine;
+    let (app, mut rx) = input_app(2, 4096, 8191);
+    let large = chat(
+        json!({"messages":[{"role":"user","content":"a".repeat(5000)}]}),
+        &[],
+    );
+    let response = app.clone().oneshot(large).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let mut data = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(64, 64)
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    let input = base64::engine::general_purpose::STANDARD.encode(data.into_inner());
+    let image =
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{input}")}});
+    let req = chat(
+        json!({"messages":[{"role":"user","content":[image,image,{"type":"text","text":"A"}]}]}),
+        &[],
+    );
+    let reply = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    let error = body(reply).await;
+    assert!(error.contains("pixel") && !error.contains(&input));
+    assert!(rx.is_empty());
+    let good = chat(
+        json!({"messages":[{"role":"user","content":[image,{"type":"text","text":"A"}]}]}),
+        &[],
+    );
+    let (job, reply) = submit(&app, &mut rx, good).await;
+    assert_eq!(job.images.len(), 1);
+    done(&job, 0);
+    assert_eq!(reply.await.unwrap().status(), StatusCode::OK);
+    let text = scrape(&app).await;
+    histogram(&text, "prompt_preparation", 2);
+    assert_eq!(value(&text, "perence_max_request_bytes"), 4096.);
+    assert_eq!(value(&text, "perence_max_source_pixels"), 8191.);
+    assert_eq!(count(&text, "chat", "invalid"), 2.);
+    assert_eq!(value(&text, "perence_prepared_images_total"), 1.);
+}
+
 fn ws_app(max: usize, idle: u64, bytes: usize) -> (Router, mpsc::Receiver<Job>) {
     use perence_a100::{http::Limits, weights::Format};
     let (tx, rx) = mpsc::channel(8);

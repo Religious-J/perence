@@ -79,6 +79,7 @@ pub(super) struct Server {
     pub max_concurrent_slots: usize,
     pub metrics: Arc<crate::metrics::Metrics>,
     pub limits: super::Limits,
+    pub preparing: Arc<tokio::sync::Semaphore>,
     pub local_cache: bool,
     pub fence: RunDeletionFence,
     pub masks: Mutex<Masks>,
@@ -328,6 +329,7 @@ impl Server {
             }
             let mut digest = job.scope.as_ref().map(|_| Sha256::new());
             let mut patches = 0;
+            let mut pixels = self.limits.source_pixels;
             for input in &inputs.0 {
                 let VisionImageInput::Bytes { bytes, .. } = input else {
                     return Err("image reference requires image bytes".into());
@@ -336,7 +338,8 @@ impl Server {
                     h.update(bytes.len().to_le_bytes());
                     h.update(bytes);
                 }
-                let image = crate::resize::prepare(bytes).map_err(|e| e.to_string())?;
+                let image = crate::resize::prepare_with_budget(bytes, &mut pixels)
+                    .map_err(|e| e.to_string())?;
                 patches += image.grid_thw.1 * image.grid_thw.2 / 4;
                 job.images.push(image);
                 if patches > 8192 {

@@ -132,6 +132,8 @@ pub(crate) struct Metrics {
     pub(crate) progress: Progress,
     stalled: AtomicU64,
     preparing: AtomicU64,
+    preparation_wait: Histogram,
+    waiting_preparation: AtomicU64,
     prepared_images: AtomicU64,
     image_tokens: AtomicU64,
     preparation: Histogram,
@@ -166,6 +168,32 @@ fn reserve(counter: &AtomicU64, limit: usize) -> bool {
 }
 
 impl Metrics {
+    pub(crate) fn wait_for_preparation(&self) -> PreparationWait<'_> {
+        self.waiting_preparation.fetch_add(1, Relaxed);
+        PreparationWait(self, Instant::now())
+    }
+
+    pub(crate) fn render_input_limits(t: &mut String, tasks: usize, bytes: usize, pixels: u64) {
+        gauge(
+            t,
+            "max_preparing",
+            "Maximum synchronous CPU preparation tasks.",
+            tasks as u64,
+        );
+        gauge(
+            t,
+            "max_request_bytes",
+            "Maximum HTTP request body bytes.",
+            bytes as u64,
+        );
+        gauge(
+            t,
+            "max_source_pixels",
+            "Cumulative source pixel limit per prepared request.",
+            pixels,
+        );
+    }
+
     pub(crate) fn stalled(&self) {
         self.stalled.fetch_add(1, Relaxed);
     }
@@ -308,6 +336,17 @@ impl Metrics {
         );
         gauge(
             t,
+            "waiting_preparation_requests",
+            "Jobs waiting for CPU preparation capacity.",
+            self.waiting_preparation.load(Relaxed),
+        );
+        self.preparation_wait.render(
+            t,
+            "preparation_wait_seconds",
+            "Wait for a CPU preparation permit, including cancelled and timed out waits.",
+        );
+        gauge(
+            t,
             "preparing_requests",
             "Submitted CPU prompt preparation tasks, including blocked and detached tasks.",
             self.preparing.load(Relaxed),
@@ -359,6 +398,17 @@ impl Metrics {
 /// The blocking tokenizer may still own input after its HTTP peer goes away.
 /// Hold capacity until both the request and its detached preparation are gone.
 pub(crate) struct Lease(Arc<Metrics>);
+
+pub(crate) struct PreparationWait<'a>(&'a Metrics, Instant);
+
+impl Drop for PreparationWait<'_> {
+    fn drop(&mut self) {
+        self.0
+            .preparation_wait
+            .observe(self.1.elapsed().as_micros() as u64);
+        self.0.waiting_preparation.fetch_sub(1, Relaxed);
+    }
+}
 
 /// Moves into spawn_blocking. Dropping the async requester cannot stop work
 /// already running on a blocking thread or prematurely release the lease.

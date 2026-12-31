@@ -302,6 +302,7 @@ fn observed_router(
         local_cache: bind.is_loopback(),
         metrics: observations.0,
         limits: observations.1,
+        preparing: Arc::new(tokio::sync::Semaphore::new(observations.1.max_preparing)),
         fence: Default::default(),
         masks: Default::default(),
     });
@@ -317,7 +318,7 @@ fn observed_router(
         .route("/v1/ws",get(realtime::upgrade))
         .route("/v1/prewarm",post(prewarm))
         .route("/v1/cache/run/{run}",delete(delete_run))
-        .layer(DefaultBodyLimit::max(64<<20))
+        .layer(DefaultBodyLimit::max(server.limits.request_bytes))
         .layer(axum::middleware::map_response(async |mut r:Response| {
             r.headers_mut().entry(CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
             r
@@ -334,6 +335,12 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         capacity - s.tx.capacity(),
         s.limits.max_in_flight,
         s.limits.worker_timeout,
+    );
+    Metrics::render_input_limits(
+        &mut output,
+        s.limits.max_preparing,
+        s.limits.request_bytes,
+        s.limits.source_pixels,
     );
     s.metrics
         .sockets

@@ -21,6 +21,9 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub(super) max_in_flight: usize,
+    pub(super) max_preparing: usize,
+    pub(super) request_bytes: usize,
+    pub(super) source_pixels: u64,
     pub(super) queue_timeout: Duration,
     pub(super) worker_timeout: Duration,
     pub(super) max_websockets: usize,
@@ -40,6 +43,9 @@ impl Limits {
         );
         Ok(Self {
             max_in_flight,
+            max_preparing: max_in_flight.min(16),
+            request_bytes: 64 << 20,
+            source_pixels: crate::resize::DEFAULT_SOURCE_PIXELS,
             max_websockets: max_in_flight,
             ws_idle: Duration::from_secs(300),
             ws_session_bytes: 64 << 20,
@@ -51,6 +57,32 @@ impl Limits {
     pub(crate) fn for_slots(slots: usize) -> Self {
         Self::new(slots.saturating_mul(5).clamp(1, 65536), 30_000)
             .expect("bounded slot limit and default timeout")
+    }
+
+    /// Bound synchronous work separately from streamed generations. The
+    /// source pixel budget covers all frames before resizing a single job.
+    pub fn with_input_limits(
+        mut self,
+        tasks: usize,
+        bytes: usize,
+        pixels: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=self.max_in_flight.min(256)).contains(&tasks),
+            "max-preparing must be positive and at most min(max-in-flight, 256)"
+        );
+        anyhow::ensure!(
+            (1024..=64 << 20).contains(&bytes),
+            "max-request-bytes must be in 1024..=67108864"
+        );
+        anyhow::ensure!(
+            (1..=64 << 20).contains(&pixels),
+            "max-source-pixels must be in 1..=67108864"
+        );
+        self.max_preparing = tasks;
+        self.request_bytes = bytes;
+        self.source_pixels = pixels;
+        Ok(self)
     }
 
     pub fn with_websockets(
@@ -283,13 +315,28 @@ impl Server {
                 .await
                 .map_err(|_| Rejection::Unavailable)?
         };
+        // Do not submit unlimited tokenizer or image work to Tokio. The
+        // permit follows the blocking task even if its requester disconnects.
+        let queue = self.metrics.wait_for_preparation();
+        let pool = self.preparing.clone();
+        let cpu = if typing {
+            pool.try_acquire_owned()
+                .map_err(|_| Rejection::Overloaded)?
+        } else {
+            pool.acquire_owned()
+                .await
+                .map_err(|_| Rejection::Unavailable)?
+        };
+        drop(queue);
         let state = self.clone();
         let task = lease.preparing();
-        let (mut prepared, mut output) =
-            tokio::task::spawn_blocking(move || data.prepare(&state, action, task))
-                .await
-                .map_err(|_| Rejection::Preparation)?
-                .map_err(Rejection::Invalid)?;
+        let (mut prepared, mut output) = tokio::task::spawn_blocking(move || {
+            let _permit = cpu;
+            data.prepare(&state, action, task)
+        })
+        .await
+        .map_err(|_| Rejection::Preparation)?
+        .map_err(Rejection::Invalid)?;
         let job = &mut prepared.job;
         if prewarm && !job.cache_write {
             return Err(Rejection::Invalid("prewarm requires cache writes".into()));
