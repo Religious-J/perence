@@ -161,6 +161,13 @@ struct Buffers {
 }
 
 int main() {
+    cudaFuncAttributes head{};
+    check(cudaFuncGetAttributes(&head,hopper::verify_head4));
+    int blocks=0;
+    check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,hopper::verify_head4,128,0));
+    std::printf("verify_head4 registers=%d local=%zu blocks/SM=%d\n",
+                head.numRegs,head.localSizeBytes,blocks);
+    if(head.localSizeBytes || (head.binaryVersion==90 && blocks<12)) return 11;
     Buffers b;
     check(cudaStreamCreateWithFlags(&b.s,cudaStreamNonBlocking));
     init_head<<<N*K/256,256,0,b.s>>>(b.w,b.x);

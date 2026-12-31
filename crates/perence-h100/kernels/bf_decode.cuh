@@ -254,9 +254,13 @@ void four_product(const BF *x,const BF *main_w,const BF *side_w,
                      :"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(p):"memory");
         return v;
     };
+    // The second stream has the same lane mapping. Keep one base address
+    // live and encode the channel distance as a constant displacement.
+    auto *line=w+four_weight<Head>(t,0);
+    constexpr int distance=four_weight<Head>(0,1)-four_weight<Head>(0,0);
     auto load=[&](int i) {
-        lo[i]=weight(w+four_weight<Head>(t,0)+i*256);
-        hi[i]=weight(w+four_weight<Head>(t,1)+i*256);
+        lo[i]=weight(line+i*256);
+        hi[i]=weight(line+distance+i*256);
     };
     #pragma unroll
     for(int i=0;i<Early;i++) load(i);
@@ -316,7 +320,9 @@ void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
 
 // Final HC has already finished. Stream all eight fragments and leave
 // rounding, ties and non-finite handling to the existing greedy selector.
-__global__ __launch_bounds__(128)
+// A 40-register budget keeps at least 12 independent blocks in flight
+// per SM on Hopper while the full-vocabulary reads miss in L2.
+__global__ __launch_bounds__(128,12)
 void verify_head4(const BF *x,const BF *w,float *logits,int vocab) {
     four_product<8,true>(x,w,nullptr,logits,nullptr,vocab,0);
 }
