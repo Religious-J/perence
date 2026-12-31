@@ -26,7 +26,9 @@ checkpoint immutable for the entire lifetime of the server. Validate the
 checkpoint during distribution. The direct loader checks layout, scale values
 and file metadata, and skips the full payload checksum.
 
-* Leave `PERENCE_WARM_PLE` unset for on-demand paging. Cold requests can stall on disk reads.
+* Leave `PERENCE_WARM_PLE` unset for on-demand paging. On Linux the direct loader samples one page per segment until it finds a cold page. In this case it requests random-access paging for PLE and prefetches the pages needed by each batch of hashed rows.
+* The prefetcher tracks hints in a shared bitmap (about 610 KiB with 4 KiB pages). It clears the bitmap after 60 seconds on the next model step. A skipped or unsuccessful hint always falls back to the normal mapped read.
+* Use `PERENCE_COLD_PLE=random` to disable targeted hints while retaining random access advice. Use `PERENCE_COLD_PLE=0` to skip both. These options apply to lazy direct loading. Check the server log for `ple_cold=true` to confirm that the cold path ran.
 * For a user-owned checkpoint, `PERENCE_WARM_PLE=1` preloads about 19 GiB of PLE pages before serving. This can extend startup when the files are cold.
 * Omit `--direct-safetensors` to pack and reuse an official-precision H8 image. Use this mode for persistent session restore. The cache needs about 55 GiB of additional space.
 * The official loader serves the target model only. The separate row-scaled image workflow below also supports a draft model.

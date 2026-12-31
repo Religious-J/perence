@@ -254,6 +254,7 @@ pub struct Device {
     table_offset: usize,
     ngrams: Ngrams,
     ngram_lut: Option<[u16; 256]>,
+    hint_ple: Option<crate::cache::PleHints>,
     features: Features,
     pub picks: Vec<i32>,
     pub logits: Vec<f32>,
@@ -414,6 +415,10 @@ impl Device {
                 )
             })
         };
+        #[cfg(not(target_os = "linux"))]
+        let hint_ple = None;
+        #[cfg(target_os = "linux")]
+        let mut hint_ple = None;
         #[cfg(target_os = "linux")]
         {
             let owned = format == Format::Fp8 && image.owned();
@@ -436,7 +441,18 @@ impl Device {
                     let views: Vec<&[u8]> = plan.tables.iter().map(AsRef::as_ref).collect();
                     crate::resident::overlap_many(&views, true, create)?;
                 } else {
+                    let mode = std::env::var("PERENCE_COLD_PLE").unwrap_or_default();
+                    let cold = mode != "0" && crate::resident::cold_ple(&plan.tables);
                     create()?;
+                    if cold {
+                        let random = crate::resident::random_ple(&plan.tables);
+                        // Start the hint expiry clock after the potentially long GPU upload.
+                        if mode != "random" {
+                            hint_ple = crate::cache::PleHints::new(&plan.tables);
+                        }
+                        let active = hint_ple.is_some();
+                        eprintln!("ple_cold=true random={random} page_hints={active} dedup={active}");
+                    }
                 }
             } else if let Input::Packed(packed) = &image && owned {
                 let data = &packed.data()[table_offset..];
@@ -471,6 +487,7 @@ impl Device {
             table_offset,
             ngrams,
             ngram_lut,
+            hint_ple,
             features: Features::new(format, chunk),
             picks: vec![],
             logits: vec![],
@@ -852,8 +869,12 @@ impl Device {
             batch
         };
         ensure!(outputs <= 64.max(self.slots * 8), "too many logit rows");
+        #[cfg(target_os = "linux")]
+        if let Some(hints) = self.hint_ple.as_mut() {
+            hints.refresh(std::time::Instant::now());
+        }
         let table = match &self.image {
-            Host::Split(maps) => NgramTable::Split(maps, self.ngram_lut.as_ref().context("missing FP8 LUT")?),
+            Host::Split(maps) => NgramTable::Split(maps, self.ngram_lut.as_ref().context("missing FP8 LUT")?, self.hint_ple.as_ref()),
             Host::Packed(image) => {
                 let src = &image.data()[self.table_offset..];
                 match &self.ngram_lut {
