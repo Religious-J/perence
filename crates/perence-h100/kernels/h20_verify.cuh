@@ -16,6 +16,11 @@ struct H20Verify {
     bool packed_rows(int rows,bool sparse,int stride) const {
         return rows>=2 && rows<=4 && (!sparse || stride<=512 || enabled);
     }
+    int packed_attention(int count,int groups,int width) const {
+        // width is the longest span. Only equality certifies that all spans
+        // have identical lengths. Nonuniform packs retain per-row KV loads.
+        return (enabled || row) && count>1024 && groups>=2 && groups*width==count ? width : 1;
+    }
     bool pack_prompt(int batch,int len,int tail,int groups,bool verify) const {
         // Only these dimensions were validated for BF16 GEMM output and
         // complete 16-row GDN tiles. Other spans keep the materialized path.

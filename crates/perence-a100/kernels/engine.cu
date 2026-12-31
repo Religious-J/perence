@@ -546,7 +546,17 @@ struct Engine:Device {
             if(span<=512 && count<=1024)
                 sparse80::short_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,
                                           gated+i*4096,count,scores);
-            else launch_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,gated+i*4096,count,std::max(length,1),span,scores);
+            else {
+                int group=std::max(length,1);
+#ifdef PERENCE_HOPPER
+                // The index compressor still needs len=0 for variable spans.
+                // Only the attention kernel can share loads within a uniform pack.
+                if constexpr(std::is_pointer_v<Cache>)
+                    if(!length) group=h20.packed_attention(count,pack.count,pack.width);
+#endif
+                launch_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,
+                                 gated+i*4096,count,group,span,scores);
+            }
         };
         if(m>tail) run(0,m-tail,len);
         if(tail) run(m-tail,tail,pack.count?0:tail);
