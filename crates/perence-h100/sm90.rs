@@ -20,6 +20,21 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     let panel = ["UTMALDG.2D"].as_slice();
     let quarters = ["UTMALDG.3D", "UTMALDG.4D"].as_slice();
     for (symbol, product, loads) in [
+        (
+            "hopper7experts7verify47gate_upE",
+            "QGMMA.64x8x32.F32.E4M3.E4M3",
+            ["LDGSTS"].as_slice(),
+        ),
+        (
+            "hopper7experts7verify412quant_sharedE",
+            "F2FP.SATFINITE.E4M3.F32",
+            ["PREEXIT", "ACQBULK", "HMMA.16816.F32.BF16"].as_slice(),
+        ),
+        (
+            "hopper7experts7verify44downE",
+            "QGMMA.64x8x32.F32.E4M3.E4M3",
+            ["LDGSTS"].as_slice(),
+        ),
         ("hopper7experts7groupedILb1ELi8E", "PREEXIT", &[][..]),
         ("hopper7experts7groupedILb1ELi16E", "PREEXIT", &[][..]),
         ("hopper7experts7groupedILb0ELi8E", "ACQBULK", &[][..]),
@@ -77,7 +92,12 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             return Err(format!("missing {loads:?} and {product} in {symbol}"));
         }
     }
-    for symbol in ["hc804downILb0E", "hc804joinE", "hopper9quant_vecILi1ELb1E"] {
+    for symbol in [
+        "hc804downILb0E",
+        "hc804joinE",
+        "hopper9quant_vecILi1ELb1E",
+        "hopper7experts7verify47gate_upE",
+    ] {
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(symbol))
                 && f.split_once("ACQBULK").is_some_and(|(head, tail)| {
@@ -89,8 +109,10 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             ));
         }
     }
-    for w in [8, 16, 32, 48, 64] {
-        let symbol = format!("hopper13slice_productILi{w}E");
+    let slices = [8, 16, 32, 48, 64]
+        .into_iter()
+        .map(|w| format!("hopper13slice_productILi{w}E"));
+    for symbol in slices.chain(std::iter::once("hopper7experts7verify44downE".to_owned())) {
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(&symbol))
                 && f.split_once("ACQBULK").is_some_and(|(before, after)| {
@@ -101,9 +123,8 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
                 "expected separate weight and input loads in {symbol}"
             ));
         }
-        if w > 32 {
-            continue;
-        }
+    }
+    for w in [8, 16, 32] {
         let symbol = format!("hopper15quarter_productILi{w}E");
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(&symbol))
