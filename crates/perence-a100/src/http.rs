@@ -173,13 +173,15 @@ impl Inbox {
 }
 
 mod admission;
+#[cfg(test)]
+mod transport_tests;
 use admission::Input;
 pub use admission::Limits;
 mod output;
 mod realtime;
 mod request;
 
-use axum::serve::ListenerExt;
+mod transport;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -234,24 +236,17 @@ pub(crate) async fn serve_observed(
 ) -> anyhow::Result<()> {
     let tracker = observations.0.clone();
     let bind = listener.local_addr()?.ip();
-    let listener = listener.tap_io(|stream| {
-        let _ = stream.set_nodelay(true);
-    });
-    axum::serve(
-        listener,
-        observed_router(
-            tok,
-            tx,
-            max_seq_len,
-            max_concurrent_slots,
-            bind,
-            format,
-            observations,
-        ),
-    )
-    .with_graceful_shutdown(async move { tracker.drained().await })
-    .await?;
-    Ok(())
+    let limits = observations.1;
+    let router = observed_router(
+        tok,
+        tx,
+        max_seq_len,
+        max_concurrent_slots,
+        bind,
+        format,
+        observations,
+    );
+    transport::serve(listener, router, tracker, limits).await
 }
 
 pub fn router(
@@ -347,6 +342,7 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         s.limits.request_bytes,
         s.limits.source_pixels,
     );
+    s.metrics.transport.render(&mut output, s.limits.max_http);
     s.metrics
         .sockets
         .render(&mut output, s.limits.max_websockets);

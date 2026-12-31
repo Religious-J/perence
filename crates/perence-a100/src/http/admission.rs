@@ -26,6 +26,9 @@ pub struct Limits {
     pub(super) source_pixels: u64,
     pub(super) queue_timeout: Duration,
     pub(super) worker_timeout: Duration,
+    pub(super) max_http: usize,
+    pub(super) headers: Duration,
+    pub(super) write_idle: Duration,
     pub(super) max_websockets: usize,
     pub(super) ws_idle: Duration,
     pub(super) ws_session_bytes: usize,
@@ -46,6 +49,9 @@ impl Limits {
             max_preparing: max_in_flight.min(16),
             request_bytes: 64 << 20,
             source_pixels: crate::resize::DEFAULT_SOURCE_PIXELS,
+            max_http: (max_in_flight * 2).clamp(256, 65536),
+            headers: Duration::from_secs(30),
+            write_idle: Duration::from_secs(30),
             max_websockets: max_in_flight,
             ws_idle: Duration::from_secs(300),
             ws_session_bytes: 64 << 20,
@@ -82,6 +88,32 @@ impl Limits {
         self.max_preparing = tasks;
         self.request_bytes = bytes;
         self.source_pixels = pixels;
+        Ok(self)
+    }
+
+    /// Transport deadlines apply before admission and during blocked
+    /// socket writes. An active stream has no total response timeout.
+    pub fn with_http(
+        mut self,
+        connections: usize,
+        header_ms: u64,
+        write_ms: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=65536).contains(&connections),
+            "max-http-connections must be in 1..=65536"
+        );
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&header_ms),
+            "header-timeout-ms must be in 1..=86400000"
+        );
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&write_ms),
+            "write-timeout-ms must be in 1..=86400000"
+        );
+        self.max_http = connections;
+        self.headers = Duration::from_millis(header_ms);
+        self.write_idle = Duration::from_millis(write_ms);
         Ok(self)
     }
 

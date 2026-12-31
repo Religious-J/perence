@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-source-pixels N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -46,6 +46,9 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut max_preparing = None;
     let mut request_bytes = 64 << 20;
     let mut source_pixels = crate::resize::DEFAULT_SOURCE_PIXELS;
+    let mut max_http = None;
+    let mut header_ms = 30_000;
+    let mut write_ms = 30_000;
     let mut max_websockets = None;
     let mut ws_idle_ms = 300_000;
     let mut ws_session_bytes = 64 << 20;
@@ -86,6 +89,9 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--max-preparing" => max_preparing = Some(value()?.parse()?),
             "--max-request-bytes" => request_bytes = value()?.parse()?,
             "--max-source-pixels" => source_pixels = value()?.parse()?,
+            "--max-http-connections" => max_http = Some(value()?.parse()?),
+            "--header-timeout-ms" => header_ms = value()?.parse()?,
+            "--write-timeout-ms" => write_ms = value()?.parse()?,
             "--max-websockets" => max_websockets = Some(value()?.parse()?),
             "--ws-idle-timeout-ms" => ws_idle_ms = value()?.parse()?,
             "--ws-session-bytes" => ws_session_bytes = value()?.parse()?,
@@ -125,6 +131,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let max_in_flight = max_in_flight.unwrap_or(cfg.slots * 5);
     let limits = Limits::new(max_in_flight, queue_timeout_ms)?
         .with_input_limits(max_preparing.unwrap_or(max_in_flight.min(16)), request_bytes, source_pixels)?
+        .with_http(max_http.unwrap_or((max_in_flight * 2).clamp(256, 65536)), header_ms, write_ms)?
         .with_websockets(max_websockets.unwrap_or(max_in_flight), ws_idle_ms, ws_session_bytes)?
         .with_worker_timeout(worker_timeout_ms)?;
     ensure!(

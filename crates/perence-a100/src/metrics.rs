@@ -14,6 +14,7 @@ use std::{
 mod engine;
 mod progress;
 mod sockets;
+mod transport;
 pub(crate) use progress::Progress;
 pub(crate) use sockets::Sockets;
 
@@ -129,6 +130,7 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 pub(crate) struct Metrics {
     pub(crate) engine: engine::Engine,
     pub(crate) sockets: Arc<Sockets>,
+    pub(crate) transport: transport::Transport,
     pub(crate) progress: Progress,
     stalled: AtomicU64,
     emitted: AtomicU64,
