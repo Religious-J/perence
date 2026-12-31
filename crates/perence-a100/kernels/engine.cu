@@ -377,16 +377,17 @@ struct Engine:Device {
     void mix(const HC &h,int m,const float *previous,int start=0,bool packed=false,
              q4::experts::Reduction pending={},bool pipeline=false,BF *tap=nullptr,int *ready=nullptr) {
         float *r=packed?mid:res+start*8192,*g=packed?ab:inj+start*4;
-        bool single=head.bf16!=nullptr;
+        bool single=head.bf16!=nullptr,wide=false;
 #ifdef PERENCE_HOPPER
         // Both the FP32 mixer result and its BF16 copy must stay live for
         // per-row quantization and the side projection, respectively.
         single=single || h20.row;
+        wide=h20.enabled || h20.row;
         pipeline=pipeline || h20.link_mix(m,h.inject!=nullptr);
 #endif
         if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending,
                     single,pipeline,tap,ready)) return;
-        a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending);
+        a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending,wide);
     }
 
     void ple(int batch,int len,int tail,bool verify,Group pack) {
@@ -448,7 +449,7 @@ struct Engine:Device {
         auto *out=reinterpret_cast<BF*>(y);
         check(hopper::prompt_project(handle,bf_input,l.out.bf16,out,m,2048,4096));
         const auto &h=l.mlp;
-        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out);
+        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},h20.enabled || h20.row);
     }
 
     // BF16 rows, 2048 outputs each. The two batches read disjoint halves

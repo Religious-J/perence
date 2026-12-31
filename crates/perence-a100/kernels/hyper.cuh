@@ -840,13 +840,14 @@ inline void compress(D &d,const BF *down,const BF *inject,const BF *up,float *sc
 
 #ifdef PERENCE_HOPPER
 #include "../../perence-h100/kernels/compress.cuh"
+#include "../../perence-h100/kernels/prompt_links.cuh"
 #endif
 
 template<bool BfAdd=false,class D>
 inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const BF *up,const BF *inject,
                             float *aux,float *,float *buf,float *inj,float *out,int m,
                             const std::conditional_t<BfAdd,BF,float> *previous,
-                            q4::experts::Reduction reduced={}) {
+                            q4::experts::Reduction reduced={},[[maybe_unused]] bool wide=false) {
     int parts=hc80::contiguous(down,inject,up)?hc80::compression_parts(m):0;
     auto normalized=d.bf_input+(parts?m*256:0);
     if(reduced.terms) hc80::apply_experts(d.stream,res,norm,aux,normalized,inj,reduced,m);
@@ -871,6 +872,12 @@ inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const 
     } else hc80::compress(d,down,inject,up,buf,inj,m);
     if(m<=128) hc80::prompt_up<128,true>(d.stream,res,d.bf_input,up,out,m,norm,aux);
     else if(m<=1024) hc80::prompt_up<256,true>(d.stream,res,d.bf_input,up,out,m,norm,aux);
+#ifdef PERENCE_HOPPER
+    else if(wide && m<=8192) {
+        auto status=hopper::prompt_links(d.stream,res,d.bf_input,up,out,m,norm,aux);
+        if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    }
+#endif
     else hc80::prompt_up<256,false>(d.stream,res,d.bf_input,up,out,m,norm,aux);
 }
 

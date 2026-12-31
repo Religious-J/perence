@@ -112,6 +112,11 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         ("hc802upILb0ELb0ELb1E", "ACQBULK", &[][..]),
         ("hc802upILb1ELb0ELb1E", "ACQBULK", &[][..]),
         (
+            "hopper10mix_promptE",
+            "HGMMA.64x64x16.F32.BF16",
+            ["LDGSTS", "STG.E.EF.128", "STG.E.64"].as_slice(),
+        ),
+        (
             "hc808mix_rowsILi256ELb0E",
             "STG.E.EF.128",
             ["STG.E.64"].as_slice(),
