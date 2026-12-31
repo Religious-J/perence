@@ -28,6 +28,9 @@ pub(super) async fn upgrade(
     State(server): State<Arc<Server>>,
     headers: HeaderMap,
 ) -> Response {
+    if !server.ready() {
+        return super::unavailable();
+    }
     ws.max_message_size(64 << 20)
         .on_upgrade(move |socket| async move {
             let _ = run(socket, server, headers).await;
@@ -275,6 +278,7 @@ async fn run(socket: WebSocket, s: Arc<Server>, headers: HeaderMap) -> Result<()
     loop {
         let message = tokio::select! {
             biased;
+            _=s.metrics.draining()=>break,
             inbound=rx.next()=>inbound,
             warmed=async{session.draft.as_mut().expect("pending").await},if session.draft.is_some()=>{
                 session.draft=None;

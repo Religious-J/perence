@@ -23,3 +23,6 @@ pub mod eval;
 
 #[cfg(any(test, feature = "native"))]
 pub mod resume;
+
+#[cfg(any(test, feature = "native"))]
+mod shutdown;

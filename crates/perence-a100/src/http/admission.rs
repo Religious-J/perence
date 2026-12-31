@@ -22,6 +22,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub struct Limits {
     pub(super) max_in_flight: usize,
     pub(super) queue_timeout: Duration,
+    pub(super) worker_timeout: Duration,
 }
 
 impl Limits {
@@ -37,6 +38,7 @@ impl Limits {
         Ok(Self {
             max_in_flight,
             queue_timeout: Duration::from_millis(queue_timeout_ms),
+            worker_timeout: Duration::from_secs(120),
         })
     }
 
@@ -44,7 +46,17 @@ impl Limits {
         Self {
             max_in_flight: slots.saturating_mul(5).clamp(1, 65536),
             queue_timeout: Duration::from_secs(30),
+            worker_timeout: Duration::from_secs(120),
         }
+    }
+
+    pub fn with_worker_timeout(mut self, ms: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&ms),
+            "worker-timeout-ms must be in 1..=86400000"
+        );
+        self.worker_timeout = Duration::from_millis(ms);
+        Ok(self)
     }
 
     pub fn router(
@@ -172,12 +184,25 @@ impl Rejection {
 }
 
 impl Server {
+    pub(super) fn live(&self) -> bool {
+        !self.tx.is_closed() && self.metrics.progress.busy_for() < self.limits.worker_timeout
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        !self.metrics.is_draining() && self.live()
+    }
+
     pub(super) fn enter(&self, op: Operation) -> Result<Request, Rejection> {
+        if !self.ready() {
+            self.metrics.unavailable(op);
+            return Err(Rejection::Unavailable);
+        }
         let request = self
             .metrics
             .begin(op, self.limits.max_in_flight)
             .map_err(|_| Rejection::Overloaded)?;
-        if self.tx.is_closed() {
+        // Recheck after taking the lease so a concurrent drain cannot miss it.
+        if !self.ready() {
             request.finish(Outcome::Unavailable);
             return Err(Rejection::Unavailable);
         }

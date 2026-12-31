@@ -700,15 +700,18 @@ impl Worker {
 
     pub async fn run(&mut self, mut rx: mpsc::Receiver<Job>) -> Result<()> {
         loop {
+            self.metrics.progress.busy_at(Instant::now());
             self.reap()?;
             if self.active.is_empty() && self.waiting.is_empty() {
                 self.observe_state();
+                self.metrics.progress.idle();
                 let job = if let Some(t) = self.cache.next_expiry() {
                     tokio::select! { j=rx.recv()=>j,_=tokio::time::sleep_until(t.into())=>continue }
                 } else {
                     rx.recv().await
                 };
                 if let Some(job) = job {
+                    self.metrics.progress.busy_at(Instant::now());
                     self.receive(job)?;
                 } else {
                     return Ok(());

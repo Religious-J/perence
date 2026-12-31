@@ -227,6 +227,7 @@ pub(crate) async fn serve_observed(
     format: Format,
     observations: (Arc<Metrics>, Limits),
 ) -> anyhow::Result<()> {
+    let tracker = observations.0.clone();
     let bind = listener.local_addr()?.ip();
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
@@ -243,6 +244,7 @@ pub(crate) async fn serve_observed(
             observations,
         ),
     )
+    .with_graceful_shutdown(async move { tracker.drained().await })
     .await?;
     Ok(())
 }
@@ -306,7 +308,7 @@ fn observed_router(
     Router::new()
         .route("/health",get(health))
         .route("/ping",get(health))
-        .route("/livez",get(health))
+        .route("/livez",get(liveness))
         .route("/readyz",get(health))
         .route("/metrics",get(metrics))
         .route("/v1/models",get(async|State(s):State<Arc<Server>>|Json(json!({"object":"list","data":[{"id":s.model,"object":"model","owned_by":"perence"}]}))))
@@ -331,6 +333,7 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         capacity,
         capacity - s.tx.capacity(),
         s.limits.max_in_flight,
+        s.limits.worker_timeout,
     );
     (
         [(
@@ -342,8 +345,16 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         .into_response()
 }
 
+async fn liveness(State(s): State<Arc<Server>>) -> Response {
+    if s.live() {
+        Json(json!({"status":"ok"})).into_response()
+    } else {
+        unavailable()
+    }
+}
+
 async fn health(State(s): State<Arc<Server>>) -> Response {
-    if s.tx.is_closed() {
+    if !s.ready() {
         return unavailable();
     }
     Json(json!({"status":"ok","model":s.model,"max_seq_len":s.max_seq_len,"max_concurrent_slots":s.max_concurrent_slots})).into_response()
@@ -449,3 +460,6 @@ async fn delete_run(
     request.finish(status);
     response
 }
+
+#[cfg(test)]
+mod safety;

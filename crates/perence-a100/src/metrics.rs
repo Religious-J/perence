@@ -12,6 +12,8 @@ use std::{
 };
 
 mod engine;
+mod progress;
+pub(crate) use progress::Progress;
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
 const OUTCOMES: [&str; 7] = [
@@ -124,6 +126,7 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 #[derive(Default)]
 pub(crate) struct Metrics {
     pub(crate) engine: engine::Engine,
+    pub(crate) progress: Progress,
     stalled: AtomicU64,
     outcomes: [[AtomicU64; OUTCOMES.len()]; OPERATIONS.len()],
     in_flight: AtomicU64,
@@ -173,12 +176,17 @@ impl Metrics {
 
     pub(crate) fn render(
         &self,
-        ready: bool,
+        connected: bool,
         slots: usize,
         capacity: usize,
         used: usize,
         limit: usize,
+        worker_timeout: std::time::Duration,
     ) -> String {
+        let busy = self.progress.busy_for();
+        let live = connected && busy < worker_timeout;
+        let draining = self.is_draining();
+        let ready = live && !draining;
         let mut text = String::with_capacity(22_528);
         let t = &mut text;
         gauge(
@@ -187,6 +195,25 @@ impl Metrics {
             "Whether the worker can serve requests.",
             u64::from(ready),
         );
+        gauge(
+            t,
+            "worker_live",
+            "Worker connected and not stalled.",
+            u64::from(live),
+        );
+        gauge(
+            t,
+            "draining",
+            "Service refusing new work while draining.",
+            u64::from(draining),
+        );
+        family(
+            t,
+            "worker_busy_seconds",
+            "Age of the current worker iteration. Zero when idle.",
+            "gauge",
+        );
+        let _ = writeln!(t, "perence_worker_busy_seconds {}", busy.as_secs_f64());
         gauge(
             t,
             "max_slots",
@@ -305,9 +332,7 @@ pub(crate) struct Lease(Arc<Metrics>);
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0
-            .in_flight
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.release();
     }
 }
 
@@ -392,7 +417,7 @@ mod tests {
         m.engine.step(8, 992, elapsed);
         m.engine.step(7, 0, elapsed);
         m.engine.evicted();
-        let text = m.render(true, 16, 64, 1, 80);
+        let text = m.render(true, 16, 64, 1, 80, Duration::from_secs(120));
         for item in [
             "waiting_requests 7",
             "running_requests 5",
@@ -420,7 +445,7 @@ mod tests {
             );
         }
         m.engine.state(0, 0, 0, 16384, 0);
-        let text = m.render(true, 16, 64, 0, 80);
+        let text = m.render(true, 16, 64, 0, 80, Duration::from_secs(120));
         assert!(text.contains("perence_running_requests 0\n"));
         assert!(text.contains("perence_kv_free_tokens 16384\n"));
     }
