@@ -164,7 +164,7 @@ static void row_chain(Device& d,const Weights& w,State a,State b,float *input) {
             auto proj=[&](State z,bool fast,int8_t *q,float *scale) {
                 auto *add=inject?w.inject:nullptr;
                 if(!a100_mix(s,input,w.norm,w.down,w.up,add,z.aux,nullptr,z.qkv,z.inj,z.raw,m,z.packed,
-                             nullptr,{},fast && cfg.row,fast && cfg.row_links(m,inject)))std::exit(23);
+                             nullptr,{},fast && cfg.row,fast && cfg.link_mix(m,inject)))std::exit(23);
                 if(fast) check(hc80::linked_side(s,z.raw,z.packed+256*m,w.side,z.side,q,scale,z.tap+2048,m,width));
                 else hc80::project_quant(s,z.raw,z.packed+256*m,w.side,z.side,q,scale,z.tap+2048,m,width);
             };
@@ -202,7 +202,7 @@ static void row_route(Device& d,const Weights& w,State a,State b,float *input) {
         auto run=[&]{
             auto mix=[&](State z,int *ready) {
                 if(!a100_mix(s,input,w.norm,w.down,w.up,w.inject,z.aux,nullptr,z.qkv,z.inj,
-                             z.raw,m,z.packed,nullptr,{},true,m==4,nullptr,ready))std::exit(25);
+                             z.raw,m,z.packed,nullptr,{},true,m==4 || ready,nullptr,ready))std::exit(25);
             };
             mix(a,nullptr);
             hc80::run<2048,16>(s,a.packed+m*256,router_w,a.side,m,256);
@@ -249,6 +249,40 @@ static void row_route(Device& d,const Weights& w,State a,State b,float *input) {
     std::puts("PASS row router FP32 Top-8, ties, shared gate, input, direct and grouped ranks");
 }
 
+static void single_pair(Device &d,const Weights &w,State a,State b,float *input) {
+    auto s=d.stream;
+    for(bool route:{false,true}) {
+        auto run=[&]{
+            for(auto z:{a,b})
+                hc80::norm<false><<<4,512,0,s>>>(input,w.norm,z.aux,z.packed,nullptr,nullptr);
+            hc80::single(s,w.down,w.up,w.inject,a.aux,a.qkv,a.inj,a.raw,a.packed,route?a.ready:nullptr);
+            tap_ref<<<dim3(8,1),256,0,s>>>(a.raw,a.tap);
+            hc80::verify_links(s,w.down,w.up,w.inject,b.aux,b.qkv,b.inj,b.raw,1,b.packed,
+                               route?nullptr:b.tap,route?b.ready:nullptr);
+        };
+        auto graph=capture(s,run);
+        for(int i=0;i<64;i++){
+            inputs<<<32,256,0,s>>>(input,8192,i*1234+79);
+            check(cudaMemsetAsync(b.raw,0xa5,(2048+16)*sizeof(float),s));
+            check(cudaMemsetAsync(b.ready,0xee,sizeof(int),s));
+            if(i%8)check(cudaGraphLaunch(graph,s));else run();
+            check(cudaStreamSynchronize(s));
+            same("single HC raw",a.raw,b.raw,2048);
+            same("single HC packed",a.packed+256,b.packed+256,2048);
+            if(!route) same("single HC tap",a.tap,b.tap,2048);
+            same("single HC gates",a.inj,b.inj,4);
+            unsigned guard[16];
+            check(cudaMemcpy(guard,b.raw+2048,sizeof(guard),cudaMemcpyDeviceToHost));
+            for(auto v:guard)if(v!=0xa5a5a5a5u)std::exit(30);
+            unsigned ready;
+            check(cudaMemcpy(&ready,b.ready,sizeof(ready),cudaMemcpyDeviceToHost));
+            if(ready!=(route?0:0xeeeeeeeeu))std::exit(31);
+        }
+        check(cudaGraphExecDestroy(graph));
+    }
+    std::puts("PASS single HC 128 exact activations, gates, bounds, router handoff and replays");
+}
+
 int main() {
     pair_loads();
     Device d;
@@ -258,6 +292,7 @@ int main() {
     auto *in=d.alloc<float>(4*8192);
     Weights w(d,71);
     check(cudaStreamSynchronize(s));
+    single_pair(d,w,ref,got,in);
     row_chain(d,w,ref,got,in);
     row_route(d,w,ref,got,in);
     for(int m:{2,3,4}) for(bool inject:{false,true}) for(bool route:{false,true})

@@ -382,7 +382,7 @@ struct Engine:Device {
         // Both the FP32 mixer result and its BF16 copy must stay live for
         // per-row quantization and the side projection, respectively.
         single=single || h20.row;
-        pipeline=pipeline || h20.row_links(m,h.inject!=nullptr);
+        pipeline=pipeline || h20.link_mix(m,h.inject!=nullptr);
 #endif
         if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending,
                     single,pipeline,tap,ready)) return;
@@ -774,7 +774,8 @@ struct Engine:Device {
                 else hc80::norm<true,false,0,false,true><<<4,512,0,stream>>>(res,h.norm,aux,bf_input,mid,inj);
                 auto *ready=l.shared_gu.bf16 && l.gu.block128 && shared_schedule.mode==hopper::Schedule::Down
                     ? &hopper::experts::layout(workspace,1,true).tiles[0].x : nullptr;
-                hc80::single(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
+                if(h20.enabled) hc80::one_link(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
+                else hc80::single(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
             } else
 #endif
             mix(l.mlp,m,y,0,false,{},false,nullptr,row_ready);

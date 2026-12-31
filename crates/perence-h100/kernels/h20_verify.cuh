@@ -16,8 +16,8 @@ struct H20Verify {
     bool commit_prefix(int batch,int len,int tail,bool verify) const {
         return (enabled || row) && verify && batch==1 && !tail && len>=2 && len<=4;
     }
-    bool row_links(int rows,bool injection) const {
-        return row && rows==4 && injection;
+    bool link_mix(int rows,bool injection) const {
+        return injection && ((row && rows==4) || ((enabled || row) && rows==1));
     }
     bool packed_rows(int rows,bool sparse,int stride) const {
         return rows>=2 && rows<=4 && (!sparse || stride<=512 || enabled);

@@ -21,7 +21,8 @@ int main() {
             }
             if(per_row && row.pack_prompt(1,1024,0,0,false)) return 6;
             for(int k:{1,2,3,4,5,8,32,256}) for(bool inject:{true,false})
-                if(row.row_links(k,inject)!=(per_row && inject && k==4))return 7;
+                if(row.link_mix(k,inject)!=(inject && ((per_row && k==4) || ((want || per_row) && k==1))))
+                    return 7;
             for(int m:{1,2,3,4,5,8}) for(int stride:{128,512,1024,4096,262144}) {
                 bool active=m>=2 && m<=4;
                 if(cfg.packed_rows(m,false,stride)!=active ||
