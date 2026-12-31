@@ -150,9 +150,10 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
                     && !before.contains("PREEXIT")
                     && after.contains("PREEXIT")
                     && after.contains("LDG.E.128.STRONG.SM")
+                    && after.matches("SHFL.").count() <= 3
             })
     }) {
-        return Err("expected separate HC pair weight and input loads".into());
+        return Err("expected ordered HC pair loads and at most three shuffles".into());
     }
     // Only immutable BF16 weights can be staged before the HC dependency.
     for (symbol, early) in [

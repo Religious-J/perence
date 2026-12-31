@@ -180,6 +180,9 @@ Function : _ZN4hc8012verify_pair4E
 /*0292*/ PREEXIT ;
 /*0293*/ LDG.E.128.STRONG.SM ;
 /*0294*/ HMMA.16816.F32.BF16 ;
+/*0295*/ SHFL.IDX ;
+/*0296*/ SHFL.IDX ;
+/*0297*/ SHFL.IDX ;
 Function : _ZN4hc8010verify_up4E
 /*0280*/ PREEXIT ;
 /*0281*/ ACQBULK ;
@@ -346,6 +349,8 @@ fn paired_hc_down_prefetches_weights_then_waits_for_activations() {
             .join("\n");
         assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
     }
+    let redundant = CODE.replace("/*0297*/", "SHFL.IDX ;\n/*0297*/");
+    assert!(sm90::verify(&redundant, REPORT).is_err());
     let early = CODE.replace("ACQBULK ;\n/*0292*/ PREEXIT", "PREEXIT ;\n/*0292*/ ACQBULK");
     assert!(sm90::verify(&early, REPORT).is_err());
 }

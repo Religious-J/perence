@@ -130,7 +130,21 @@ static void check_links(cudaStream_t s,const Weights &w,State z,int m,bool injec
     }
 }
 
+// A half-warp must cover 128 consecutive BF16 weights from one
+// channel. Check the whole K dimension for gaps and duplicate reads.
+static void pair_loads() {
+    bool seen[2*8192/8]={};
+    for(int i=0;i<4;i++) for(int t=0;t<512;t++) {
+        int off=hc80::pair_weight(t)+i*128;
+        int expected=t%32/16*8192+t/32*512+i*128+t%16*8;
+        if(off!=expected || seen[off/8]) std::exit(8);
+        seen[off/8]=true;
+    }
+    for(bool v:seen) if(!v) std::exit(9);
+}
+
 int main() {
+    pair_loads();
     Device d;
     check(cudaStreamCreateWithFlags(&d.stream,cudaStreamNonBlocking));
     auto s=d.stream;

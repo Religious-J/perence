@@ -140,6 +140,11 @@ __global__ void verify_join(const float *partial,BF *low,float *inj) {
     finish_row(partial,low,inj);
 }
 
+// Half a warp reads 128 contiguous BF16 values of the same channel.
+__host__ __device__ constexpr int pair_weight(int t) {
+    return t%32/16*8192+t/32*512+t%16*8;
+}
+
 // One CTA produces two complete low channels for all four rows. Its 16
 // warps handle the original K=512 sections. In an m16n8 MMA, split the
 // rows into 4 tokens x 4 stripes and the columns into 2 weights x 4
@@ -149,11 +154,11 @@ void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
     int t=threadIdx.x,lane=t%32,warp=t/32,group=lane/4;
     int col=blockIdx.x*2,k=warp*512+lane%4*8;
     int row=group/2,stripe=group%2;
-    auto weights=col<256?w+(col+group%2)*8192:inject+(col-256+group%2)*8192;
+    auto weights=col<256?w+col*8192:inject+(col-256)*8192;
     uint4 v[4];
     #pragma unroll
     for(int i=0;i<4;i++)
-        v[i]=__ldcs(reinterpret_cast<const uint4*>(weights+k+group/2*32+i*128));
+        v[i]=__ldcs(reinterpret_cast<const uint4*>(weights+pair_weight(t)+i*128));
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     float4 d{};
@@ -166,18 +171,19 @@ void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
     }
     // Gather the diagonal without reassociating either FP32 reduction.
     auto take=[](float f,int src){return __shfl_sync(0xffffffff,f,src);};
-    int base=row*8;
-    float p=take(d.x,base)+take(d.x,base+5);
-    float q=take(d.y,base)+take(d.y,base+5);
-    p+=take(d.z,base+2);q+=take(d.w,base+2);
-    p+=take(d.z,base+7);q+=take(d.w,base+7);
-    __shared__ float2 part[16][4];
-    if(!(lane%8)) part[warp][row]={p,q};
+    // Lanes 0 and 2 of every eight now hold the first term of each
+    // channel. Gather the other three terms in K order.
+    int base=lane&~5;
+    float p=d.x+take(d.y,base+4);
+    p+=take(d.z,base+1);
+    p+=take(d.w,base+5);
+    __shared__ float part[16][8];
+    if(!(lane&5)) part[warp][row*2+lane/2%2]=p;
     __syncthreads();
     if(t<8) {
         float sum=0.f;
         #pragma unroll
-        for(int i=0;i<16;i++) sum+=reinterpret_cast<float*>(part[i])[t];
+        for(int i=0;i<16;i++) sum+=part[i][t];
         int c=col+t%2;
         if(c<256) low[t/2*256+c]=gate(sum);
         else inj[t/2*4+c-256]=sum;
