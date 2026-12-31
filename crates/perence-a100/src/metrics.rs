@@ -17,6 +17,7 @@ mod sockets;
 mod transport;
 pub(crate) use progress::Progress;
 pub(crate) use sockets::Sockets;
+pub(crate) use transport::BodyLease;
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
 const OUTCOMES: [&str; 7] = [
@@ -155,11 +156,15 @@ pub(crate) struct Metrics {
 }
 
 fn reserve(counter: &AtomicU64, limit: usize) -> bool {
+    reserve_amount(counter, 1, limit as u64)
+}
+
+fn reserve_amount(counter: &AtomicU64, amount: u64, limit: u64) -> bool {
     let mut seen = counter.load(Relaxed);
-    while seen < limit as u64 {
+    while let Some(next) = seen.checked_add(amount).filter(|&n| n <= limit) {
         match counter.compare_exchange_weak(
             seen,
-            seen + 1,
+            next,
             std::sync::atomic::Ordering::SeqCst,
             Relaxed,
         ) {

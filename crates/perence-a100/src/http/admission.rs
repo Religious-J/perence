@@ -5,7 +5,7 @@ use super::{
 use crate::metrics::{Lease, Request};
 use axum::{
     Router,
-    body::Bytes,
+    body::{Bytes, HttpBody},
     extract::{FromRequest, Request as Incoming},
     http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER},
     response::Response,
@@ -23,6 +23,7 @@ pub struct Limits {
     pub(super) max_in_flight: usize,
     pub(super) max_preparing: usize,
     pub(super) request_bytes: usize,
+    pub(super) body_budget: u64,
     pub(super) source_pixels: u64,
     pub(super) queue_timeout: Duration,
     pub(super) worker_timeout: Duration,
@@ -48,6 +49,7 @@ impl Limits {
             max_in_flight,
             max_preparing: max_in_flight.min(16),
             request_bytes: 64 << 20,
+            body_budget: 1 << 30,
             source_pixels: crate::resize::DEFAULT_SOURCE_PIXELS,
             max_http: (max_in_flight * 2).clamp(256, 65536),
             headers: Duration::from_secs(30),
@@ -85,9 +87,24 @@ impl Limits {
             (1..=64 << 20).contains(&pixels),
             "max-source-pixels must be in 1..=67108864"
         );
+        anyhow::ensure!(
+            bytes as u64 <= self.body_budget,
+            "max-request-bytes exceeds max-buffered-bytes"
+        );
         self.max_preparing = tasks;
         self.request_bytes = bytes;
         self.source_pixels = pixels;
+        Ok(self)
+    }
+
+    /// Cap raw HTTP inputs while reading, waiting for CPU capacity or
+    /// parsing. Other memory (e.g. resized images) has separate bounds.
+    pub fn with_body_budget(mut self, limit: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (self.request_bytes as u64..=65536u64 * (64 << 20)).contains(&limit),
+            "max-buffered-bytes must cover max-request-bytes and be at most 4 TiB"
+        );
+        self.body_budget = limit;
         Ok(self)
     }
 
@@ -174,7 +191,11 @@ pub(super) enum Input {
 }
 
 enum Payload {
-    Body(HeaderMap, Bytes),
+    Body {
+        headers: HeaderMap,
+        body: Bytes,
+        _lease: crate::metrics::BodyLease,
+    },
     Event(HeaderMap, Value),
 }
 
@@ -182,11 +203,30 @@ impl Input {
     async fn read(self, server: &Arc<Server>) -> Result<Payload, Rejection> {
         Ok(match self {
             Self::Http(req) => {
+                // Use the HTTP body's trusted bound. Chunked bodies reserve
+                // the entire per-request limit before their first read.
+                let hint = req.body().size_hint();
+                let max = server.limits.request_bytes as u64;
+                if hint.lower() > max {
+                    return Err(Rejection::Body(StatusCode::PAYLOAD_TOO_LARGE));
+                }
+                let size = hint.upper().unwrap_or(max).min(max);
+                let lease = server
+                    .metrics
+                    .reserve_body(size, server.limits.body_budget)
+                    .ok_or(Rejection::Overloaded)?;
                 let headers = req.headers().clone();
                 let body = Bytes::from_request(req, server)
                     .await
                     .map_err(|e| Rejection::Body(e.status()))?;
-                Payload::Body(headers, body)
+                if body.len() as u64 > size {
+                    return Err(Rejection::Body(StatusCode::PAYLOAD_TOO_LARGE));
+                }
+                Payload::Body {
+                    headers,
+                    body,
+                    _lease: lease,
+                }
             }
             Self::WebSocket(headers, body) => Payload::Event(headers, body),
         })
@@ -195,7 +235,7 @@ impl Input {
 
 impl Drop for Payload {
     fn drop(&mut self) {
-        if let Self::Body(_, body) = self
+        if let Self::Body { body, .. } = self
             && let Ok(mut raw) = std::mem::take(body).try_into_mut()
         {
             raw.as_mut().zeroize();
@@ -232,7 +272,7 @@ impl Payload {
         task: crate::metrics::Preparation,
     ) -> Result<(Prepared, Generation), String> {
         let result = match &self {
-            Self::Body(headers, body) => s.prepare(headers, body, action),
+            Self::Body { headers, body, .. } => s.prepare(headers, body, action),
             Self::Event(headers, body) => {
                 let mut raw = EventBody {
                     bytes: Zeroizing::new(Vec::new()),

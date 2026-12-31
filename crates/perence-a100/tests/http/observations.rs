@@ -432,6 +432,67 @@ async fn slow_upload_uses_a_request_slot_but_never_holds_the_only_worker_permit(
     assert_eq!(value(&scrape(&app).await, "perence_requests_in_flight"), 0.);
 }
 
+#[tokio::test]
+async fn aggregate_upload_limit_recovers_after_cancel_and_before_streaming() {
+    use perence_a100::{http::Limits, weights::Format};
+    let limits = Limits::new(8, 5000)
+        .unwrap()
+        .with_input_limits(1, 4096, 16384)
+        .unwrap();
+    assert!(limits.with_body_budget(4095).is_err());
+    assert!(limits.with_body_budget(u64::MAX).is_err());
+    assert!(
+        limits
+            .with_body_budget(4096)
+            .unwrap()
+            .with_input_limits(1, 8192, 1024)
+            .is_err()
+    );
+    let (tx, mut rx) = mpsc::channel(4);
+    let app = limits.with_body_budget(4096).unwrap().router(
+        tokenizer(),
+        tx,
+        65536,
+        1,
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        Format::Int8,
+    );
+    let pending = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    // Chunked bodies have no size hint. Do not rely on a user-supplied
+    // header to discount a streaming upload.
+    let request = Request::post("/v1/chat/completions")
+        .header("content-length", "1")
+        .body(Body::from_stream(pending))
+        .unwrap();
+    let mut slow = Box::pin(app.clone().oneshot(request));
+    assert!(futures_util::poll!(&mut slow).is_pending());
+    let text = scrape(&app).await;
+    assert_eq!(value(&text, "perence_http_body_limit_bytes"), 4096.);
+    assert_eq!(value(&text, "perence_http_body_reserved_bytes"), 4096.);
+    let refused = app.clone().oneshot(chat(json!({}), &[])).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    let huge = Request::post("/v1/chat/completions")
+        .body(Body::from(vec![0u8; 4097]))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(huge).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert!(rx.is_empty());
+    assert_eq!(rx.capacity(), 4);
+    drop(slow);
+    let (job, reply) = submit(&app, &mut rx, chat(json!({"stream":true}), &[])).await;
+    let text = scrape(&app).await;
+    assert_eq!(value(&text, "perence_http_body_reserved_bytes"), 0.);
+    assert_eq!(value(&text, "perence_http_body_rejections_total"), 1.);
+    assert_eq!(value(&text, "perence_requests_in_flight"), 1.);
+    assert_eq!(count(&text, "chat", "overloaded"), 1.);
+    assert_eq!(count(&text, "chat", "invalid"), 1.);
+    reply.abort();
+    drop(job);
+}
+
 #[test]
 fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -449,6 +510,7 @@ fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
         assert_eq!(rx.capacity(), 1);
         let text = scrape(&app).await;
         assert_eq!(value(&text, "perence_preparing_requests"), 1.);
+        assert!(value(&text, "perence_http_body_reserved_bytes") > 0.);
         histogram(&text, "prompt_preparation", 0);
         let rejected = app.clone().oneshot(chat(json!({}), &[])).await.unwrap();
         assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -459,6 +521,7 @@ fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
         assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
         assert_eq!(count(&text, "chat", "cancelled"), 1.);
         assert_eq!(value(&text, "perence_preparing_requests"), 0.);
+        assert_eq!(value(&text, "perence_http_body_reserved_bytes"), 0.);
         histogram(&text, "prompt_preparation", 1);
         assert!(rx.is_empty());
     });

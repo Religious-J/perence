@@ -406,7 +406,44 @@ async def transport(p):
     return {"closed_before_parse": 1, "header_timeout": 1, "recovered": True}
 
 
+def upload_recovered(samples):
+    return (
+        get(samples, "http_body_reserved_bytes") == 0
+        and get(samples, "http_body_limit_bytes") == 8192
+        and get(samples, "http_body_rejections_total") == 1
+    )
+
+
+async def uploads(p):
+    # A trickling chunked body reserves the per-request maximum, without
+    # consuming CPU or inference capacity. Disconnect and immediately retry.
+    _, writer = await asyncio.open_connection("127.0.0.1", p.port)
+    try:
+        writer.write(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n"
+        )
+        await writer.drain()
+        sample = await wait_for(p.metrics, lambda x: get(x, "http_body_reserved_bytes") == 8192)
+        check(
+            get(sample, "preparing_requests") == 0 and get(sample, "running_requests") == 0,
+            "an incomplete body consumed worker resources",
+        )
+        await p.post(0, 429)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    await wait_for(p.metrics, upload_recovered)
+    complete(await matrix.request(p.s, p.text[1], 64), 64)
+    check(upload_recovered(await wait_for(p.metrics, idle)), "HTTP upload reservation leaked")
+    return {"chunked_bytes": 8192, "overload": 429, "recovered": True}
+
+
 SCENARIOS = {
+    "uploads": (
+        uploads,
+        ["--slots", "2", "--max-request-bytes", "8192", "--max-buffered-bytes", "8192"],
+    ),
     "transport": (
         transport,
         [

@@ -148,6 +148,21 @@ class ChildTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TransportLimits(unittest.TestCase):
+    def test_body_budget_recovery_requires_a_release_and_one_refusal(self):
+        _, args = sc.SCENARIOS["uploads"]
+        for flag in ("--max-request-bytes", "--max-buffered-bytes"):
+            self.assertEqual(args[args.index(flag) + 1], "8192")
+        state = {
+            ("http_body_reserved_bytes", ()): 0,
+            ("http_body_rejections_total", ()): 1,
+            ("http_body_limit_bytes", ()): 8192,
+        }
+        self.assertTrue(sc.upload_recovered(state))
+        for key in state:
+            sample = dict(state)
+            sample[key] += 1
+            self.assertFalse(sc.upload_recovered(sample))
+
     def test_connections_and_headroom_recover_without_inference_ingress(self):
         _, args = sc.SCENARIOS["transport"]
         self.assertEqual(args[args.index("--max-http-connections") + 1], "2")

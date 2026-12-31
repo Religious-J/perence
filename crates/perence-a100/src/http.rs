@@ -344,6 +344,9 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
     );
     s.metrics.transport.render(&mut output, s.limits.max_http);
     s.metrics
+        .transport
+        .render_bodies(&mut output, s.limits.body_budget);
+    s.metrics
         .sockets
         .render(&mut output, s.limits.max_websockets);
     (
