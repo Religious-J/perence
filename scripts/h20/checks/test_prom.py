@@ -1,0 +1,64 @@
+import unittest
+
+import audit_prom as ap
+
+
+class TestProm(unittest.TestCase):
+    def test_read_fixed_labels_and_counters(self):
+        samples = ap.parse("""# HELP perence_requests_total Ended
+# TYPE perence_requests_total counter
+perence_requests_total{operation="chat",outcome="success"} 4
+# TYPE perence_ready gauge
+perence_ready 1
+# HELP perence_interval_seconds Token arrivals
+# TYPE perence_interval_seconds histogram
+perence_interval_seconds_bucket{le="0.001"} 1
+perence_interval_seconds_bucket{le="+Inf"} 2
+perence_interval_seconds_count 2
+perence_interval_seconds_sum 1.5
+""")
+        self.assertEqual(ap.get(samples, "requests_total", outcome="success", operation="chat"), 4)
+        self.assertEqual(ap.get(samples, "ready"), 1)
+        self.assertEqual(ap.get(samples, "interval_seconds_count"), 2)
+        with self.assertRaises(ValueError):
+            ap.get(samples, "unknown")
+
+    def test_reject_duplicate_identifier_unbounded_label_or_private_series(self):
+        for text in (
+            "perence_ready 1\nperence_ready 0",
+            'perence_requests_total{tenant="alice"} 1',
+            'perence_requests_total{operation="private"} 1',
+            "perence_ready +Inf",
+            "perence_ready -1",
+            "perence_ready NaN",
+            "rogue_metric 2",
+        ):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                ap.parse(text + "\n")
+
+    def test_reject_invalid_histogram(self):
+        for lo, hi, n in ((3, 2, 2), (1, 1, 2), (1, 2, 1)):
+            with self.assertRaises(ValueError):
+                ap.parse(f"""# TYPE perence_test_seconds histogram
+perence_test_seconds_bucket{{le="0.001"}} {lo}
+perence_test_seconds_bucket{{le="+Inf"}} {hi}
+perence_test_seconds_count {n}
+perence_test_seconds_sum 1
+""")
+
+    def test_trace_consistency(self):
+        records = [
+            {"prefill": 9, "elapsed_us": 20},
+            {"mixed_rows": 2, "batch": 2, "elapsed_us": 30},
+            {"mixed_rows": 0, "batch": 3, "elapsed_us": 15},
+        ]
+        self.assertEqual(
+            ap.expected_steps(records),
+            {
+                "prefill_step_seconds_count": 1,
+                "mixed_step_seconds_count": 1,
+                "decode_step_seconds_count": 1,
+                "decode_sequences_total": 5,
+                "prefill_tokens_total": 11,
+            },
+        )

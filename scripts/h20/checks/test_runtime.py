@@ -1,0 +1,109 @@
+import asyncio
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import service_checks as sc
+
+
+class TestService(unittest.IsolatedAsyncioTestCase):
+    def test_args_preserve_weights_and_never_bind_externally(self):
+        a = SimpleNamespace(
+            binary=Path("bin/live"),
+            model=Path("fp8"),
+            draft=Path("draft"),
+            image=None,
+            depth=3,
+            kv="bf16",
+        )
+        cmd = sc.command(a, 12900, ["--slots", "1", "--max-in-flight", "4"])
+        for flag, val in (
+            ("--port", "12900"),
+            ("--host", "127.0.0.1"),
+            ("--draft", "3"),
+            ("--slots", "1"),
+            ("--max-in-flight", "4"),
+            ("--prefixes", "0"),
+            ("--kv-dtype", "bf16"),
+        ):
+            self.assertEqual(cmd.count(flag), 1)
+            self.assertEqual(cmd[cmd.index(flag) + 1], val)
+        self.assertIn("--direct-safetensors", cmd)
+        a.image = Path("weights/row.h8")
+        cmd = sc.command(a, 12343, [])
+        self.assertIn("weights/row.h8", cmd)
+        self.assertNotIn("--direct-safetensors", cmd)
+        self.assertNotIn("--draft-model", cmd)
+
+    def test_idle_detects_queue_leak_and_pending_prompt(self):
+        state = {(k, ()): 0 for k in sc.ACTIVE}
+        state.update(
+            {
+                ("ready", ()): 1,
+                ("worker_live", ()): 1,
+                ("kv_capacity_tokens", ()): 1000,
+                ("kv_free_tokens", ()): 1000,
+            }
+        )
+        self.assertTrue(sc.idle(state))
+        for name in ("ready", "worker_live", "kv_free_tokens", *sc.ACTIVE):
+            invalid = dict(state)
+            invalid[name, ()] += 1 if name in sc.ACTIVE else -1
+            self.assertFalse(sc.idle(invalid))
+
+    async def test_waiting_is_bounded_and_checks_predicate(self):
+        polls = iter([2, 4, 6])
+
+        async def poll():
+            return next(polls)
+
+        self.assertEqual(await sc.wait_for(poll, lambda n: n > 3, 1), 4)
+
+        async def stuck():
+            await asyncio.Event().wait()
+
+        with self.assertRaises(TimeoutError):
+            await sc.wait_for(stuck, bool, 0.02)
+
+    def test_completed_requires_all_tokens(self):
+        row = {"n": 1024, "m": 128, "reason": "length"}
+        sc.complete(row, 128)
+        for field, value in (("n", 1), ("m", 127), ("reason", "stop")):
+            with self.assertRaises(ValueError):
+                sc.complete(dict(row, **{field: value}), 128)
+
+
+class ChildTests(unittest.IsolatedAsyncioTestCase):
+    async def test_foreground_service_always_exits_even_on_failure(self):
+        import sys
+        import tempfile
+        from unittest.mock import patch
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("subprocess.check_output", return_value=b"") as driver,
+        ):
+            target = Path(tmp) / "child.log"
+            with self.assertRaisesRegex(RuntimeError, "test exception"):
+                async with sc.matrix.server_process(
+                    [sys.executable, "-c", "import time; time.sleep(60)"], target, 0
+                ) as process:
+                    self.assertIsNone(process.returncode)
+                    raise RuntimeError("test exception")
+            self.assertTrue(target.exists())
+            self.assertIsNotNone(process.returncode)
+            driver.assert_called_once()
+
+    async def test_do_not_touch_a_busy_device(self):
+        import tempfile
+        from unittest.mock import patch
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("subprocess.check_output", return_value=b"6443\n"),
+        ):
+            target = Path(tmp) / "child.log"
+            with self.assertRaisesRegex(RuntimeError, "GPU already active"):
+                async with sc.matrix.server_process(["never-start"], target, 0):
+                    self.fail("unexpected service")
+            self.assertFalse(target.exists())

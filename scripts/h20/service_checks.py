@@ -1,0 +1,284 @@
+"""Independent H20 integration probes. Starts and signals its own loopback-only server."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import signal
+import socket
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import aiohttp
+
+import matrix
+from audit_prom import check, get, parse
+
+ACTIVE = (
+    "requests_in_flight",
+    "admission_used",
+    "waiting_requests",
+    "running_requests",
+    "kv_reserved_tokens",
+)
+CHAT = "/v1/chat/completions"
+
+
+def command(a, port, extra):
+    args = SimpleNamespace(**vars(a))
+    args.timings = False
+    args.extra = extra
+    return matrix.command(args, port)
+
+
+def idle(samples):
+    return (
+        get(samples, "ready") == get(samples, "worker_live") == 1
+        and get(samples, "kv_capacity_tokens") == get(samples, "kv_free_tokens")
+        and all(get(samples, key) == 0 for key in ACTIVE)
+    )
+
+
+async def wait_for(poll, accept, seconds=10):
+    async def until():
+        while True:
+            item = await poll()
+            if accept(item):
+                return item
+            await asyncio.sleep(0.01)
+
+    return await asyncio.wait_for(until(), seconds)
+
+
+def complete(row, limit):
+    check(
+        row["n"] == 1024 and row["m"] == limit and row["reason"] == "length",
+        "incomplete generation",
+    )
+
+
+def body(text, limit=128):
+    return {
+        "model": matrix.MODEL,
+        "messages": [{"role": "user", "content": text}],
+        "temperature": 0,
+        "max_tokens": limit,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+class Probe:
+    def __init__(self, session, proc, port, dest, prompts):
+        self.s, self.proc, self.port, self.dest, self.text = session, proc, port, dest, prompts
+
+    async def metrics(self):
+        async with self.s.get("/metrics") as resp:
+            check(resp.status == 200, "missing metrics")
+            return parse(await resp.text())
+
+    async def status(self, path, want):
+        async with self.s.get(path) as resp:
+            check(resp.status == want, f"{path} returned {resp.status} expected {want}")
+            await resp.read()
+
+    async def post(self, i, code):
+        async with self.s.post(
+            CHAT, json=body(self.text[i]), headers={"Cache-Control": "no-store"}
+        ) as resp:
+            check(resp.status == code, f"chat returned {resp.status} expected {code}")
+            check("error" in await resp.json(), "missing error envelope")
+            if code == 429:
+                check(resp.headers.get("Retry-After") == "1", "missing backoff")
+            return resp.status
+
+    async def exit(self, expected=0, seconds=15):
+        result = await asyncio.wait_for(self.proc.wait(), seconds)
+        check(result == expected, f"process returned {result}, expected {expected}")
+
+
+@asynccontextmanager
+async def launch(a, scenario, extra, texts):
+    dest = a.output / scenario
+    dest.mkdir(parents=True, exist_ok=False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    cmd = command(a, port, extra)
+    metadata = {
+        "binary": hashlib.sha256(a.binary.read_bytes()).hexdigest(),
+        "depth": a.depth,
+        "kv": a.kv,
+        "row": bool(a.image),
+        "scenario": scenario,
+        "extra": extra,
+    }
+    (dest / "config.json").write_text(json.dumps(metadata, indent=2))
+    print("starting", scenario, flush=True)
+    async with (
+        matrix.server_process(cmd, dest / "server.log", a.gpu) as proc,
+        aiohttp.ClientSession(
+            f"http://127.0.0.1:{port}", trust_env=False, timeout=aiohttp.ClientTimeout(total=60)
+        ) as session,
+    ):
+        p = Probe(session, proc, port, dest, texts)
+        await matrix.prepare(session, proc)
+        await wait_for(p.metrics, idle)
+        yield p
+
+
+def outcome(samples, name):
+    return get(samples, "requests_total", operation="chat", outcome=name)
+
+
+async def overload(p):
+    initial = await p.metrics()
+    work = asyncio.create_task(matrix.request(p.s, p.text[0], 512))
+    await wait_for(p.metrics, lambda x: get(x, "running_requests") == 1)
+    queued = [asyncio.create_task(p.post(i, 503)) for i in (1, 2)]
+    full = await wait_for(p.metrics, lambda x: get(x, "requests_in_flight") == 3, 2)
+    await p.post(3, 429)
+    await p.status("/readyz", 200)
+    await asyncio.gather(*queued)
+    complete(await work, 512)
+    await wait_for(p.metrics, idle)
+    complete(await matrix.request(p.s, p.text[4], 32), 32)
+    end = await wait_for(p.metrics, idle)
+    expected = {"queue_timeout": 2, "overloaded": 1, "success": 2}
+    for key, n in expected.items():
+        check(outcome(end, key) - outcome(initial, key) == n, key)
+    return dict(expected, observed_in_flight=get(full, "requests_in_flight"), kv_recovered=True)
+
+
+async def drain(p):
+    first = asyncio.create_task(matrix.request(p.s, p.text[0], 512))
+    await wait_for(p.metrics, lambda x: get(x, "decoding_requests") == 1)
+    second = asyncio.create_task(matrix.request(p.s, p.text[1], 128))
+    await wait_for(p.metrics, lambda x: get(x, "waiting_requests") == 1, 2)
+    start = time.perf_counter()
+    p.proc.send_signal(signal.SIGTERM)
+    snapshot = await wait_for(p.metrics, lambda x: get(x, "draining") == 1, 2)
+    check(get(snapshot, "ready") == 0, "drain ready")
+    await p.status("/readyz", 503)
+    await p.status("/livez", 200)
+    await p.post(3, 503)
+    finished = await asyncio.gather(first, second)
+    for row, limit in zip(finished, [512, 128]):
+        complete(row, limit)
+    await p.exit()
+    return {
+        "tokens": [r["m"] for r in finished],
+        "elapsed_ms": 1000 * (time.perf_counter() - start),
+        "exit": 0,
+    }
+
+
+async def cancellations(p):
+    initial = await p.metrics()
+    t = time.perf_counter()
+
+    async def disconnect(i):
+        async with p.s.post(
+            CHAT, json=body(p.text[i], 512), headers={"Cache-Control": "no-store"}
+        ) as resp:
+            check(resp.status == 200, f"SSE status {resp.status}")
+            async for line in resp.content:
+                if line.startswith(b"data:") and b'"content":' in line:
+                    return
+            raise ValueError("no content")
+
+    for group in range(4):
+        await asyncio.gather(*(disconnect(i) for i in range(group * 4, group * 4 + 4)))
+        await wait_for(p.metrics, idle)
+    complete(await matrix.request(p.s, p.text[20], 64), 64)
+    end = await wait_for(p.metrics, idle)
+    n = outcome(end, "cancelled") - outcome(initial, "cancelled")
+    check(n == 16, "dropped streams not reclaimed")
+    check(outcome(end, "error") == outcome(initial, "error"), "unexpected generation failures")
+    return {"cancelled": n, "kv_recovered": True, "seconds": time.perf_counter() - t}
+
+
+async def watchdog(p):
+    work = asyncio.create_task(matrix.request(p.s, p.text[0], 256))
+    samples = await wait_for(p.metrics, lambda x: get(x, "worker_live") == 0, 2)
+    check(get(samples, "ready") == 0, "stalled worker still ready")
+    complete(await work, 256)
+    await wait_for(p.metrics, idle)
+    await p.status("/readyz", 200)
+    await p.status("/livez", 200)
+    return {"recovered": True, "observed_busy_ms": get(samples, "worker_busy_seconds") * 1000}
+
+
+async def interrupt(p):
+    async with p.s.ws_connect("/v1/realtime") as ws:
+        event = await ws.receive_json()
+        check(event["type"] == "session.created", "missing session")
+        p.proc.send_signal(signal.SIGINT)
+        await p.exit()
+    return {"idle_ws": True, "exit": 0}
+
+
+async def timeout_drain(p):
+    _, writer = await asyncio.open_connection("127.0.0.1", p.port)
+    try:
+        writer.write(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9876\r\n\r\n{"
+        )
+        await writer.drain()
+        await wait_for(p.metrics, lambda x: get(x, "requests_in_flight") == 1)
+        t = time.perf_counter()
+        p.proc.terminate()
+        await p.exit(1, 8)
+        seconds = time.perf_counter() - t
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    check("drain deadline exceeded" in (p.dest / "server.log").read_text(), "missing drain error")
+    return {"exit": 1, "seconds": seconds}
+
+
+SCENARIOS = {
+    "overload": (overload, ["--slots", "1", "--max-in-flight", "3", "--queue-timeout-ms", "250"]),
+    "drain": (drain, ["--slots", "1", "--drain-timeout-ms", "10000"]),
+    "cancellations": (cancellations, ["--slots", "4"]),
+    "watchdog": (watchdog, ["--slots", "1", "--worker-timeout-ms", "1"]),
+    "interrupt": (interrupt, ["--slots", "2"]),
+    "timeout": (timeout_drain, ["--slots", "1", "--drain-timeout-ms", "120"]),
+}
+
+
+def arguments():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for field in ("binary", "model", "draft", "image", "output", "tokenizer"):
+        cli.add_argument("--" + field, type=Path, required=field in ("binary", "model", "output"))
+    cli.add_argument("--gpu", type=int, default=0)
+    cli.add_argument("--depth", type=int, default=3, choices=[0, 3])
+    cli.add_argument("--kv", choices=["bf16", "fp8"], default="bf16")
+    return cli
+
+
+async def run(a):
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(a.tokenizer or a.model / "tokenizer-compat/tokenizer.json"))
+    os.environ.pop("RETURN_SGL_DRAFT", None)
+    texts = [matrix.prompt(tok, 1024, i) for i in range(24)]
+    for name in a.scenarios:
+        fn, extra = SCENARIOS[name]
+        async with launch(a, name, extra, texts) as p:
+            result = await fn(p)
+            if p.proc.returncode is None:
+                p.proc.terminate()
+                await p.exit()
+            (p.dest / "result.json").write_text(json.dumps(result, indent=2))
+            print(name, result, flush=True)
+
+
+if __name__ == "__main__":
+    cli = arguments()
+    cli.add_argument("--scenarios", nargs="+", choices=list(SCENARIOS), default=list(SCENARIOS))
+    asyncio.run(run(cli.parse_args()))
