@@ -9,6 +9,7 @@
 #ifdef PERENCE_HOPPER
 #include "../../perence-h100/kernels/shared_bf16.cuh"
 #include "../../perence-h100/kernels/bf_decode.cuh"
+#include "../../perence-h100/kernels/verify_out.cuh"
 #include "../../perence-h100/kernels/short_verify.cuh"
 #include "../../perence-h100/kernels/h20_verify.cuh"
 #include "../../perence-h100/kernels/prompt_project.cuh"
@@ -427,7 +428,11 @@ struct Engine:Device {
     // BF16 rows, 2048 outputs each. The two batches read disjoint halves
     // of each 4096-wide weight row. Keep their FP32 results in mid so
     // the following residual norm can reduce them before BF16 rounding.
-    void out_parts(const BF *w,int m=1) {
+    void out_parts(const BF *w,int m=1,bool linked=false) {
+        if(linked && m==4 && h20.split) {
+            check(hopper::project_out4(stream,bf_input,w,mid));
+            return;
+        }
         constexpr int n=2048,k=2048;
         const float alpha=1.f,beta=0.f;
         check(cublasGemmStridedBatchedEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,
@@ -463,7 +468,7 @@ struct Engine:Device {
         if(packed_out) {
             if(linked) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input));
             else hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,bf_input);
-            if(h20.split) out_parts(l.out.bf16,m);
+            if(h20.split) out_parts(l.out.bf16,m,linked);
             else gemm_bf(bf_input,l.out.bf16,y,m,l.out.n,l.out.k);
             return;
         }
@@ -669,7 +674,7 @@ struct Engine:Device {
             if(sparse) {
                 attention(l,i/4,m,len,tail,stride,pack,packed_out,window);
 #ifdef PERENCE_HOPPER
-                if(packed_out && h20.split) out_parts(l.out.bf16,m);
+                if(packed_out && h20.split) out_parts(l.out.bf16,m,pipeline);
                 else if(packed_out) gemm_bf(bf_input,l.out.bf16,y,m,l.out.n,l.out.k);
                 else if(m==1 && l.out.bf16) out_parts(l.out.bf16);
                 else

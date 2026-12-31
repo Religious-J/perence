@@ -94,6 +94,11 @@ Function : _ZN4hc804normILb1ELb0ELi0ELb0EEEv
 /*01f1*/ PREEXIT ;
 Function : _ZN4hc804normILb1ELb0ELi1ELb0EEEv
 /*01f2*/ PREEXIT ;
+Function : _ZN6hopper11verify_out4E
+/*0260*/ LDGSTS.E.BYPASS.128 ;
+/*0261*/ ACQBULK ;
+/*0262*/ LDGSTS.E.BYPASS.128 ;
+/*0263*/ HGMMA.64x8x16.F32.BF16 ;
 Function : _ZN4hc8010verify_up4E
 /*0280*/ PREEXIT ;
 /*0281*/ ACQBULK ;
@@ -114,6 +119,18 @@ Function : _ZN6hopper7experts7verify44downE
 /*02c2*/ LDGSTS.E.BYPASS.128 ;
 /*02c3*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;";
 const REPORT: &str = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads";
+
+#[test]
+fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {
+    for label in ["0260", "0261", "0262", "0263"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+}
 
 #[test]
 fn four_row_links_keep_bf16_products_and_programmatic_launch() {

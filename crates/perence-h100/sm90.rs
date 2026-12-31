@@ -49,6 +49,11 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         ("hc804normILb1ELb0ELi0E", "PREEXIT", &[][..]),
         ("hc804normILb1ELb0ELi1E", "PREEXIT", &[][..]),
         (
+            "hopper11verify_out4E",
+            "HGMMA.64x8x16.F32.BF16",
+            ["LDGSTS"].as_slice(),
+        ),
+        (
             "hc8010verify_up4E",
             "HMMA.16816.F32.BF16",
             ["PREEXIT", "ACQBULK"].as_slice(),
@@ -117,7 +122,10 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     let slices = [8, 16, 32, 48, 64]
         .into_iter()
         .map(|w| format!("hopper13slice_productILi{w}E"));
-    for symbol in slices.chain(std::iter::once("hopper7experts7verify44downE".to_owned())) {
+    for symbol in slices.chain([
+        "hopper7experts7verify44downE".to_owned(),
+        "hopper11verify_out4E".to_owned(),
+    ]) {
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(&symbol))
                 && f.split_once("ACQBULK").is_some_and(|(before, after)| {

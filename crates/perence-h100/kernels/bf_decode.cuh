@@ -145,6 +145,8 @@ __global__ void delta_pack_rows(const float *raw,const Raw *x,const BF *norm,BF 
 // The linked GDN grid signals only once QKV (including z) is complete.
 // Compute its independent sigmoid term before waiting for the recurrent output.
 __global__ void overlap_delta(const float *raw,const float *x,const BF *norm,BF *packed) {
+    // Only the output projection's read-only weights are independent.
+    cudaTriggerProgrammaticLaunchCompletion();
     int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x,offset=t*4;
     auto z=load4(x+row*12288+8192+offset),w=unpack4(norm+offset%128);
     z={logistic(z.x),logistic(z.y),logistic(z.z),logistic(z.w)};
