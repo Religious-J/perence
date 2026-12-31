@@ -67,6 +67,23 @@ pub struct Ngrams {
     pub offsets: [i64; 16],
 }
 
+// The FP8 table stays memory-mapped. A single 512-byte table holds all
+// possible BF16 results for the checkpoint's scalar dequantization factor.
+#[derive(Clone, Copy)]
+pub(crate) enum NgramTable<'a> {
+    Bf16(&'a [u16]),
+    #[cfg(any(feature = "native", test))]
+    Fp8(&'a [u8], &'a [u16; 256]),
+}
+
+#[cfg(any(feature = "native", test))]
+pub(crate) fn fp8_ngram_lut(scale: f32) -> [u16; 256] {
+    std::array::from_fn(|i| {
+        let x = qwen4_kernels::decode_fp8_e4m3(i as u8);
+        half::bf16::from_f32(x * scale).to_bits()
+    })
+}
+
 impl Ngrams {
     pub fn indices(&self, r: &Row, ids: &mut [usize; 16]) {
         let a = self.factors[0].wrapping_mul(i64::from(r.token))
@@ -78,9 +95,8 @@ impl Ngrams {
         }
     }
 
-    fn gather_block(&self, rows: &[Row], table: &[u16], dst: &mut [u16]) {
+    fn gather_block(&self, rows: &[Row], table: NgramTable<'_>, dst: &mut [u16]) {
         const TILE: usize = 16;
-        let table = table.as_chunks::<128>().0;
         let dst = dst.as_chunks_mut::<128>().0;
         let mut addresses = [[0usize; 16]; TILE];
         for (input, output) in rows.chunks(TILE).zip(dst.chunks_mut(TILE * 16)) {
@@ -88,9 +104,16 @@ impl Ngrams {
                 self.indices(r, addr);
             }
             for (out, &addr) in output.iter_mut().zip(addresses.as_flattened()) {
-                let src = &table[addr];
-                out[..64].copy_from_slice(&src[..64]);
-                out[64..].copy_from_slice(&src[64..]);
+                let start = addr * 128;
+                match table {
+                    NgramTable::Bf16(src) => out.copy_from_slice(&src[start..start + 128]),
+                    #[cfg(any(feature = "native", test))]
+                    NgramTable::Fp8(src, lut) => {
+                        for (elem, &code) in out.iter_mut().zip(&src[start..start + 128]) {
+                            *elem = lut[code as usize];
+                        }
+                    }
+                }
             }
         }
     }
@@ -99,6 +122,16 @@ impl Ngrams {
         &self,
         rows: &[Row],
         table: &[u16],
+        dst: &mut [u16],
+        cancelled: impl FnMut() -> bool,
+    ) -> bool {
+        self.gather_table(rows, NgramTable::Bf16(table), dst, cancelled)
+    }
+
+    pub(crate) fn gather_table(
+        &self,
+        rows: &[Row],
+        table: NgramTable<'_>,
         dst: &mut [u16],
         mut cancelled: impl FnMut() -> bool,
     ) -> bool {
@@ -284,5 +317,25 @@ impl Pool {
     }
     pub fn release(&mut self, slot: usize) -> Result<Vec<i32>> {
         self.rewind(slot, 0)
+    }
+}
+
+#[cfg(test)]
+mod fp8_table_tests {
+    use super::*;
+    #[test]
+    fn official_lookup_keeps_history_order_and_cancellation() {
+        let n = Ngrams { factors:[1,2,4], sizes:[2;16], offsets:[0;16] };
+        let src:Vec<u8> = [vec![0x38;128],vec![0xc0;128]].concat();
+        let lut = fp8_ngram_lut(0.5);
+        let rows:Vec<_> = (0..513).map(|i|Row::from_history(0,&[i % 2],0).unwrap()).collect();
+        let mut out=vec![0; rows.len()*WORDS];
+        let table = NgramTable::Fp8(&src, &lut);
+        assert!(!n.gather_table(&rows,table,&mut out,||true));
+        assert!(n.gather_table(&rows,table,&mut out,||false));
+        for (i,word) in out.chunks_exact(WORDS).enumerate() {
+            let expected=if i%2==0 {0x3f00} else {0xbf80};
+            assert!(word.iter().all(|v| *v==expected));
+        }
     }
 }

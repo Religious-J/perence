@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,12 +8,12 @@ use crate::{
     device::Device,
     http::serve_with_limits,
     serve::{Config, Worker},
-    weights::Format,
+    weights::{Format, hf},
 };
 use anyhow::{Context, Result, bail, ensure};
 use qwen4_server::{
     json_grammar::GrammarVocab,
-    qwen4_tokenizer::{QWEN4_WIDE_SHORTLIST_MAX_TOKENS, Qwen4Tokenizer},
+    qwen4_tokenizer::QWEN4_WIDE_SHORTLIST_MAX_TOKENS,
 };
 use tokio::{
     net::TcpListener,
@@ -28,15 +28,23 @@ pub fn start(format: Format) -> Result<()> {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let image=args.next().context("usage: SERVER IMAGE TOKENIZER_DIR [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--shortlist N] [--no-graphs] [--timings] [--resume-dir DIR --resume-key FILE]")?;
-    let dir = args.next().context("missing tokenizer directory")?;
+    let mut args = std::env::args().skip(1).peekable();
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--shortlist N] [--no-graphs] [--timings] [--resume-dir DIR --resume-key FILE]")?);
+    let directory = input.is_dir();
+    ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
+    let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
+        input.clone()
+    } else {
+        PathBuf::from(args.next().context("missing tokenizer directory")?)
+    };
+    let mut cache_dir = None;
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 8000u16;
     let mut chunk = 8192;
     let mut shortlist = QWEN4_WIDE_SHORTLIST_MAX_TOKENS;
     let mut graphs = true;
-    let mut cache = format.cache(None)?;
+    let official = directory || format.official(&input)?;
+    let mut cache = format.cache(official.then_some("bf16"))?;
     let mut dir_resume = None;
     let mut key_resume = None;
     let mut cfg = Config {
@@ -44,7 +52,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         slots: 64,
         prefixes: 12,
         capacity: LIMIT,
-        steps: None,
+        steps: official.then_some(0),
         active_chunk: None,
         timings: false,
     };
@@ -54,6 +62,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
                 .with_context(|| format!("missing value for {flag}"))
         };
         match flag.as_str() {
+            "--h8-cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
             "--kv-dtype" => cache = format.cache(Some(&value()?))?,
             "--host" => host = value()?.parse()?,
             "--port" => port = value()?.parse()?,
@@ -88,11 +97,18 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         "invalid slot, context, chunk or draft settings"
     );
     let draft = cfg.steps != Some(0);
+    ensure!(!official || !draft, "official FP8 image contains only the target, use --draft 0");
+    // Reject a missing tokenizer or an incompatible CLI before starting a large pack.
+    let loaded = directory.then(|| hf::tokenizer(&dir)).transpose()?;
+    let image = hf::resolve(&input, cache_dir)?;
     let resume = dir_resume
         .zip(key_resume)
         .map(|(dir, key)| (dir, key, image.clone()));
     let prepared = std::thread::spawn(move || -> Result<_> {
-        let tok = Arc::new(Qwen4Tokenizer::from_dir(dir)?);
+        let tok = Arc::new(match loaded {
+            Some(tok) => tok,
+            None => hf::tokenizer(&dir)?,
+        });
         let list = if draft && shortlist == QWEN4_WIDE_SHORTLIST_MAX_TOKENS {
             tok.build_qwen4_wide_shortlist()
         } else if draft && shortlist > 0 {
@@ -104,7 +120,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         let vault = resume
             .map(|(dir, key, path)| -> Result<_> {
                 let t = Instant::now();
-                let digest = format.open(Path::new(&path))?.digest();
+                let digest = format.open(&path)?.digest();
                 let mut v = crate::resume::Vault::open(&dir, &key, digest, cache, draft)?;
                 v.stage()?;
                 eprintln!("session_read_ms={:.3}", t.elapsed().as_secs_f64() * 1e3);
@@ -114,7 +130,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         Ok((tok, vocab, list, vault))
     });
     let mut dev = Device::open_for(
-        Path::new(&image),
+        &image,
         cfg.slots + cfg.prefixes,
         cfg.capacity,
         chunk,

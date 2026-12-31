@@ -44,16 +44,22 @@ __device__ __forceinline__ void shared_gate(int b,int t,const float *x,const BF 
     #pragma unroll
     for(int j=0;j<8;j++){
         a[j]=x[b*2048+t+j*256];
+        if(!q) a[j]=float(BF(a[j]));
         peak=fmaxf(peak,fabsf(a[j]));
         shared=fmaf(a[j],float(w[t+j*256]),shared);
     }
     shared=warp_sum(shared);
     if(t%32==0) sums[t/32]=shared;
-    float scale=q4::dense::peak_scale(q4::dense::block_peak(peak));
-    if(t==0) scales[b]=scale;
-    float inv=__frcp_rn(scale);
-    #pragma unroll
-    for(int j=0;j<8;j++) q[b*2048+t+j*256]=q4::dense::quant_byte(a[j],inv);
+    if(q) {
+        float scale=q4::dense::peak_scale(q4::dense::block_peak(peak));
+        if(t==0) scales[b]=scale;
+        float inv=__frcp_rn(scale);
+        #pragma unroll
+        for(int j=0;j<8;j++) q[b*2048+t+j*256]=q4::dense::quant_byte(a[j],inv);
+    } else {
+        // The legacy row quantizer provided this barrier for the gate sum.
+        __syncthreads();
+    }
     if(t>=32) return;
     float total=warp_sum(t<8?sums[t]:0.f);
     if(!t) raw[b]=total;
@@ -79,9 +85,7 @@ __global__ void route_eight(const float *__restrict__ logits,float *__restrict__
     if(b>m) {
         int i=(b-m-1)*256+t;
         float4 v=reinterpret_cast<const float4*>(x)[i];
-        float s=experts::group_scale128(v);
-        if(!(t%32)) groups[i/32]=s;
-        reinterpret_cast<int*>(grouped)[i]=pack4(v,__frcp_rn(s));
+        experts::pack_group(v,reinterpret_cast<int*>(grouped),groups,i,!q);
         return;
     }
     __shared__ int index[64],counts[256];
@@ -138,9 +142,7 @@ __global__ void route_input(const float *logits,float *scores,const float *x,con
     if(b<3*m) {
         int i=(b-m)*256+t;
         float4 v=reinterpret_cast<const float4*>(x)[i];
-        float s=experts::group_scale128(v);
-        if(!(t%32)) experts::routed_scales(ws)[i/32]=s;
-        reinterpret_cast<int*>(experts::routed_input(ws))[i]=pack4(v,__frcp_rn(s));
+        experts::pack_group(v,reinterpret_cast<int*>(experts::routed_input(ws)),experts::routed_scales(ws),i,!q);
         return;
     }
     int row=(b-3*m)*8+t/32;

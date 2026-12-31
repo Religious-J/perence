@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use zeroize::Zeroize;
 
-use crate::cache::{Ngrams, PAGE, Pool, Row, Update, WORDS};
+use crate::cache::{NgramTable, Ngrams, PAGE, Pool, Row, Update, WORDS, fp8_ngram_lut};
 use crate::policy::Ranked;
 use crate::rules::{Filter, Rules};
 use crate::weights::{Format, Image, Kind, PLE_TABLE};
@@ -251,6 +251,7 @@ pub struct Device {
     pub(crate) capacity: usize,
     table_offset: usize,
     ngrams: Ngrams,
+    ngram_lut: Option<[u16; 256]>,
     features: Features,
     pub picks: Vec<i32>,
     pub logits: Vec<f32>,
@@ -339,6 +340,15 @@ impl Device {
         let image = format.open(path)?;
         let table = image.tensor(PLE_TABLE)?;
         let table_offset = table.offset;
+        let ngram_lut = if table.kind == Kind::E4M3 {
+            ensure!(!drafting, "official FP8 image contains only the target, use --draft 0");
+            let bits = u16::from_le_bytes(image.bytes(crate::weights::PLE_SCALE)?.try_into()?);
+            let scale = half::bf16::from_bits(bits).to_f32();
+            ensure!(scale > 0.0 && scale <= f32::MAX / 448.0, "invalid PLE scale");
+            Some(fp8_ngram_lut(scale))
+        } else {
+            None
+        };
         let ngrams = Ngrams {
             factors: values(&image, "layer_multipliers")?,
             sizes: values(&image, "ngram_heads_vocab_sizes")?,
@@ -429,6 +439,7 @@ impl Device {
             capacity,
             table_offset,
             ngrams,
+            ngram_lut,
             features: Features::new(format, chunk),
             picks: vec![],
             logits: vec![],
@@ -806,10 +817,13 @@ impl Device {
             batch
         };
         ensure!(outputs <= 64.max(self.slots * 8), "too many logit rows");
-        let table: &[u16] = bytemuck::try_cast_slice(&self.image.data()[self.table_offset..])
-            .ok()
-            .context("unaligned lexical table")?;
-        if !self.ngrams.gather_rows(
+        let src = &self.image.data()[self.table_offset..];
+        let table = match &self.ngram_lut {
+            Some(lut) => NgramTable::Fp8(src, lut),
+            None => NgramTable::Bf16(bytemuck::try_cast_slice(src)
+                .ok().context("unaligned lexical table")?),
+        };
+        if !self.ngrams.gather_table(
             rows,
             table,
             &mut self.features.slice()[..rows.len() * WORDS],

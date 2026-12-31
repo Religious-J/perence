@@ -6,6 +6,9 @@
 #include "vision.cuh"
 #include "sampling.cuh"
 #include "delta.cuh"
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/shared_bf16.cuh"
+#endif
 
 constexpr int vocab=248320;
 __global__ void max_word(const float *scores,const int *ids,int n,float *values,int *tokens) {
@@ -123,6 +126,9 @@ struct Prefill {
 };
 
 struct Engine:Device {
+#ifdef PERENCE_HOPPER
+    hopper::SharedSchedule shared_schedule;
+#endif
     PageMemory arena;
     IndexMemory index;
     StateMemory states;
@@ -206,6 +212,7 @@ struct Engine:Device {
         embedding=bf(prefix+"embed_tokens.weight",size_t(vocab)*2048);
         final_mix=hyper(prefix+"hyper_connection_mixer.",false);
         head=matrix("lm_head.weight",vocab,2048);
+        if(head.bf16 && use_draft) throw std::runtime_error("BF16 head requires --draft 0");
         prefix+="layers.1.ple.";
         key=bf(prefix+"key_proj.weight",8192*2048);
         value=bf(prefix+"value_proj.weight",2048*2048);
@@ -249,6 +256,10 @@ struct Engine:Device {
         ssm=states.init(slots);
         conv=alloc<float>(size_t(slots)*30*conv_words);
         history=alloc<float>(size_t(slots)*ple_words);
+#ifdef PERENCE_HOPPER
+        const char *schedule=std::getenv("PERENCE_MOE_SCHEDULE");
+        shared_schedule.configure(schedule ? schedule : (head.bf16 ? "down" : "serial"));
+#endif
         scratch.init(temp_bytes(chunk));
         arrange(1);
         hidden=alloc<float>(slots*2048);
@@ -328,12 +339,14 @@ struct Engine:Device {
                 l.decay,l.dt,memory,mid+n*4096,workspace);
         }
 #ifdef PERENCE_HOPPER
-        hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
-        check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
-#else
+        if(!l.out.bf16) {
+            hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
+            check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
+            return;
+        }
+#endif
         delta_norm<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,gated);
         linear(gated,l.out,y,m);
-#endif
     }
 
     void attention(const Layer &l,int j,int m,int len,int tail,int stride,Group pack) {
@@ -372,15 +385,38 @@ struct Engine:Device {
     }
 
     void moe(const Layer &l,int m,q4::experts::Reduction *pending) {
-        a100_project(*this,x,l.router,low,m,256);
+        auto *row_q=xq;
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
-        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,xq,xs,
-                                                hopper::experts::layout(workspace,m),l.gu.block128);
+        auto ws=hopper::experts::layout(workspace,m,l.gu.block128);
+        if(l.shared_gu.bf16) {
+            // The final m rows of terms are reserved for shared Down. Routed
+            // activation packing, sorting and Down never overlap this range.
+            auto *out=ws.terms+size_t(m)*8*2048;
+            if(m<=32) {
+                hopper::schedule_decode(shared_schedule,stream,dispatch,x,l.router,
+                    l.shared_gu.bf16,l.shared_down.bf16,low,bf_input,out,m);
+            } else {
+                // mix supplied packed BF16 input at offset m*256. Consume it
+                // before reusing the same allocation for the SwiGLU output.
+                a100_project(*this,x,l.router,low,m,256);
+                gemm_bf(bf_input+256*m,l.shared_gu.bf16,buf,m,1024,2048);
+                hopper::shared_prefill<<<m*2,256,0,stream>>>(buf,low,bf_input);
+                gemm_bf(bf_input,l.shared_down.bf16,out,m,2048,512);
+            }
+            dispatch.bf16_shared=true;
+            row_q=nullptr;
+        } else {
+            a100_project(*this,x,l.router,low,m,256);
+        }
+        dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
+                                                ws,l.gu.block128);
         if(l.gu.block128) dispatch.block_input=x;
         if(!dispatch.prepared)
+#else
+        a100_project(*this,x,l.router,low,m,256);
 #endif
-        router<<<a100_route_grid(m),256,0,stream>>>(low,ids,routing,x,l.shared,ab,xq,xs);
+        router<<<a100_route_grid(m),256,0,stream>>>(low,ids,routing,x,l.shared,ab,row_q,xs);
         check(q4::run_experts(stream,xq,xs,dispatch,routing,l.gu.w,l.gu.scale,l.down.w,l.down.scale,
             y,m,workspace,l.shared_gu.w,l.shared_gu.scale,l.shared_down.w,l.shared_down.scale,ab,pending));
     }
@@ -403,7 +439,14 @@ struct Engine:Device {
             auto side=sparse?l.index+(640-width)*2048:l.ab;
             auto output=sparse?ix:ab;
             bool tap=(verify || feed) && i>=20 && i<=36 && i%4==0;
-            if(hc80::combined_projection(m,width)) {
+            if(l.qkv.bf16) {
+                // The side projection consumes mix's BF16 scratch. Run it first.
+                a100_project(*this,x,side,output,m,width);
+#ifdef PERENCE_HOPPER
+                round_bf16<<<(m*width+255)/256,256,0,stream>>>(output,m*width);
+#endif
+                linear(x,l.qkv,buf,m);
+            } else if(hc80::combined_projection(m,width)) {
                 hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,
                     tap?taps+2048*(i/4-5):nullptr,m,width);
                 check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));

@@ -39,6 +39,7 @@ struct Matrix {
     const float *scale;
     int n,k;
     bool block128=false;
+    const BF *bf16=nullptr;
 };
 
 struct HC {
@@ -52,6 +53,15 @@ struct Layer {
     const BF *qn,*kn,*index,*iqn,*ikn;
     const BF *router,*shared;
 };
+
+#ifdef PERENCE_HOPPER
+// The engine's residual and scratch buffers have float storage. Round the
+// results of BF16 projections at the same boundary as a BF16 linear layer.
+__global__ void round_bf16(float *data,int elements) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<elements) data[i]=float(BF(data[i]));
+}
+#endif
 
 struct Device {
     cudaStream_t stream{};
@@ -209,6 +219,12 @@ struct Device {
     }
 
     Matrix matrix(const std::string &name,int n,int k) const {
+#ifdef PERENCE_HOPPER
+        if(tensors.at(name).kind==1) {
+            auto data=get(name,1,2ull*n*k,k);
+            return {nullptr,nullptr,n,k,false,reinterpret_cast<const BF*>(data)};
+        }
+#endif
         return {reinterpret_cast<const int8_t*>(get(name,q4::weight_kind,size_t(n)*k,k)),
                 reinterpret_cast<const float*>(get(name+".scale",2,4ull*n)),n,k};
     }
@@ -226,7 +242,9 @@ struct Device {
     }
 
     Matrix append(Matrix a,Matrix b) const {
-        if(a.k!=b.k || b.w!=a.w+size_t(a.k)*a.n || b.scale!=a.scale+a.n)
+        size_t words=size_t(a.k)*a.n;
+        if(a.k!=b.k || bool(a.bf16)!=bool(b.bf16) ||
+           (a.bf16 ? b.bf16!=a.bf16+words : (b.w!=a.w+words || b.scale!=a.scale+a.n)))
             throw std::runtime_error("noncontiguous projections");
         a.n+=b.n;
         return a;
@@ -287,6 +305,13 @@ struct Device {
     }
 
     void linear(const float *x,const Matrix &w,float *y,int m) {
+#ifdef PERENCE_HOPPER
+        if(w.bf16) {
+            gemm(x,w.bf16,y,m,w.n,w.k);
+            round_bf16<<<(m*w.n+255)/256,256,0,stream>>>(y,m*w.n);
+            return;
+        }
+#endif
         check(q4::quantize(stream,x,xq,xs,m,w.k));
         check(q4::linear_q(stream,xq,xs,w.w,w.scale,y,m,w.n,w.k));
     }
