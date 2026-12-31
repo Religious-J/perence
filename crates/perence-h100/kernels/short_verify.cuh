@@ -1,0 +1,148 @@
+#pragma once
+// Hopper, BF16 KV, dense short window. Keep the same four interleaved
+// 16-token streams and the same FP32 accumulation order as grouped<true>.
+namespace sparse80 {
+// Graphs are reused across input lengths, so the window decision is part of
+// the key. Existing target shape ids use less than 63 bits.
+inline constexpr bool verify_window(int batch,int len,int tail,int pos) {
+    return batch==1 && len>=1 && len<=4 && tail==0 && pos>128 && pos<=2051;
+}
+inline constexpr uint64_t window_key(uint64_t shape,bool window) {
+    return (shape<<1)|uint64_t(window);
+}
+constexpr int score_tiles=129; // 512 complete groups of four, plus up to three tokens.
+__global__ void verify_qk(const Row *rows,const int *pages,const float *query,const BF *cache,
+                          float4 *tiles,float2 *peak) {
+    int b=blockIdx.x/2,h=blockIdx.x%2,i=blockIdx.y*16;
+    Row r=rows[b];
+    int n=r.pos+1;
+    if(i>=n)return;
+    __shared__ __align__(128) BF key[4096];
+    stage16<true>(key,cache+256*h,physical(pages,r.slot,i),n-i);
+    int lane=threadIdx.x,g=lane/4,x=lane%4;
+    auto *q=query+b*4096+(h*8+g)*256+2*x;
+    uint4 data[16];
+    #pragma unroll
+    for(int j=0;j<16;++j) {
+        uint2 a=parts(q+j*16),v=parts(q+j*16+8);
+        data[j]={a.x,v.x,a.y,v.y};
+    }
+    __pipeline_wait_prior(0);
+    __syncwarp();
+    float4 score{};
+    #pragma unroll
+    for(int j=0;j<16;++j){
+        auto k=load16<false>(key,j);
+        mma(score,k,data[j].x,data[j].y);
+        mma(score,k,data[j].z,data[j].w);
+    }
+    score=scaled(score,.0625f);
+    if(i+g>=n)score.x=score.y=-CUDART_INF_F;
+    if(i+g+8>=n)score.z=score.w=-CUDART_INF_F;
+    int id=blockIdx.x*score_tiles+blockIdx.y;
+    tiles[32*id+lane]=score;
+    float u=fmaxf(score.x,score.z),v=fmaxf(score.y,score.w);
+    #pragma unroll
+    for(int d=16;d>=4;d/=2) {
+        u=fmaxf(u,__shfl_xor_sync(0xffffffff,u,d));
+        v=fmaxf(v,__shfl_xor_sync(0xffffffff,v,d));
+    }
+    if(!g)peak[id*4+x]={u,v};
+}
+
+template<int Cols>
+__device__ __forceinline__ void verify_v_stage(BF *to,const BF *v,const int *pages,int slot,
+                                             int i,int n,int begin) {
+    if(i<n) {
+        int lane=threadIdx.x,row=lane/2,c=lane%2;
+        int offset=physical(pages,slot,i)+(row<n-i?row:0);
+        #pragma unroll
+        for(int j=0;j<Cols;j++) {
+            int col=2*(begin+j)+c;
+            auto dst=to+j*256+row*16+(c^((row/4)&1))*8;
+            __pipeline_memcpy_async(dst,v+size_t(offset)*1024+col*8,16);
+        }
+    }
+    __pipeline_commit();
+}
+__device__ __forceinline__ uint4 verify_v_read(const BF *tile) {
+    int lane=threadIdx.x,row=lane%8+(lane/16)*8,c=(lane/8)&1;
+    auto p=tile+row*16+(c^((row/4)&1))*8;
+    uint4 v;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
+                 :"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"r"(unsigned(__cvta_generic_to_shared(p))));
+    return v;
+}
+__global__ void verify_pv(const Row *rows,const int *pages,const BF *cache,const float4 *tiles,
+                          const float2 *peak,float *output,float2 *stats) {
+    constexpr int Cols=1,Depth=4;
+    int b=blockIdx.x/2,h=blockIdx.x%2,start=blockIdx.y*16,begin=blockIdx.z*Cols;
+    Row r=rows[b];
+    int n=r.pos+1;
+    if(start>=n)return;
+    int lane=threadIdx.x,g=lane/4,x=lane%4,head=h*8+x*2;
+    auto v=cache+512+h*256;
+    __shared__ __align__(128) BF slot[Depth][Cols*256];
+    #pragma unroll
+    for(int j=0;j<Depth;j++)verify_v_stage<Cols>(slot[j],v,pages,r.slot,start+64*j,n,begin);
+    float z0=0,z1=0,p0=-CUDART_INF_F,p1=-CUDART_INF_F;
+    float4 out[Cols]={};
+    int ring=0;
+    int base=blockIdx.x*score_tiles+start/16;
+    // Fetch scores for the following tile before consuming this one.
+    auto next=tiles[base*32+lane];
+    auto hi=peak[base*4+x];
+    #pragma unroll 2
+    for(int i=start;i<n;i+=64) {
+        int id=blockIdx.x*score_tiles+i/16;
+        auto score=next;auto best=hi;
+        if(i+64<n){next=tiles[(id+4)*32+lane];hi=peak[(id+4)*4+x];}
+        float m0=fmaxf(p0,best.x),m1=fmaxf(p1,best.y);
+        float f0=__expf(p0-m0),f1=__expf(p1-m1);
+        float a=__expf(score.x-m0),b0=__expf(score.y-m1);
+        float c=__expf(score.z-m0),d=__expf(score.w-m1);
+        z0=fmaf(z0,f0,a+c);z1=fmaf(z1,f1,b0+d);
+        p0=m0;p1=m1;
+        uint2 a0=packed(a,b0),a1=packed(c,d);
+        uint4 weights={transpose8(a0.x),transpose8(a1.x),transpose8(a0.y),transpose8(a1.y)};
+        __pipeline_wait_prior(Depth-1);__syncwarp();
+        #pragma unroll
+        for(int j=0;j<Cols;j++) {
+            auto values=verify_v_read(slot[ring]+j*256);
+            auto &o=out[j];
+            o.x*=f0;o.y*=f1;o.z*=f0;o.w*=f1;
+            mma(o,values,weights.x,weights.y);
+            mma(o,values,weights.z,weights.w);
+        }
+        __syncwarp();
+        verify_v_stage<Cols>(slot[ring],v,pages,r.slot,i+64*Depth,n,begin);
+        ring=(ring+1)%Depth;
+    }
+    int first=(b*16+head)*4+blockIdx.y,second=first+4;
+    if(!begin) {
+        #pragma unroll
+        for(int d=16;d>=4;d/=2) {
+            z0+=__shfl_xor_sync(0xffffffff,z0,d);
+            z1+=__shfl_xor_sync(0xffffffff,z1,d);
+        }
+        if(!g) {stats[first]={p0,z0};stats[second]={p1,z1};}
+    }
+    #pragma unroll
+    for(int j=0;j<Cols;j++) {
+        int k=16*(begin+j)+g;
+        auto o=out[j];
+        output[first*256+k]=o.x;output[second*256+k]=o.y;
+        output[first*256+k+8]=o.z;output[second*256+k+8]=o.w;
+    }
+}
+inline cudaError_t short_verify(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
+                         const float *query,const BF *cache,BF *out,int m,float *scratch) {
+    auto *stats=reinterpret_cast<float2*>(scratch+m*16*4*256);
+    auto *tiles=reinterpret_cast<float4*>(stats+m*16*4);
+    auto *peak=reinterpret_cast<float2*>(tiles+m*2*score_tiles*32);
+    verify_qk<<<dim3(m*2,score_tiles),32,0,s>>>(rows,pages,query,cache,tiles,peak);
+    verify_pv<<<dim3(m*2,4,16),32,0,s>>>(rows,pages,cache,tiles,peak,scratch,stats);
+    merge<<<m*16,256,0,s>>>(rows,qkv,scratch,stats,out,4);
+    return cudaGetLastError();
+}
+}

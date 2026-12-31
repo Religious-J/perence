@@ -225,3 +225,60 @@ __global__ void shared_prefill(const float *gu,float *low,BF *mid) {
 }
 
 }
+
+namespace hopper {
+// Gate and Up read identical packed activations. Use the preceding mix's
+// BF16 tile and reduce both 16-way partials in the same order as shared_decode.
+__global__ __launch_bounds__(512,2) void shared_verify(const BF *input,const BF *router,const BF *gu,
+                                                        float *low,BF *mid,int m) {
+    constexpr int Early=2;
+    int t=threadIdx.x,lane=t%32,warp=t/32,row=lane/4;
+    bool route=blockIdx.x<32;
+    int col=(route?blockIdx.x:blockIdx.x-32)*8;
+    int k=warp*32+(lane%4)*8;
+    auto *w=(route?router:gu)+(col+row)*2048+k;
+    uint4 gate[4],up[4];
+    #pragma unroll
+    for(int i=0;i<Early;i++) {
+        gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
+        if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
+    }
+    cudaGridDependencySynchronize();
+    float4 g{},u{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto v=hc80::fetch16(input+min(row,m-1)*2048+k+i*512);
+        if(i>=Early) {
+            gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
+            if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
+        }
+        hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
+        hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
+        if(!route) {
+            hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
+            hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+        }
+    }
+    __shared__ float4 sums[16][16];
+    if(row<m) sums[warp][lane]={g.x,g.y,u.x,u.y};
+    __syncthreads();
+    if(t>=4*m) return;
+    #pragma unroll
+    for(int i=1;i<16;i++) {
+        float4 v=sums[i][t];
+        g.x+=v.x; g.y+=v.y;
+        u.x+=v.z; u.y+=v.w;
+    }
+    col+=2*(lane%4);
+    if(route) {
+        *reinterpret_cast<float2*>(low+row*256+col)={float(BF(g.x)),float(BF(g.y))};
+    } else {
+        mid[row*512+col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
+        mid[row*512+col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+    }
+}
+inline cudaError_t project_verify(cudaStream_t s,const BF *input,const BF *router,const BF *gu,
+                                   float *low,BF *mid,int m) {
+    return dependent(s,96,512,0,shared_verify,input,router,gu,low,mid,m);
+}
+}
