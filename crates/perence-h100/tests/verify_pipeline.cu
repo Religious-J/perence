@@ -97,17 +97,17 @@ template<class F> static cudaGraphExec_t capture(cudaStream_t s,F f){
 }
 // Verify dispatch independently of numerical results, including final HC
 // (no injection) and incomplete speculative windows.
-static void check_links(cudaStream_t s,const Weights &w,State z,int m,bool inject) {
+static void check_links(cudaStream_t s,const Weights &w,State z,int m,bool inject,bool route) {
     cudaGraph_t g;
     check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
     hc80::verify_links(s,w.down,w.up,inject?w.inject:nullptr,z.aux,z.qkv,
-                       inject?z.inj:nullptr,z.raw,m,z.packed,nullptr);
+                       inject?z.inj:nullptr,z.raw,m,z.packed,nullptr,route?z.ready:nullptr);
     check(cudaStreamEndCapture(s,&g));
     size_t count=0;
     check(cudaGraphGetNodes(g,nullptr,&count));
     std::vector<cudaGraphNode_t> nodes(count);
     check(cudaGraphGetNodes(g,nodes.data(),&count));
-    int down=0,up=0;
+    int down=0,up=0,fused=0;
     for(auto node:nodes) {
         cudaGraphNodeType type;
         check(cudaGraphNodeGetType(node,&type));
@@ -117,13 +117,15 @@ static void check_links(cudaStream_t s,const Weights &w,State z,int m,bool injec
         if(p.gridDim.y==16 && p.gridDim.z==1 && p.gridDim.x==unsigned(inject?33:32)
            && p.blockDim.x==128) ++down;
         if(p.gridDim.y!=1 || p.gridDim.z!=1) continue;
+        if(p.gridDim.x==130 && p.blockDim.x==512) ++fused;
         if(p.gridDim.x==128 && p.blockDim.x==256) ++up;
     }
     check(cudaGraphDestroy(g));
     int expected=m==4 && inject;
-    if(down!=1 || up!=expected) {
-        std::fprintf(stderr,"HC m=%d inject=%d expect_up4=%d down=%d up4=%d\n",
-                     m,int(inject),expected,down,up);
+    int pair=expected && route;
+    if(down!=1-pair || fused!=pair || up!=expected || count!=size_t(3-pair)) {
+        std::fprintf(stderr,"HC m=%d inject=%d route=%d down=%d merged=%d up4=%d\n",
+                     m,int(inject),int(route),down,fused,up);
         std::exit(6);
     }
 }
@@ -136,7 +138,35 @@ int main() {
     auto *in=d.alloc<float>(4*8192);
     Weights w(d,71);
     check(cudaStreamSynchronize(s));
-    for(int m:{2,3,4}) for(bool inject:{false,true}) check_links(s,w,got,m,inject);
+    for(int m:{2,3,4}) for(bool inject:{false,true}) for(bool route:{false,true})
+        check_links(s,w,got,m,inject,route);
+    // A fused down projection keeps the low channels in the dead QKV
+    // scratch until Up consumes them. Check that buffer before reuse.
+    {
+        auto run=[&]{
+            for(auto z:{ref,got})
+                hc80::norm<false><<<dim3(4,4),512,0,s>>>(in,w.norm,z.aux,z.packed,nullptr,nullptr);
+            hc80::apply<false>(s,w.down,w.up,w.inject,ref.aux,ref.qkv,ref.inj,ref.raw,4,ref.packed);
+            hc80::verify_links(s,w.down,w.up,w.inject,got.aux,got.qkv,got.inj,got.raw,4,
+                               got.packed,nullptr,got.ready);
+        };
+        auto graph=capture(s,run);
+        for(int seed=0;seed<8;seed++) {
+            inputs<<<128,256,0,s>>>(in,4*8192,11+seed*317);
+            check(cudaMemsetAsync(got.qkv,0,(12288*4+64)*sizeof(float),s));
+            if(!seed)run();
+            else check(cudaGraphLaunch(graph,s));
+            check(cudaStreamSynchronize(s));
+            same("low",ref.packed,reinterpret_cast<BF*>(got.qkv),4*256);
+            same("gates",ref.inj,got.inj,16);
+            same("FP32 mix",ref.raw,got.raw,4*2048);
+            same("BF16 mix",ref.packed+1024,got.packed+1024,4*2048);
+            std::vector<float> tail(12288*4+64-512);
+            check(cudaMemcpy(tail.data(),got.qkv+512,tail.size()*sizeof(float),cudaMemcpyDeviceToHost));
+            for(float v:tail) if(v!=0.f) std::exit(7);
+        }
+        check(cudaGraphExecDestroy(graph));
+    }
     for(int m:{4,2,3}) for(int width:{0,64,128,640}) {
         for(bool save:{false,true}) {
             ref.reset(0);got.reset(0);
@@ -154,7 +184,11 @@ int main() {
                 int ready;
                 check(cudaMemcpy(&ready,got.ready,sizeof(int),cudaMemcpyDeviceToHost));
                 if(ready) return 2;
-                same("QKV or router",ref.qkv,got.qkv,12288*4+64);
+                // Beyond the live result the two layouts may leave different
+                // HC intermediates. Both allocations end in the same guard.
+                int live=width?(width==64?12288:9216):256;
+                same("QKV or router",ref.qkv,got.qkv,live*m);
+                same("guard",ref.qkv+12288*4,got.qkv+12288*4,64);
                 same("side",ref.side,got.side,640*4+64);
                 same("inj",ref.inj,got.inj,4*m);
                 same("HC FP32",ref.raw,got.raw,2048*m);

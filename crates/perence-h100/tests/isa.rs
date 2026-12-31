@@ -126,6 +126,12 @@ Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1EEEv
 /*0272*/ ACQBULK ;
 /*0273*/ LDG.E.128.STRONG.SM R8 ;
 /*0274*/ LDG.E.128.STRONG.SM R12 ;
+Function : _ZN4hc8012verify_pair4E
+/*0290*/ LDG.E.EF.128 ;
+/*0291*/ ACQBULK ;
+/*0292*/ PREEXIT ;
+/*0293*/ LDG.E.128.STRONG.SM ;
+/*0294*/ HMMA.16816.F32.BF16 ;
 Function : _ZN4hc8010verify_up4E
 /*0280*/ PREEXIT ;
 /*0281*/ ACQBULK ;
@@ -212,6 +218,21 @@ fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {
             .join("\n");
         assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
     }
+}
+
+#[test]
+fn paired_hc_down_prefetches_weights_then_waits_for_activations() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in ["0290", "0291", "0292", "0293", "0294"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    let early = CODE.replace("ACQBULK ;\n/*0292*/ PREEXIT", "PREEXIT ;\n/*0292*/ ACQBULK");
+    assert!(sm90::verify(&early, REPORT).is_err());
 }
 
 #[test]

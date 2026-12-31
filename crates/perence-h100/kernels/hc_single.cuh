@@ -140,6 +140,50 @@ __global__ void verify_join(const float *partial,BF *low,float *inj) {
     finish_row(partial,low,inj);
 }
 
+// One CTA produces two complete low channels for all four rows. Its 16
+// warps handle the original K=512 sections. In an m16n8 MMA, split the
+// rows into 4 tokens x 4 stripes and the columns into 2 weights x 4
+// stripes. Only matching stripes contribute to each dot product.
+__global__ __launch_bounds__(512)
+void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
+    int t=threadIdx.x,lane=t%32,warp=t/32,group=lane/4;
+    int col=blockIdx.x*2,k=warp*512+lane%4*8;
+    int row=group/2,stripe=group%2;
+    auto weights=col<256?w+(col+group%2)*8192:inject+(col-256+group%2)*8192;
+    uint4 v[4];
+    #pragma unroll
+    for(int i=0;i<4;i++)
+        v[i]=__ldcs(reinterpret_cast<const uint4*>(weights+k+group/2*32+i*128));
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto p=x+row*8192+k+stripe*32+i*128;
+        auto a=fetch16(p),b=fetch16(p+64);
+        mma(d,{a.x,b.x,a.y,b.y},v[i].x,v[i].y);
+        mma(d,{a.z,b.z,a.w,b.w},v[i].z,v[i].w);
+    }
+    // Gather the diagonal without reassociating either FP32 reduction.
+    auto take=[](float f,int src){return __shfl_sync(0xffffffff,f,src);};
+    int base=row*8;
+    float p=take(d.x,base)+take(d.x,base+5);
+    float q=take(d.y,base)+take(d.y,base+5);
+    p+=take(d.z,base+2);q+=take(d.w,base+2);
+    p+=take(d.z,base+7);q+=take(d.w,base+7);
+    __shared__ float2 part[16][4];
+    if(!(lane%8)) part[warp][row]={p,q};
+    __syncthreads();
+    if(t<8) {
+        float sum=0.f;
+        #pragma unroll
+        for(int i=0;i<16;i++) sum+=reinterpret_cast<float*>(part[i])[t];
+        int c=col+t%2;
+        if(c<256) low[t/2*256+c]=gate(sum);
+        else inj[t/2*4+c-256]=sum;
+    }
+}
+
 // One warp owns two neighboring channels across all four residual strands.
 // Pack the two independent K stripes into opposite quadrants of m16n8.
 // A diagonal pair then reproduces the original two FP32 partial sums.
@@ -200,6 +244,16 @@ void verify_up4(const float *normalized,const BF *low,const BF *w,
 
 inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inject,
                          float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap,int *ready=nullptr) {
+    // The paired kernel reads the full packed input until the last CTA.
+    // Store its 1024 BF16 results in the dead projection scratch instead.
+    if(m==4 && inject && ready) {
+        auto *low=reinterpret_cast<BF*>(buf);
+        auto st=hopper::dependent(s,130,512,0,verify_pair4,scratch,down_w,inject,low,inj);
+        if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+        st=hopper::dependent(s,128,256,0,verify_up4,aux,low,up_w,out,scratch+1024,tap,ready);
+        if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+        return;
+    }
     auto grid=dim3(inject?33:32,16);
     auto st=hopper::dependent(s,grid,128,0,verify_down,scratch,down_w,inject,buf,m);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));

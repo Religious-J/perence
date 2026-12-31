@@ -68,6 +68,11 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             ["UTMALDG.3D", "SYNCS.PHASECHK"].as_slice(),
         ),
         (
+            "hc8012verify_pair4E",
+            "HMMA.16816.F32.BF16",
+            ["PREEXIT", "ACQBULK"].as_slice(),
+        ),
+        (
             "hc8010verify_up4E",
             "HMMA.16816.F32.BF16",
             ["PREEXIT", "ACQBULK"].as_slice(),
@@ -134,6 +139,19 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
                 "expected wait before issuing next projection in {symbol}"
             ));
         }
+    }
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|n| n.contains("hc8012verify_pair4E"))
+            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                before.contains("LDG.E.EF.128")
+                    && !before.contains("PREEXIT")
+                    && after.contains("PREEXIT")
+                    && after.contains("LDG.E.128.STRONG.SM")
+            })
+    }) {
+        return Err("expected separate HC pair weight and input loads".into());
     }
     // The linked four-row GDN kernel consumes both QKV projections.
     // The pack can read z while waiting for the recurrent result.
