@@ -172,7 +172,7 @@ fn random_ple_advice_preserves_unaligned_cross_page_rows() {
     file.set_len((page * 3) as u64).unwrap();
     file.write_all_at(&[7; 128], (page - 9) as u64).unwrap();
     let map = unsafe { MmapOptions::new().offset((page - 9) as u64).len(page).map(&file).unwrap() };
-    assert!(cold_ple(std::slice::from_ref(&map)));
+    assert_eq!(ple_state(std::slice::from_ref(&map)), PleState::Cold);
     assert!(random_ple(std::slice::from_ref(&map)));
     hint_ple(&map, 0);
     hint_ple(&map, page - 128);
@@ -190,20 +190,52 @@ pub(crate) fn random_ple(maps: &[memmap2::Mmap]) -> bool {
     ok
 }
 
-pub(crate) fn cold_ple(maps: &[memmap2::Mmap]) -> bool {
-    // Use a sample of interior pages as a performance hint only. Do not fault
-    // the table into RAM. The data is always read through the same mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PleState {
+    Cold,
+    Partial,
+    Warm,
+}
+
+impl PleState {
+    pub(crate) fn premap(
+        self,
+        mode: &str,
+        resident_flag: Option<&str>,
+        verify_flag: Option<&str>,
+        sms: i32,
+    ) -> bool {
+        self != Self::Cold
+            && !matches!(mode, "0" | "random")
+            && resident_flag.is_none_or(|s| s == "1")
+            && verify_flag != Some("0")
+            && sms == 78
+    }
+}
+
+pub(crate) fn ple_state(maps: &[memmap2::Mmap]) -> PleState {
+    // Sample interior pages without faulting them in. The all-cold case
+    // keeps just-in-time page hints and skips the full residency scan.
     let Ok(page) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) else {
-        return true;
+        return PleState::Cold;
     };
     if !page.is_power_of_two() {
-        return true;
+        return PleState::Cold;
     }
-    maps.iter().any(|map| {
-        let middle = &map[map.len()/2..];
+    let (mut hit, mut miss) = (false, false);
+    for map in maps {
+        let middle = &map[map.len() / 2..];
         let skip = middle.as_ptr().align_offset(page);
-        !middle.get(skip..).and_then(|s| s.get(..page)).is_some_and(resident)
-    })
+        if middle.get(skip..).and_then(|s| s.get(..page)).is_some_and(resident) {
+            hit = true;
+        } else {
+            miss = true;
+        }
+        if hit && miss {
+            return PleState::Partial;
+        }
+    }
+    if hit { PleState::Warm } else { PleState::Cold }
 }
 
 pub(crate) fn hint_ple(map: &memmap2::Mmap, pos: usize) {
@@ -244,6 +276,82 @@ impl PleHints {
             seen: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             started: Instant::now(),
         }
+    }
+
+    // First use of a cached file page can still fault in every new process.
+    // Inspect small windows, including partial pages at both ends of the map.
+    // mincore is only a snapshot. As with any mmap, pages may be reclaimed.
+    fn map_present(&self, segment: usize, data: &[u8], stop: &AtomicBool) -> usize {
+        if data.is_empty() {
+            return 0;
+        }
+        let page = 1usize << self.shift;
+        let head = data.as_ptr() as usize % page;
+        let base = data.as_ptr().wrapping_sub(head);
+        let bytes = head + data.len();
+        let pages = bytes.div_ceil(page);
+        let first = self.bases[segment] >> self.shift;
+        let mut flags = [0u8; 1024];
+        let mut touched = 0;
+        for start in (0..pages).step_by(flags.len()) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let n = (pages - start).min(flags.len());
+            let len = (bytes - start * page).min(n * page);
+            let ptr = base.wrapping_add(start * page).cast_mut().cast();
+            // SAFETY: the live mapping covers the page-aligned query, and
+            // flags has one output byte for each of the n pages in the range.
+            if unsafe { libc::mincore(ptr, len, flags.as_mut_ptr()) } != 0 {
+                continue;
+            }
+            for (j, &flag) in flags[..n].iter().enumerate() {
+                if flag & 1 != 0 {
+                    let index = start + j;
+                    std::hint::black_box(data[(index * page).saturating_sub(head)]);
+                    self.mark(first + index);
+                    touched += 1;
+                }
+            }
+        }
+        touched
+    }
+
+    fn can_overlap(cpus: usize) -> bool {
+        // Reserve the same CPU budget as overlap_many for the native loader.
+        cpus > 14
+    }
+
+    // Only use on owned files. Linux can hide residency information for
+    // other files. One background reader avoids contending with the uploader.
+    pub(crate) fn overlap_present<T>(
+        &mut self,
+        maps: &[memmap2::Mmap],
+        upload: impl FnOnce() -> T,
+    ) -> (T, usize) {
+        let stop = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            let reader = || {
+                let mut touched = 0;
+                for (i, map) in maps.iter().enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    touched += self.map_present(i, map, &stop);
+                }
+                touched
+            };
+            let worker = if thread::available_parallelism().is_ok_and(|n| Self::can_overlap(n.get())) {
+                thread::Builder::new().spawn_scoped(scope, reader).ok()
+            } else {
+                None
+            };
+            let result = upload();
+            stop.store(true, Ordering::Relaxed);
+            (result, worker.map_or(0, |w| w.join().expect("PLE mapping worker panicked")))
+        });
+        self.started = Instant::now();
+        result
     }
 
     pub(crate) fn refresh(&mut self, now: Instant) {
@@ -314,5 +422,81 @@ mod hint_tests {
                 .collect();
             assert_eq!(handles.into_iter().map(|h| h.join().unwrap()).sum::<usize>(), 129);
         });
+    }
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::PleHints;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn preparation_leaves_the_upload_lanes_free() {
+        for (cpus, expected) in [(0, false), (14, false), (15, true), (23, true)] {
+            assert_eq!(super::PleHints::can_overlap(cpus), expected);
+        }
+    }
+
+    #[test]
+    fn mapping_respects_cold_start_policy_and_rollback() {
+        use super::{PleState, ple_state};
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let a = memmap2::MmapMut::map_anon(3 * page).unwrap().make_read_only().unwrap();
+        let mut b = memmap2::MmapMut::map_anon(3 * page).unwrap();
+        b[page * 2] = 31;
+        let b = b.make_read_only().unwrap();
+        assert_eq!(ple_state(std::slice::from_ref(&a)), PleState::Cold);
+        assert_eq!(ple_state(std::slice::from_ref(&b)), PleState::Warm);
+        assert_eq!(ple_state(&[a, b]), PleState::Partial);
+        for s in [PleState::Cold, PleState::Partial, PleState::Warm] {
+            assert_eq!(s.premap("", None, None, 78), s != PleState::Cold);
+            assert_eq!(s.premap("1", Some("1"), Some("1"), 78), s != PleState::Cold);
+            assert!(!s.premap("0", None, None, 78));
+            assert!(!s.premap("random", Some("1"), None, 78));
+            assert!(!s.premap("", Some("0"), None, 78));
+            assert!(!s.premap("", None, Some("0"), 78));
+            assert!(!s.premap("", Some("1"), None, 132));
+        }
+    }
+
+    #[test]
+    fn upload_once_error_preserved_and_hint_window_starts_after_upload() {
+        let memory = memmap2::MmapMut::map_anon(1 << 20).unwrap().make_read_only().unwrap();
+        let maps = [memory];
+        let mut hints = PleHints::new(&maps).unwrap();
+        let mut calls = 0;
+        let mut finished = std::time::Instant::now();
+        let (result, touched) = hints.overlap_present(&maps, || {
+            calls += 1;
+            finished = std::time::Instant::now();
+            Result::<(), _>::Err("upload")
+        });
+        assert_eq!(result, Err("upload"));
+        assert_eq!((touched, calls), (0, 1));
+        assert!(hints.started >= finished);
+        assert!(!super::resident(&maps[0]));
+    }
+
+    #[test]
+    fn map_only_present_pages_including_partial_edges() {
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let n = 1029;
+        let mut mem = memmap2::MmapMut::map_anon(page * n).unwrap();
+        // The test needs isolated 4 KiB pages even on hosts with THP=always.
+        mem.advise(memmap2::Advice::NoHugePage).unwrap();
+        for i in [0, 1023, 1026, 1028] {
+            mem[i * page + 101] = 1;
+        }
+        let view = &mem[59..page * n - 7];
+        let seen = PleHints::with_layout(page, [(59, view.len())]);
+        assert_eq!(seen.map_present(0, view, &AtomicBool::new(true)), 0);
+        assert_eq!(seen.map_present(0, view, &AtomicBool::new(false)), 4);
+        for i in [0, 1023, 1026, 1028] {
+            assert!(!seen.claim(0, i * page));
+        }
+        for i in [1, 2, 1022, 1024, 1027] {
+            assert!(!super::resident(&mem[page * i..page * (i + 1)]));
+            assert!(seen.claim(0, i * page));
+        }
     }
 }

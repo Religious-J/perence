@@ -201,6 +201,23 @@ unsafe extern "C" {
     fn cudaGetLastError() -> i32;
 }
 
+#[cfg(target_os = "linux")]
+fn device_sms() -> i32 {
+    unsafe extern "C" {
+        fn cudaDeviceGetAttribute(value: *mut i32, attr: i32, device: i32) -> i32;
+    }
+    // CUDA runtime cudaDevAttrMultiProcessorCount. The native loader checks
+    // the exact device name as well. A failed query disables preparation.
+    const SM_COUNT: i32 = 16;
+    let mut sms = 0;
+    if unsafe { cudaDeviceGetAttribute(&mut sms, SM_COUNT, 0) } == 0 {
+        sms
+    } else {
+        unsafe { cudaGetLastError() };
+        0
+    }
+}
+
 enum Features {
     Pinned(std::ptr::NonNull<u16>, usize),
     Ordinary(Vec<u16>),
@@ -456,14 +473,34 @@ impl Device {
                     crate::resident::overlap_many(&views, true, create)?;
                 } else {
                     let mode = std::env::var("PERENCE_COLD_PLE").unwrap_or_default();
-                    let cold = mode != "0" && crate::resident::cold_ple(&plan.tables);
-                    create()?;
-                    if cold {
-                        let random = crate::resident::random_ple(&plan.tables);
-                        // Start the hint expiry clock after the potentially long GPU upload.
-                        if mode != "random" {
+                    use crate::resident::PleState;
+                    let state = if mode == "0" {
+                        PleState::Cold
+                    } else {
+                        crate::resident::ple_state(&plan.tables)
+                    };
+                    let cold = mode != "0" && state != PleState::Warm;
+                    let random = cold && crate::resident::random_ple(&plan.tables);
+                    let prepare = owned && state != PleState::Cold && state.premap(
+                        &mode,
+                        std::env::var("PERENCE_RESIDENT_PLE").ok().as_deref(),
+                        std::env::var("PERENCE_H20_VERIFY").ok().as_deref(),
+                        device_sms(),
+                    );
+                    if prepare && let Some(mut hints) = crate::cache::PleHints::new(&plan.tables) {
+                        let (result, mapped) = hints.overlap_present(&plan.tables, create);
+                        result?;
+                        eprintln!("ple_resident_pages={mapped}");
+                        if cold {
+                            hint_ple = Some(hints);
+                        }
+                    } else {
+                        create()?;
+                        if cold && mode != "random" {
                             hint_ple = crate::cache::PleHints::new(&plan.tables);
                         }
+                    }
+                    if cold {
                         let active = hint_ple.is_some();
                         eprintln!("ple_cold=true random={random} page_hints={active} dedup={active}");
                     }
