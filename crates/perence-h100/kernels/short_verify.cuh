@@ -8,6 +8,12 @@ namespace sparse80 {
 inline constexpr bool verify_window(int batch,int len,int tail,int pos) {
     return batch==1 && len>=1 && len<=4 && tail==0 && pos>128 && pos<=2051;
 }
+// Use only when every row has four live partitions. Above 16 rows
+// the extra QK/PV blocks cost more than the original grouped attention.
+inline constexpr bool batch_window(int batch,int len,int tail,int shortest,int longest) {
+    return batch>1 && len>=1 && len<=4 && !tail && batch*len<=16 &&
+           shortest>128 && longest<=2051 && (batch*len<=8 || longest>=512);
+}
 inline constexpr uint64_t window_key(uint64_t shape,bool window) {
     return (shape<<1)|uint64_t(window);
 }
@@ -263,13 +269,13 @@ __global__ void row_merge4(const float *qkv,const float *partial,const float2 *s
 template<class Out,class Cache>
 inline cudaError_t project_short(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
         const BF *qn,const BF *kn,float *query,Cache cache,const float *ix,const BF *ikn,
-        BF *raw,BF *blocks,Out *out,int m,float *scratch) {
-    // verify_window admits exactly one sequence and one to four rows.
+        BF *raw,BF *blocks,Out *out,int m,float *scratch,int len) {
+    // The compressor must never pool index rows from neighboring sequences.
     // Size each view by the live rows, including on a one-row CUDA graph.
     auto *stats=reinterpret_cast<float2*>(scratch+m*16*4*256);
     auto *tiles=reinterpret_cast<float4*>(stats+m*16*4);
     auto *peak=reinterpret_cast<float2*>(tiles+m*2*score_tiles*32);
-    save_heads<true><<<dim3(19,m),128,0,s>>>(rows,pages,qkv,qn,kn,query,cache,ix,ikn,raw,blocks,m);
+    save_heads<true><<<dim3(19,m),128,0,s>>>(rows,pages,qkv,qn,kn,query,cache,ix,ikn,raw,blocks,len);
     verify_qk<true><<<dim3(m*2,score_tiles),32,0,s>>>(rows,pages,query,cache,tiles,peak);
     auto rc=hopper::dependent(s,dim3(m*2,4,16),32,0,verify_pv<true,Cache>,rows,pages,cache,tiles,peak,scratch,stats);
     if(rc!=cudaSuccess)return rc;

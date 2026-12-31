@@ -58,7 +58,7 @@ static void projection_chain(cudaStream_t s,int m) {
                                             ikn.p,raw.p,keys.p,m);
         sparse80::split_grouped(s,rows.p,pages.p,qkv.p,q.p,view(cache.p,scales.p),top.p,ref.p,m,a.p,4);
         check_cuda(sparse80::project_short(s,rows.p,pages.p,qkv.p,qn.p,kn.p,packed.p,view(test.p,test_scales.p),
-                    ix.p,ikn.p,other_raw.p,other_keys.p,got.p,m,b.p));
+                    ix.p,ikn.p,other_raw.p,other_keys.p,got.p,m,b.p,m));
     };
     auto g=make_graph(s,run);
     for(int count:{129,130,131,132,255,256,257,258,511,512,513,1023,1024,1025,1152,2047,2048,2049,2050,2051}) {

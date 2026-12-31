@@ -536,12 +536,12 @@ struct Engine:Device {
         BF *blocks=keys+size_t(j)*layer_span*256*32;
 #ifdef PERENCE_HOPPER
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
-            if(window && h20.row && !l.out.bf16)
+            if(window && ((h20.row && !l.out.bf16) || (h20.enabled && m>len && l.out.bf16)))
                 return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
-                            cache,ix,l.ikn,raw,blocks,gated,m,scores));
+                            cache,ix,l.ikn,raw,blocks,gated,m,scores,len));
             if(window && h20.split && (packed_out || (m==1 && l.out.bf16)))
                 return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
-                            cache,ix,l.ikn,raw,blocks,bf_input,m,scores));
+                            cache,ix,l.ikn,raw,blocks,bf_input,m,scores,len));
             save_heads<<<dim3(19,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,ix,l.ikn,raw,blocks,len);
             if constexpr(std::is_pointer_v<Cache>) {
                 if(window && (packed_out || (m==1 && l.out.bf16)))
@@ -880,7 +880,12 @@ struct Engine:Device {
             }
         }
         int max_pos=0;
-        for(int i=0;i<m;i++) max_pos=std::max(max_pos,input[i].pos+1);
+        int min_pos=2052;
+        for(int i=0;i<m;i++) {
+            int count=input[i].pos+1;
+            max_pos=std::max(max_pos,count);
+            min_pos=std::min(min_pos,count);
+        }
         int stride=512;
 #ifdef PERENCE_HOPPER
         if(len>=256 && max_pos/4>8192) stride=((max_pos/4+4095)/4096)*4096;
@@ -907,7 +912,8 @@ struct Engine:Device {
         // in a graph keyed only by verification and accepted lengths.
         prefix_commit=h20.commit_prefix(batch,len,tail,mode&8);
         window=(h20.enabled || h20.row) && (len==1 || ((mode&8) && verify_output))
-            && sparse80::verify_window(batch,len,tail,max_pos);
+            && (sparse80::verify_window(batch,len,tail,max_pos) ||
+                sparse80::batch_window(batch,len,tail,min_pos,max_pos));
 #endif
         if(job) {
             Prefill probe(poll,job,len);
