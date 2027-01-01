@@ -702,7 +702,60 @@ async def kv_pressure(p):
     return result
 
 
+def check_slo(result, tight):
+    expected = {"success": 3, "invalid": 1, "empty": 0, "gap": 0, "tpot": 0}
+    if tight:
+        expected.update(met=0, missed=3, tokens=0, ttft=3, duration=3)
+    else:
+        expected.update(met=3, missed=0, tokens=161, ttft=0, duration=0)
+    check(result == expected, f"unexpected joint latency counters: {result}")
+
+
+async def slo(p):
+    state = await p.metrics()
+    check(get(state, "slo_enabled") == 1, "latency objectives disabled")
+    tight = p.dest.name == "slo_tight"
+    objectives = ("ttft", "tpot", "gap", "duration")
+    for key in objectives:
+        expected = 0.001 if tight and key in ("ttft", "duration") else 60.0
+        check(
+            get(state, "slo_threshold_seconds", objective=key) == expected, f"bad threshold {key}"
+        )
+    # Force a validation failure to verify that it does not count as a miss.
+    async with p.s.post(CHAT, json=body(p.text[4], 0)) as response:
+        check(response.status == 400, "invalid generation accepted")
+        await response.read()
+    for i, n in enumerate((1, 32, 128)):
+        complete(await matrix.request(p.s, p.text[i], n), n)
+    state = await wait_for(p.metrics, idle)
+    result = {k: outcome(state, k) for k in ("success", "invalid")}
+    result.update(
+        {k: get(state, "slo_requests_total", result=k) for k in ("met", "missed", "empty")}
+    )
+    result.update({k: get(state, "slo_misses_total", objective=k) for k in objectives})
+    result["tokens"] = get(state, "slo_output_tokens_total")
+    check_slo(result, tight)
+    return result
+
+
+def slo_limits(latency):
+    return [
+        "--slots",
+        "2",
+        "--slo-ttft-ms",
+        latency,
+        "--slo-duration-ms",
+        latency,
+        "--slo-gap-ms",
+        "60000",
+        "--slo-tpot-ms",
+        "60000",
+    ]
+
+
 SCENARIOS = {
+    "slo": (slo, slo_limits("60000")),
+    "slo_tight": (slo, slo_limits("1")),
     "kv_pressure": (kv_pressure, ["--slots", "6", "--capacity", "4096", "--max-in-flight", "32"]),
     "frames": (frames, ["--slots", "1", "--max-image-buffer-bytes", "12288"]),
     "deadline": (deadline, ["--slots", "1", "--inference-timeout-ms", "350"]),

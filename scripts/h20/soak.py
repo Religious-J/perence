@@ -96,7 +96,46 @@ def drift(points):
     return result
 
 
-def scrape_config(template, port):
+OBJECTIVES = ("ttft", "tpot", "gap", "duration")
+
+
+def slo_args(limits):
+    if limits is None:
+        return []
+    ap.check(
+        len(limits) == len(OBJECTIVES) and all(x >= 0 for x in limits) and any(limits),
+        "supply four nonnegative SLO thresholds in ms, at least one positive",
+    )
+    return [
+        part
+        for name, value in zip(OBJECTIVES, limits, strict=True)
+        for part in (f"--slo-{name}-ms", str(value))
+    ]
+
+
+def audit_slo(samples, success, tokens):
+    ap.check(ap.get(samples, "slo_enabled") == 1, "expected SLO metrics")
+    met, missed, empty = (
+        ap.get(samples, "slo_requests_total", result=key) for key in ("met", "missed", "empty")
+    )
+    ap.check(empty == 0 and met + missed == success, "successful generation count")
+    errors = {name: ap.get(samples, "slo_misses_total", objective=name) for name in OBJECTIVES}
+    ap.check(max(errors.values()) <= missed <= sum(errors.values()), "inconsistent SLO breakdown")
+    good = ap.get(samples, "slo_output_tokens_total")
+    ap.check(
+        met <= good <= tokens - missed
+        and bool(met) == bool(good)
+        and (missed > 0 or good == tokens),
+        "invalid SLO output count",
+    )
+    return {"met": met, "missed": missed, "tokens": good, "misses": errors}
+
+
+def scrape_config(template, port, slo=False):
+    if slo:
+        key = "  - perence.rules.yml"
+        ap.check(template.count(key) == 1, "unexpected rules template")
+        template = template.replace(key, key + "\n  - slo.rules.yml")
     target = "127.0.0.1:8000"
     ap.check(0 < port < 65536 and template.count(target) == 1, "invalid local target")
     return (
@@ -106,9 +145,11 @@ def scrape_config(template, port):
     )
 
 
-def rule_names():
+def rule_names(slo=False):
     # The shipped file has one literal record/alert name per line.
     lines = (DEPLOY / "perence.rules.yml").read_text().splitlines()
+    if slo:
+        lines.extend((DEPLOY / "slo.rules.yml").read_text().splitlines())
     return {
         line.split(maxsplit=2)[-1]
         for line in lines
@@ -116,8 +157,10 @@ def rule_names():
     }
 
 
-def dashboard_queries():
+def dashboard_queries(slo=False):
     board = json.loads((DEPLOY / "grafana.json").read_text())
+    if slo:
+        board["panels"].extend(json.loads((DEPLOY / "grafana-slo.json").read_text())["panels"])
     expressions = (
         target["expr"].replace("${instance:regex}", ".*")
         for panel in board["panels"]
@@ -168,12 +211,12 @@ def check_process(sample):
     )
 
 
-def verify_group(rules, up, worker):
+def verify_group(rules, up, worker, slo=False):
     ap.check(up == worker == 1, "Prometheus could not observe a live worker")
     ap.check(
         rules
-        and len(rules) == len(rule_names())
-        and {r.get("name") for r in rules} == rule_names()
+        and len(rules) == len(rule_names(slo))
+        and {r.get("name") for r in rules} == rule_names(slo)
         and all(r.get("health") == "ok" for r in rules),
         "missing or unhealthy Prometheus rules",
     )
@@ -221,7 +264,7 @@ def resources(pid, gpu):
 
 
 @asynccontextmanager
-async def observe(p, binary):
+async def observe(p, binary, slo=False):
     if not binary:
         yield None
         return
@@ -230,8 +273,10 @@ async def observe(p, binary):
         (p.dest / "prometheus.log").open("x") as log,
     ):
         cfg = Path(d) / "prometheus.yml"
-        cfg.write_text(scrape_config((DEPLOY / cfg.name).read_text(), p.admin_port))
+        cfg.write_text(scrape_config((DEPLOY / cfg.name).read_text(), p.admin_port, slo))
         shutil.copy(DEPLOY / "perence.rules.yml", d)
+        if slo:
+            shutil.copy(DEPLOY / "slo.rules.yml", d)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -256,7 +301,7 @@ async def observe(p, binary):
                     raise
 
 
-async def observed(url, samples):
+async def observed(url, samples, slo=False):
     async with aiohttp.ClientSession(
         url, trust_env=False, timeout=aiohttp.ClientTimeout(total=5)
     ) as session:
@@ -276,7 +321,7 @@ async def observed(url, samples):
         rules = [rule for group in (await api("rules"))["groups"] for rule in group["rules"]]
         up = await query('up{job="perence-h20"}')
         worker = await query('perence_worker_live{job="perence-h20"}')
-        verify_group(rules, up, worker)
+        verify_group(rules, up, worker, slo)
         tps = await query("instance:perence_emitted_tokens:rate5m")
         ap.check(tps > 0, "no recorded token rate")
         sample = {
@@ -287,7 +332,7 @@ async def observed(url, samples):
             "fds": await query("perence_process_open_fds"),
         }
         check_process(sample)
-        queries = dashboard_queries()
+        queries = dashboard_queries(slo)
         missing = []
         for expr in queries:
             # Empty histograms may have NaN values but must still have series.
@@ -383,9 +428,10 @@ async def run(a):
     texts = [matrix.prompt(tok, LENGTHS[i % len(LENGTHS)], i + 4000) for i in range(128)]
     os.environ.pop("RETURN_SGL_DRAFT", None)
     points = []
-    async with sc.launch(a, "soak", [], texts) as p:
+    extra = slo_args(a.slo_ms)
+    async with sc.launch(a, "soak", extra, texts) as p:
         with (p.dest / "waves.jsonl").open("x") as log:
-            async with observe(p, a.prometheus) as url:
+            async with observe(p, a.prometheus, bool(extra)) as url:
                 start = time.monotonic()
                 while time.monotonic() - start < a.seconds:
                     item = await wave(p, a.concurrency, len(points), a.gpu)
@@ -405,8 +451,12 @@ async def run(a):
                         for k in ("success", "tokens", "cancelled", "emitted")
                     },
                 )
+                if extra:
+                    report["slo"] = audit_slo(
+                        await p.metrics(), report["success"], report["tokens"]
+                    )
                 if url:
-                    report["prometheus"] = await observed(url, await p.metrics())
+                    report["prometheus"] = await observed(url, await p.metrics(), bool(extra))
                 await matrix.snapshot(p.admin, p.dest / "after.prom")
         p.proc.terminate()
         await p.exit()
@@ -422,6 +472,13 @@ if __name__ == "__main__":
         "--separate-admin",
         action="store_true",
         help="Scrape a dedicated loopback management listener",
+    )
+    cli.add_argument(
+        "--slo-ms",
+        type=int,
+        nargs=4,
+        metavar=("TTFT", "TPOT", "GAP", "DURATION"),
+        help="Enable joint service objectives in milliseconds. A zero disables one threshold.",
     )
     cli.add_argument("--seconds", type=int, default=1800)
     cli.add_argument("--concurrency", type=int, default=64)

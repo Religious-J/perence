@@ -1,0 +1,31 @@
+# Optional extension. Load together with perence.rules.yml. Match each target
+# independently, including extra cluster/pool/revision labels on the scrape.
+groups:
+  - name: perence-h20-slo
+    interval: 15s
+    rules:
+      - record: instance:perence_goodput:rate5m
+        expr: |
+          sum without(result) (rate(perence_slo_requests_total{job="perence-h20",result="met"}[5m]))
+          and perence_slo_enabled{job="perence-h20"} == 1
+      - record: instance:perence_good_tokens:rate5m
+        expr: |
+          rate(perence_slo_output_tokens_total{job="perence-h20"}[5m])
+          and perence_slo_enabled{job="perence-h20"} == 1
+      - record: instance:perence_good_fraction:ratio5m
+        expr: |
+          instance:perence_goodput:rate5m{job="perence-h20"}
+          / (instance:perence_serving:rate5m{job="perence-h20"} > 0)
+      # Tune this example against the pool's actual service contract. Leave
+      # five minutes after each restart to retire samples from the old process.
+      - alert: PerenceGoodputDegraded
+        expr: |
+          instance:perence_good_fraction:ratio5m{job="perence-h20"} < 0.95
+          and instance:perence_serving:rate5m{job="perence-h20"} * 300 >= 100
+          and perence_uptime_seconds{job="perence-h20"} >= 300
+          and perence_slo_enabled{job="perence-h20"} == 1
+          and perence_draining{job="perence-h20"} == 0
+        for: 3m
+        labels: {severity: warning}
+        annotations:
+          summary: "Fewer than 95% of serving requests meet all latency objectives on {{ $labels.instance }}"
