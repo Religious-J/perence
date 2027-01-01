@@ -238,3 +238,25 @@ tests:
       - eval_time: 30s
         alertname: PerenceProcessSamplerStale
         exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'perence_requests_total{job="perence-h20",instance="a",operation="realtime",outcome="inference_timeout"}'
+        values: '0+1x32'
+      - series: 'perence_requests_total{job="perence-h20",instance="a",operation="chat",outcome="success"}'
+        values: '0+14x32'
+    promql_expr_test:
+      - expr: 'instance:perence_serving:rate5m{instance="a"}'
+        eval_time: 6m
+        exp_samples:
+          - labels: 'instance:perence_serving:rate5m{job="perence-h20",instance="a"}'
+            value: 1
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PerenceServerErrors
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: a, severity: critical}
+            exp_annotations: {summary: "Serving errors exceed 2% on a"}
+      - eval_time: 5m
+        alertname: PerenceAdmissionPressure
+        exp_alerts: []

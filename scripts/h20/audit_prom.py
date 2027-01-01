@@ -14,6 +14,7 @@ OUTCOMES = {
     "unavailable",
     "cancelled",
     "queue_timeout",
+    "inference_timeout",
     "overloaded",
 }
 

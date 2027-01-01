@@ -28,6 +28,7 @@ pub struct Limits {
     pub(super) max_seq_len: usize,
     pub(super) max_output_tokens: usize,
     pub(super) queue_timeout: Duration,
+    pub(super) inference_timeout: Option<Duration>,
     pub(super) worker_timeout: Duration,
     pub(super) max_http: usize,
     pub(super) headers: Duration,
@@ -62,6 +63,7 @@ impl Limits {
             ws_idle: Duration::from_secs(300),
             ws_session_bytes: 64 << 20,
             queue_timeout: Duration::from_millis(queue_timeout_ms),
+            inference_timeout: None,
             worker_timeout: Duration::from_secs(120),
         })
     }
@@ -177,6 +179,17 @@ impl Limits {
         self.max_websockets = connections;
         self.ws_idle = Duration::from_millis(idle_ms);
         self.ws_session_bytes = session_bytes;
+        Ok(self)
+    }
+
+    /// Optional absolute budget from slot admission to the terminal event.
+    /// Covers long prefills and generation even when tokens keep arriving.
+    pub fn with_inference_timeout(mut self, ms: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            ms <= 86_400_000,
+            "inference-timeout-ms must be in 0..=86400000"
+        );
+        self.inference_timeout = (ms > 0).then(|| Duration::from_millis(ms));
         Ok(self)
     }
 

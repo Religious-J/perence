@@ -4,6 +4,15 @@ import audit_prom as ap
 
 
 class TestProm(unittest.TestCase):
+    def test_read_inference_timeout_separately_from_queue_and_server_errors(self):
+        s = 'perence_requests_total{operation="chat",outcome="inference_timeout"} 2'
+        self.assertEqual(
+            ap.get(ap.parse(s), "requests_total", operation="chat", outcome="inference_timeout"),
+            2.0,
+        )
+        with self.assertRaises(ValueError):
+            ap.parse(s.replace("inference_timeout", "timeout_42"))
+
     def test_bounded_modes_accept_one_server_info_and_reject_dynamic_values(self):
         line = 'perence_server_info{weights="official_fp8",kv="bf16",scheduler="h20",draft="3",loader="direct"} 1'
         samples = ap.parse(line)

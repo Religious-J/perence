@@ -30,6 +30,7 @@ class TestSoak(unittest.TestCase):
             "error": 0,
             "invalid": 1,
             "queue_timeout": 0,
+            "inference_timeout": 0,
             "overloaded": 0,
             "unavailable": 0,
             "prompt_tokens_total": 1536,

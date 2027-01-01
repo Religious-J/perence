@@ -186,13 +186,20 @@
         },
         {
           "refId": "B",
+          "expr": "perence_inference_timeout_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "推理 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
           "expr": "perence_worker_timeout_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
           "legendFormat": "工作线程 · {{instance}}",
           "range": true,
           "editorMode": "code"
         },
         {
-          "refId": "C",
+          "refId": "D",
           "expr": "perence_drain_timeout_seconds{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
           "legendFormat": "排空 · {{instance}}",
           "range": true,

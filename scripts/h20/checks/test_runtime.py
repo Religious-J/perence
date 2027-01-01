@@ -7,6 +7,23 @@ import service_checks as sc
 
 
 class TestService(unittest.IsolatedAsyncioTestCase):
+    def test_inference_deadline_handles_error_inside_sse_instead_of_success(self):
+        self.assertIn("deadline", sc.SCENARIOS)
+        ok = 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+        err = 'data: {"error":{"message":"inference deadline exceeded","type":"server_error"}}\n\n'
+        done = "data: [DONE]\n\n"
+        sc.check_expiry(ok + err + done)
+        for invalid in (
+            ok + done,
+            ok + err,
+            ok + done + err,
+            err + err + done,
+            ok + err + done + done,
+            err.replace("inference", "queue") + done,
+        ):
+            with self.assertRaises(ValueError):
+                sc.check_expiry(invalid)
+
     def test_args_preserve_weights_and_never_bind_externally(self):
         a = SimpleNamespace(
             binary=Path("bin/live"),

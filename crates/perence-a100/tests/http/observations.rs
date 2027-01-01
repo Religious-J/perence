@@ -337,6 +337,101 @@ async fn overload_rejects_before_reading_and_releases_on_abandoned_body() {
 }
 
 #[tokio::test]
+async fn post_admission_deadline_is_absolute_even_for_unpolled_bodies() {
+    use perence_a100::{http::Limits, weights::Format};
+    let base = Limits::new(1, 3000).unwrap();
+    assert!(base.with_inference_timeout(0).is_ok());
+    assert!(base.with_inference_timeout(86_400_001).is_err());
+    let (tx, mut rx) = mpsc::channel(2);
+    let app = base.with_inference_timeout(150).unwrap().router(
+        tokenizer(),
+        tx,
+        65536,
+        1,
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        Format::Int8,
+    );
+    let (job, reply) = submit(&app, &mut rx, chat(json!({}), &[])).await;
+    tokio::time::sleep(Duration::from_millis(190)).await;
+    assert!(
+        !job.response.is_closed(),
+        "queued time counted against generation"
+    );
+    job.response.send(Event::Cached(0)).unwrap();
+    tokens(&job, "OK");
+    done(&job, 0);
+    assert_eq!(reply.await.unwrap().status(), StatusCode::OK);
+    let (job, reply) = submit(&app, &mut rx, chat(json!({}), &[])).await;
+    job.response.send(Event::Cached(0)).unwrap();
+    tokens(&job, "one");
+    let reply = timeout(Duration::from_secs(2), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(body(reply).await.contains("inference deadline"));
+    assert!(job.response.is_closed());
+    let (job, reply) = submit(&app, &mut rx, chat(json!({"stream":true}), &[])).await;
+    job.response.send(Event::Cached(0)).unwrap();
+    let reply = reply.await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    // No body polls while the GPU produces events. An independent job
+    // deadline must still let the worker drop this session.
+    tokens(&job, "still");
+    timeout(Duration::from_secs(2), job.response.closed())
+        .await
+        .unwrap();
+    assert!(job.response.is_closed());
+    assert!(job.response.send(Event::Token(1)).is_err());
+    let text = body(reply).await;
+    assert!(text.contains("inference deadline"));
+    assert_eq!(text.matches("data: [DONE]").count(), 1);
+    let m = scrape(&app).await;
+    assert_eq!(count(&m, "chat", "inference_timeout"), 2.);
+    assert_eq!(count(&m, "chat", "queue_timeout"), 0.);
+    assert_eq!(count(&m, "chat", "error"), 0.);
+    assert_eq!(count(&m, "chat", "success"), 1.);
+    assert_eq!(value(&m, "perence_inference_timeout_seconds"), 0.15);
+    assert_eq!(value(&m, "perence_requests_in_flight"), 0.);
+}
+
+#[tokio::test]
+async fn post_admission_deadline_covers_cache_writes_without_marking_worker_unhealthy() {
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, mut rx) = mpsc::channel(2);
+    let app = Limits::new(2, 3000)
+        .unwrap()
+        .with_inference_timeout(100)
+        .unwrap()
+        .router(
+            tokenizer(),
+            tx,
+            65536,
+            1,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Format::Int8,
+        );
+    let content =
+        json!({"messages":[{"role":"user","content":"Hello"}],"tenant_id":"t","run_id":"r"});
+    let warm = Request::post("/v1/prewarm")
+        .body(Body::from(content.to_string()))
+        .unwrap();
+    let (job, reply) = submit(&app, &mut rx, warm).await;
+    job.response.send(Event::Cached(0)).unwrap();
+    let reply = timeout(Duration::from_secs(2), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(job.response.is_closed());
+    assert_eq!(
+        count(&scrape(&app).await, "prewarm", "inference_timeout"),
+        1.
+    );
+    assert_eq!(query(&app, "/readyz").await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn queue_deadline_abandons_unadmitted_jobs_but_does_not_cut_generation_short() {
     let (app, mut rx) = limited(3, 160, 2);
     let (job, reply) = submit(&app, &mut rx, chat(json!({"stream":true}), &[])).await;

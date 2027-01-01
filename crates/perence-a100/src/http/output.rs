@@ -87,6 +87,35 @@ impl Message {
     }
 }
 
+pub(super) enum Failure {
+    Timeout,
+    Worker(String),
+}
+
+impl Failure {
+    pub(super) fn outcome(&self) -> crate::metrics::Outcome {
+        match self {
+            Self::Timeout => crate::metrics::Outcome::InferenceTimeout,
+            Self::Worker(_) => crate::metrics::Outcome::Error,
+        }
+    }
+
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Timeout => "inference deadline exceeded".into(),
+            Self::Worker(message) => message,
+        }
+    }
+
+    pub(super) fn response(self) -> Response {
+        let status = match self {
+            Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::Worker(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        super::fail(status, self.message())
+    }
+}
+
 pub(super) struct Step {
     pub parsed: StreamParseOutput,
     pub finish: Option<&'static str>,
@@ -226,9 +255,28 @@ impl Generation {
         Ok(Step { parsed, finish })
     }
 
-    pub async fn next(&mut self) -> Result<Step, String> {
-        let event = self.rx.recv().await;
-        let result = self.parse(event);
+    pub(super) async fn receive(&mut self) -> Result<Option<Event>, Failure> {
+        // The admission future has already observed a terminal queue state.
+        // Check explicitly even when a backlog makes recv immediately ready.
+        let end = self.rx.status.borrow().deadline();
+        let Some(end) = end else {
+            return Ok(self.rx.recv().await);
+        };
+        if tokio::time::Instant::now() < end
+            && let Ok(event) = tokio::time::timeout_at(end, self.rx.recv()).await
+            && tokio::time::Instant::now() < end
+        {
+            return Ok(event);
+        }
+        self.rx.close();
+        Err(Failure::Timeout)
+    }
+
+    pub async fn next(&mut self) -> Result<Step, Failure> {
+        let result = self
+            .receive()
+            .await
+            .and_then(|event| self.parse(event).map_err(Failure::Worker));
         if let Err(_)
         | Ok(Step {
             finish: Some(_), ..
@@ -236,7 +284,7 @@ impl Generation {
             && let Some(request) = self.request.take()
         {
             match &result {
-                Err(_) => request.finish(crate::metrics::Outcome::Error),
+                Err(failure) => request.finish(failure.outcome()),
                 Ok(step) if step.finish == Some("cancelled") => {
                     request.finish(crate::metrics::Outcome::Cancelled)
                 }
@@ -246,7 +294,7 @@ impl Generation {
         result
     }
 
-    pub async fn complete(mut self) -> Result<Response, String> {
+    pub async fn complete(mut self) -> Result<Response, Failure> {
         let mut msg = Message::default();
         let reason = loop {
             let step = self.next().await?;
@@ -338,7 +386,7 @@ impl Generation {
         }
     }
 
-    pub async fn sse(mut self) -> Result<Response, String> {
+    pub async fn sse(mut self) -> Result<Response, Failure> {
         let first = self.next().await?;
         let cached = self.cached;
         let mut intro = String::new();
@@ -363,7 +411,7 @@ impl Generation {
                         gen_state.rx.close();
                         frame(
                             &mut buf,
-                            json!({"error":{"message":message,"type":"server_error"}}),
+                            json!({"error":{"message":message.message(),"type":"server_error"}}),
                         );
                         buf.push_str("data: [DONE]\n\n");
                     }

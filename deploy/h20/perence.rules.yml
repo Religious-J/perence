@@ -9,7 +9,7 @@ groups:
       - record: instance:perence_serving:rate5m
         expr: |
           sum without(operation, outcome) (
-            rate(perence_requests_total{job="perence-h20",operation=~"chat|realtime",outcome=~"success|error|unavailable|queue_timeout|overloaded"}[5m])
+            rate(perence_requests_total{job="perence-h20",operation=~"chat|realtime",outcome=~"success|error|unavailable|inference_timeout|queue_timeout|overloaded"}[5m])
           )
       - record: instance:perence_emitted_tokens:rate5m
         expr: rate(perence_emitted_tokens_total{job="perence-h20"}[5m])
@@ -56,7 +56,7 @@ groups:
       - alert: PerenceServerErrors
         expr: |
           sum without(operation, outcome) (
-            rate(perence_requests_total{job="perence-h20",operation=~"chat|realtime",outcome=~"error|unavailable"}[5m])
+            rate(perence_requests_total{job="perence-h20",operation=~"chat|realtime",outcome=~"error|unavailable|inference_timeout"}[5m])
           ) / instance:perence_serving:rate5m{job="perence-h20"} > 0.02
           and instance:perence_serving:rate5m{job="perence-h20"} * 300 >= 20
         for: 2m

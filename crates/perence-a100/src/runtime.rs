@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--max-seq-len N] [--max-output-tokens N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--max-seq-len N] [--max-output-tokens N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--inference-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -57,6 +57,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut ws_idle_ms = 300_000;
     let mut ws_session_bytes = 64 << 20;
     let mut queue_timeout_ms = 30_000;
+    let mut inference_timeout_ms = 0;
     let mut worker_timeout_ms = 120_000;
     let mut drain_timeout_ms = 30_000;
     let mut chunk = 8192;
@@ -104,6 +105,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--ws-idle-timeout-ms" => ws_idle_ms = value()?.parse()?,
             "--ws-session-bytes" => ws_session_bytes = value()?.parse()?,
             "--queue-timeout-ms" => queue_timeout_ms = value()?.parse()?,
+            "--inference-timeout-ms" => inference_timeout_ms = value()?.parse()?,
             "--worker-timeout-ms" => worker_timeout_ms = value()?.parse()?,
             "--drain-timeout-ms" => drain_timeout_ms = value()?.parse()?,
             "--prefixes" => cfg.prefixes = value()?.parse()?,
@@ -145,6 +147,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         .with_body_budget(body_budget)?
         .with_http(max_http.unwrap_or((max_in_flight * 2).clamp(256, 65536)), header_ms, write_ms)?
         .with_websockets(max_websockets.unwrap_or(max_in_flight), ws_idle_ms, ws_session_bytes)?
+        .with_inference_timeout(inference_timeout_ms)?
         .with_worker_timeout(worker_timeout_ms)?;
     ensure!(
         (1..=86_400_000).contains(&drain_timeout_ms),

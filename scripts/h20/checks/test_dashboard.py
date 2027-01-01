@@ -56,6 +56,7 @@ class DashboardChecks(unittest.TestCase):
             "perence_server_info",
             "perence_startup_duration_seconds",
             "perence_queue_timeout_seconds",
+            "perence_inference_timeout_seconds",
             "perence_worker_timeout_seconds",
             "perence_worker_live",
             "perence_vision_encode_seconds_bucket",

@@ -26,7 +26,7 @@ pub(crate) use sockets::Sockets;
 pub(crate) use transport::{BodyLease, HttpLease, Transport};
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
-const OUTCOMES: [&str; 7] = [
+const OUTCOMES: [&str; 8] = [
     "success",
     "invalid",
     "unavailable",
@@ -34,6 +34,7 @@ const OUTCOMES: [&str; 7] = [
     "cancelled",
     "overloaded",
     "queue_timeout",
+    "inference_timeout",
 ];
 
 #[derive(Clone, Copy)]
@@ -53,6 +54,7 @@ pub(crate) enum Outcome {
     Cancelled,
     Overloaded,
     QueueTimeout,
+    InferenceTimeout,
 }
 
 // Record non-cumulative buckets. A token adds to just one bucket, not to every

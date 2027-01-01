@@ -77,14 +77,30 @@ pub enum Event {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
     Queued,
-    Admitted,
+    Admitted(Option<tokio::time::Instant>),
     Stalled,
+}
+
+impl Progress {
+    fn deadline(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Admitted(end) => end,
+            _ => None,
+        }
+    }
+    fn stopped(self) -> bool {
+        self == Self::Stalled
+            || self
+                .deadline()
+                .is_some_and(|end| end <= tokio::time::Instant::now())
+    }
 }
 
 #[derive(Clone)]
 pub struct Replies {
     tx: mpsc::Sender<Event>,
     status: watch::Sender<Progress>,
+    budget: Option<Duration>,
     metrics: Arc<Metrics>,
     #[cfg(feature = "native")]
     pub(crate) submitted: std::time::Instant,
@@ -95,13 +111,14 @@ struct Inbox {
     status: watch::Receiver<Progress>,
 }
 
-fn responses(metrics: &Arc<Metrics>) -> (Replies, Inbox) {
+fn responses(metrics: &Arc<Metrics>, budget: Option<Duration>) -> (Replies, Inbox) {
     let (tx, rx) = mpsc::channel(1024);
     let (status, signal) = watch::channel(Progress::Queued);
     (
         Replies {
             tx,
             status,
+            budget,
             metrics: metrics.clone(),
             #[cfg(feature = "native")]
             submitted: std::time::Instant::now(),
@@ -114,7 +131,7 @@ impl Replies {
     pub(crate) fn admitted(&self) {
         self.status.send_if_modified(|s| {
             if *s == Progress::Queued {
-                *s = Progress::Admitted;
+                *s = Progress::Admitted(self.budget.map(|d| tokio::time::Instant::now() + d));
                 true
             } else {
                 false
@@ -125,10 +142,11 @@ impl Replies {
     pub fn send(&self, event: Event) -> Result<(), mpsc::error::TrySendError<Event>> {
         use mpsc::error::TrySendError;
         let status = *self.status.borrow();
-        match status {
-            Progress::Queued => self.admitted(),
-            Progress::Stalled => return Err(TrySendError::Closed(event)),
-            Progress::Admitted => {}
+        if status.stopped() {
+            return Err(TrySendError::Closed(event));
+        }
+        if status == Progress::Queued {
+            self.admitted();
         }
         let token = matches!(event, Event::Token(_));
         let result = self.tx.try_send(event);
@@ -145,14 +163,28 @@ impl Replies {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed() || *self.status.borrow() == Progress::Stalled
+        self.tx.is_closed() || self.status.borrow().stopped()
     }
 
     pub async fn closed(&self) {
         let mut signal = self.status.subscribe();
-        tokio::select! {
-            _ = self.tx.closed() => {},
-            _ = signal.wait_for(|s| *s == Progress::Stalled) => {}
+        loop {
+            let progress = *signal.borrow_and_update();
+            if progress.stopped() {
+                return;
+            }
+            let wake = async {
+                if let Some(end) = progress.deadline() {
+                    tokio::time::sleep_until(end).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = self.tx.closed() => return,
+                _ = wake => return,
+                _ = signal.changed() => {}
+            }
         }
     }
 }
@@ -389,6 +421,12 @@ async fn metrics<const ADMIN: bool>(State(s): State<Arc<Server>>) -> Response {
         "Admission deadline for preparation, queueing and slot acquisition.",
         s.limits.queue_timeout,
     );
+    crate::metrics::seconds(
+        &mut output,
+        "inference_timeout_seconds",
+        "Absolute inference budget after admission, or zero to disable.",
+        s.limits.inference_timeout.unwrap_or_default(),
+    );
     Metrics::render_input_limits(
         &mut output,
         s.limits.max_preparing,
@@ -474,14 +512,21 @@ async fn dispatch(s: Arc<Server>, req: Request, op: Operation) -> Response {
     };
     let result = if matches!(op, Operation::Prewarm) {
         loop {
-            match output.rx.recv().await {
+            let event = match output.receive().await {
+                Ok(event) => event,
+                Err(failure) => {
+                    request.finish(failure.outcome());
+                    break Err(failure);
+                }
+            };
+            match event {
                 Some(Event::Done { cached_tokens, .. }) => {
                     request.finish(Outcome::Success);
                     break Ok(Json(json!({"cached_tokens":cached_tokens})).into_response());
                 }
                 Some(Event::Error(msg)) => {
                     request.finish(Outcome::Error);
-                    break Err(msg);
+                    break Err(output::Failure::Worker(msg));
                 }
                 Some(_) => {}
                 None => {
@@ -498,7 +543,7 @@ async fn dispatch(s: Arc<Server>, req: Request, op: Operation) -> Response {
             output.complete().await
         }
     };
-    result.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))
+    result.unwrap_or_else(output::Failure::response)
 }
 
 async fn delete_run(
@@ -510,7 +555,7 @@ async fn delete_run(
         Ok(r) => r,
         Err(e) => return e.response(),
     };
-    let (tx, mut rx) = responses(&s.metrics);
+    let (tx, mut rx) = responses(&s.metrics, None);
     let job = match s.delete_job(&headers, &run, tx) {
         Ok(job) => job,
         Err(e) => {

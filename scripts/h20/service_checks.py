@@ -519,7 +519,90 @@ async def tokens(p):
     return {"context_rejections": 1, "output_rejections": 2, "generated": 128, "kv_recovered": True}
 
 
+def check_expiry(text):
+    frames = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+    check(
+        len(frames) >= 2 and frames[-1] == "[DONE]" and frames.count("[DONE]") == 1,
+        "bad stream ending",
+    )
+    events = list(map(json.loads, frames[:-1]))
+    check(
+        events[-1].get("error", {}).get("message") == "inference deadline exceeded",
+        "missing inference timeout",
+    )
+    check(
+        all("error" not in e and not e.get("usage") for e in events[:-1]),
+        "duplicate error or successful usage",
+    )
+
+
+async def deadline(p):
+    expected = "inference deadline exceeded"
+    initial = await p.metrics()
+    check(get(initial, "inference_timeout_seconds") == 0.35, "wrong inference budget")
+    # The initial graph build can take longer than the budget. The failed
+    # request must leave the slot and KV available to its successor.
+    params = body(p.text[0], 1024)
+    async with p.s.post(
+        CHAT, json={k: v for k, v in params.items() if k not in ("stream", "stream_options")}
+    ) as response:
+        check(
+            response.status == 504 and (await response.json())["error"]["message"] == expected,
+            "unexpected HTTP deadline",
+        )
+    await wait_for(p.metrics, idle)
+    async with p.s.post(CHAT, json=params) as response:
+        check(response.status == 200, "SSE not started")
+        check_expiry(await response.text())
+    await wait_for(p.metrics, idle)
+    async with p.s.ws_connect("/v1/realtime") as ws:
+        check((await ws.receive_json())["type"] == "session.created", "missing WS greeting")
+        await ws.send_json({"type": "conversation.item.create", "item": params["messages"][0]})
+        check((await ws.receive_json())["type"] == "conversation.item.created", "missing message")
+        await ws.send_json(
+            {
+                "type": "response.create",
+                "response": {
+                    "temperature": 0,
+                    "max_tokens": 1024,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            }
+        )
+        check((await ws.receive_json())["type"] == "response.created", "WS did not start")
+
+        async def wait_deadline():
+            while True:
+                ev = await ws.receive_json()
+                check(ev["type"] != "response.done", "unexpected WS success")
+                if ev["type"] == "error":
+                    check(ev["error"]["message"] == expected, "unexpected WS failure")
+                    return
+
+        await asyncio.wait_for(wait_deadline(), 10)
+        await ws.send_json({"type": "session.update", "session": {"temperature": 0}})
+        check((await ws.receive_json())["type"] == "session.updated", "WS session lost")
+    await wait_for(p.metrics, idle)
+    complete(await matrix.request(p.s, p.text[1], 8), 8)
+    after = await wait_for(p.metrics, idle)
+    check(
+        outcome(after, "inference_timeout") - outcome(initial, "inference_timeout") == 2,
+        "timeout count",
+    )
+    check(
+        get(after, "requests_total", operation="realtime", outcome="inference_timeout") == 1,
+        "WS timeout count",
+    )
+    check(
+        outcome(after, "success") - outcome(initial, "success") == 1
+        and outcome(after, "queue_timeout") == 0,
+        "recovery",
+    )
+    return {"status": 504, "sse": "error+DONE", "ws": "error+reused", "recovered": True}
+
+
 SCENARIOS = {
+    "deadline": (deadline, ["--slots", "1", "--inference-timeout-ms", "350"]),
     "tokens": (tokens, ["--slots", "2", "--max-seq-len", "1151", "--max-output-tokens", "129"]),
     "admin": (admin, ["--slots", "2", "--max-http-connections", "1"]),
     "uploads": (
