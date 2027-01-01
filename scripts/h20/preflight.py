@@ -32,6 +32,11 @@ def arguments(argv=None):
     parser.add_argument(
         "--generate", action="store_true", help="Also submit one uncached 8-token SSE request"
     )
+    parser.add_argument(
+        "--verify-recovery",
+        action="store_true",
+        help="With --generate, verify request counters and resource recovery on an isolated replica",
+    )
     parser.add_argument("--timeout", type=float, default=15, help="Total budget in seconds")
     return parser.parse_args(argv)
 
@@ -54,7 +59,10 @@ def limits(pairs):
 
 
 def verify(a, text):
-    samples = ap.parse(text)
+    return verify_snapshot(a, ap.parse(text))
+
+
+def verify_snapshot(a, samples):
     keys = {
         "weights": a.weights,
         "kv": "fp8_e4m3" if a.kv == "fp8" else a.kv,
@@ -87,7 +95,70 @@ async def reject_redirect(*_):
     raise ValueError("redirect refused")
 
 
+def recovery_state(samples):
+    """Worker gauges can lag HTTP completion until commit and reap have finished."""
+    capacity = ap.get(samples, "kv_capacity_tokens")
+    free = ap.get(samples, "kv_free_tokens")
+    cached = ap.get(samples, "prefix_slots") > 0
+    ap.check(0 <= free <= capacity and capacity > 0, "invalid KV accounting")
+    busy = [key for key in ap.ACTIVE if ap.get(samples, key) != 0]
+    return not busy and (cached or free == capacity), free == capacity
+
+
+def counters(samples):
+    # Do not include request bodies or response text in mismatch diagnostics.
+    success = ap.get(samples, "requests_total", operation="chat", outcome="success")
+    return {
+        "success": success,
+        "other": {
+            labels: n
+            for (name, labels), n in samples.items()
+            if name == "requests_total"
+            and dict(labels) != {"operation": "chat", "outcome": "success"}
+        },
+        "prompt": ap.get(samples, "prompt_tokens_total"),
+        "generated": ap.get(samples, "generation_tokens_total"),
+        "emitted": ap.get(samples, "emitted_tokens_total"),
+    }
+
+
+async def recovery(admin, before, row, labels):
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    expected = counters(before)
+    expected["success"] += 1
+    expected["prompt"] += row["n"]
+    expected["generated"] += row["m"]
+    expected["emitted"] += row["m"]
+    stable = 0
+    polls = 0
+    while True:
+        now = ap.parse(await read(admin, "/metrics"))
+        polls += 1
+        ap.check(ap.get(now, "server_info", **labels) == 1, "runtime changed during preflight")
+        ap.check(
+            ap.get(now, "uptime_seconds") >= ap.get(before, "uptime_seconds"), "replica restarted"
+        )
+        for name in ("ready", "worker_live", "draining", "prefix_slots", "kv_capacity_tokens"):
+            ap.check(ap.get(now, name) == ap.get(before, name), f"{name} changed during preflight")
+        idle, free = recovery_state(now)
+        stable = stable + 1 if idle else 0
+        if stable == 2:
+            ap.check(
+                counters(now) == expected,
+                "probe counters disagree with SSE, check port pairing and concurrent traffic",
+            )
+            return {
+                "samples": polls,
+                "all_kv_free": free,
+                "verification_ms": 1000 * (loop.time() - started),
+            }
+        # Avoid polling a live replica at high frequency. The global probe budget covers this wait.
+        await asyncio.sleep(0.05)
+
+
 async def inspect(a):
+    ap.check(not a.verify_recovery or a.generate, "--verify-recovery requires --generate")
     ap.check(
         0 < a.port <= 65535 and 0 < a.admin_port <= 65535 and a.port != a.admin_port,
         "provide separate inference and admin ports",
@@ -104,7 +175,12 @@ async def inspect(a):
         for path in ("/livez", "/readyz"):
             await read(admin, path)
         await read(admin, "/v1/models", 404)
-        labels = verify(a, await read(admin, "/metrics"))
+        baseline = ap.parse(await read(admin, "/metrics"))
+        labels = verify_snapshot(a, baseline)
+        if a.verify_recovery:
+            ap.check(recovery_state(baseline)[0], "recovery check needs an idle replica")
+            counters(baseline)
+            ap.get(baseline, "uptime_seconds")
         await read(public, "/metrics", 404)
         models = json.loads(await read(public, "/v1/models"))
         ap.check([m.get("id") for m in models["data"]] == [matrix.MODEL], "unexpected model list")
@@ -125,6 +201,8 @@ async def inspect(a):
                 # A gateway error or a malformed SSE event can contain request material.
                 raise ValueError("generation probe failed") from None
             result["generation"] = {k: row[k] for k in ("m", "ttft_ms", "e2e_ms")}
+            if a.verify_recovery:
+                result["recovery"] = await recovery(admin, baseline, row, labels)
         return result
 
 

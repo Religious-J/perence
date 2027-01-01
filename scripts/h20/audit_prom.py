@@ -6,6 +6,20 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
+ACTIVE = (
+    "requests_in_flight",
+    "admission_used",
+    "waiting_requests",
+    "running_requests",
+    "kv_reserved_tokens",
+    "preparing_requests",
+    "waiting_preparation_requests",
+    "waiting_vision_requests",
+    "oldest_waiting_seconds",
+    "oldest_prefill_seconds",
+    "http_body_reserved_bytes",
+    "image_buffer_reserved_bytes",
+)
 OPERATIONS = {"chat", "prewarm", "realtime", "delete"}
 OUTCOMES = {
     "success",

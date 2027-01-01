@@ -84,7 +84,7 @@ python3 -B scripts/h20/soak.py "${OFFICIAL[@]}" --seconds 1800 --concurrency 64 
 
 `isolation.py` 检查是否返回其他请求的六位编号，另报完全正确、未命中和截断。它只能发现这个数据集能触发的错误。需搭配权重审计、算子逐位对照和业务精度评估。
 
-`service_checks.py` 在独立进程中验证取消、重试、过载、输入、超时、探针与排空路径。可用 `--scenarios rollout admin overload deadline kv_pressure frames` 选取子集。`rollout` 用部署手册的资源限制和示例联合目标启动服务，核对实际生效配置与端口隔离，再跑一次短 SSE 生成。`kv_pressure` 在 4,096 个 KV token、6 个槽位下检查先到的大请求能否获得资源，另测等待中的取消和空间回收。`frames` 使用本地构造的 PNG 检查单请求图像超限、后续图像排队、聚合预算耗尽、恢复和实际编码计数。故意制造的排空超时应得到非零退出，其他正常停止需返回 0。
+`service_checks.py` 在独立进程中验证取消、重试、过载、输入、超时、探针与排空路径。可用 `--scenarios rollout admin overload deadline kv_pressure frames` 选取子集。`rollout` 用部署手册的资源限制和示例联合目标启动服务，核对实际生效配置与端口隔离，再通过 `preflight.py --generate --verify-recovery` 在独立副本上跑一次短 SSE，核对请求用量并连续两次检查资源回收。`kv_pressure` 在 4,096 个 KV token、6 个槽位下检查先到的大请求能否获得资源，另测等待中的取消和空间回收。`frames` 使用本地构造的 PNG 检查单请求图像超限、后续图像排队、聚合预算耗尽、恢复和实际编码计数。故意制造的排空超时应得到非零退出，其他正常停止需返回 0。
 
 `soak.py` 交替使用 256 到 2,048 的多种输入长度，生成预算 32 到 192，覆盖主动断开、无效请求和恢复。每轮结束核对存活、就绪、HTTP 计数、发出量、成功量、KV 空间和资源。内存变化取最后四分之一与第二个四分之一的中位数之差，单次波动与持续增长需分开分析。提供 `--prometheus` 后独立启动一个临时本机 Prometheus，使用临时数据目录和 2 秒抓取周期，核对规则状态及仪表盘查询。未提供的可选系统指标会显式列出。
 

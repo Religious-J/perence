@@ -13,25 +13,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import aiohttp
-import preflight
 
 import matrix
-from audit_prom import check, get, parse
+import preflight
+from audit_prom import ACTIVE, check, get, parse
 
-ACTIVE = (
-    "requests_in_flight",
-    "admission_used",
-    "waiting_requests",
-    "running_requests",
-    "kv_reserved_tokens",
-    "preparing_requests",
-    "waiting_preparation_requests",
-    "waiting_vision_requests",
-    "oldest_waiting_seconds",
-    "oldest_prefill_seconds",
-    "http_body_reserved_bytes",
-    "image_buffer_reserved_bytes",
-)
 CHAT = "/v1/chat/completions"
 
 
@@ -845,6 +831,7 @@ def rollout_config(meta, port, admin):
             "500",
             "10000",
             "--generate",
+            "--verify-recovery",
             *(arg for item in expectations for arg in ("--expect", item)),
         ]
     )
@@ -858,7 +845,12 @@ async def rollout(p):
     check(outcome(samples, "success") == 1, "unexpected request count")
     completed = sum(get(samples, "slo_requests_total", result=k) for k in ("met", "missed"))
     check(completed == 1, "no SLO observation for the canary request")
-    return {"success": 1, "limits": len(result["checked"]), "tokens": result["generation"]["m"]}
+    return {
+        "success": 1,
+        "limits": len(result["checked"]),
+        "tokens": result["generation"]["m"],
+        **result["recovery"],
+    }
 
 
 SCENARIOS = {

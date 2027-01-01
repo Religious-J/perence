@@ -1,8 +1,10 @@
+import asyncio
 import unittest
 
-import preflight as p
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+
+import preflight as p
 
 SNAPSHOT = """perence_server_info{weights="row_fp8",kv="fp8_e4m3",scheduler="h20",draft="3",loader="image"} 1
 perence_draining 0
@@ -87,9 +89,46 @@ class Config(unittest.TestCase):
                 p.limits(["max_in_flight=64", item])
 
 
+def telemetry(success=0, slots=0, **changes):
+    gauges = dict.fromkeys(
+        (
+            "requests_in_flight",
+            "admission_used",
+            "waiting_requests",
+            "running_requests",
+            "kv_reserved_tokens",
+            "preparing_requests",
+            "waiting_preparation_requests",
+            "waiting_vision_requests",
+            "oldest_waiting_seconds",
+            "oldest_prefill_seconds",
+            "http_body_reserved_bytes",
+            "image_buffer_reserved_bytes",
+        ),
+        0,
+    )
+    gauges.update(
+        prefix_slots=slots,
+        kv_capacity_tokens=4096,
+        kv_free_tokens=4096,
+        prompt_tokens_total=6 * success,
+        generation_tokens_total=8 * success,
+        emitted_tokens_total=8 * success,
+        uptime_seconds=1 + success,
+    )
+    gauges.update(changes)
+    return (
+        SNAPSHOT
+        + "".join(f"perence_{k} {value}\n" for k, value in gauges.items())
+        + f'perence_requests_total{{operation="chat",outcome="success"}} {success}\n'
+        + 'perence_requests_total{operation="chat",outcome="error"} 0\n'
+    )
+
+
 class Replica(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.a = options()
+        self.snapshots = []
         self.requests = []
         self.public_metrics = False
         self.redirect = False
@@ -106,7 +145,7 @@ class Replica(unittest.IsolatedAsyncioTestCase):
 
     async def admin(self, request):
         if request.path == "/metrics":
-            return web.Response(text=self.profile)
+            return web.Response(text=self.snapshots.pop(0) if self.snapshots else self.profile)
         if request.path in ("/livez", "/readyz"):
             return web.Response()
         raise web.HTTPNotFound()
@@ -167,6 +206,79 @@ class Replica(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private", str(err.exception))
         self.assertEqual(self.requests, ["/v1/chat/completions"] * 2)
 
+    async def test_recovery_needs_opt_in_and_a_quiet_replica(self):
+        self.a.verify_recovery = True
+        self.profile = telemetry()
+        with self.assertRaises(ValueError):
+            await p.probe(self.a)
+        self.a.generate = True
+        for change in (
+            {"requests_in_flight": 1},
+            {"kv_free_tokens": 3840},
+            {"image_buffer_reserved_bytes": 32},
+            {"preparing_requests": 1},
+        ):
+            self.profile = telemetry(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                await p.probe(self.a)
+        self.profile = SNAPSHOT
+        with self.assertRaises(ValueError):
+            await p.probe(self.a)
+        self.assertEqual(self.requests, [])
+
+    async def test_wait_for_two_settled_snapshots_after_worker_lag(self):
+        self.a.generate = self.a.verify_recovery = True
+        busy = telemetry(1, running_requests=1, kv_reserved_tokens=256)
+        self.snapshots = [telemetry(), busy, telemetry(1), busy, telemetry(1), telemetry(1)]
+        report = await p.probe(self.a)
+        self.assertEqual(self.snapshots, [])
+        self.assertEqual(self.requests, ["/v1/chat/completions"])
+        self.assertEqual(report["recovery"]["samples"], 5)
+        self.assertTrue(report["recovery"]["all_kv_free"])
+        self.assertNotIn("private", str(report))
+
+    async def test_optional_process_samples_can_appear_during_recovery(self):
+        self.a.generate = self.a.verify_recovery = True
+        self.snapshots = [telemetry()]
+        self.profile = telemetry(1) + "perence_process_open_fds 17\n"
+        report = await p.probe(self.a)
+        self.assertEqual(report["recovery"]["samples"], 2)
+
+    async def test_cached_pages_are_not_active_reservations(self):
+        self.a.generate = self.a.verify_recovery = True
+        self.snapshots = [telemetry(slots=4), telemetry(1, slots=4, kv_free_tokens=3840)]
+        self.profile = self.snapshots[-1]
+        report = await p.probe(self.a)
+        self.assertFalse(report["recovery"]["all_kv_free"])
+        self.assertEqual(report["recovery"]["samples"], 2)
+
+    async def test_wrong_target_or_unrelated_work_fails_recovery(self):
+        self.a.generate = self.a.verify_recovery = True
+        for text in [
+            telemetry(),
+            telemetry(2),
+            telemetry(1, prompt_tokens_total=7),
+            telemetry(1, generation_tokens_total=7),
+            telemetry(1, emitted_tokens_total=7),
+            telemetry(1, uptime_seconds=0),
+            telemetry(1, slots=5),
+            telemetry(1).replace("h20", "legacy"),
+            telemetry(1).replace('outcome="error"} 0', 'outcome="error"} 1'),
+        ]:
+            self.snapshots = [telemetry(), text]
+            self.profile = text
+            with self.subTest(case=text[-50:]), self.assertRaises(ValueError):
+                await p.probe(self.a)
+
+    async def test_one_timeout_budget_also_covers_busy_worker(self):
+        self.a.generate = self.a.verify_recovery = True
+        self.snapshots = [telemetry()]
+        self.profile = telemetry(1, kv_reserved_tokens=128)
+        self.a.timeout = 0.25
+        with self.assertRaises(asyncio.TimeoutError):
+            await p.probe(self.a)
+        self.assertEqual(len(self.requests), 1)
+
 
 class Rollout(unittest.TestCase):
     def test_live_scenario_uses_handbook_parameters(self):
@@ -198,3 +310,4 @@ class Rollout(unittest.TestCase):
                 self.assertEqual(expected.slo_ms, [2000, 50, 500, 10000])
                 self.assertEqual(p.limits(expected.expect)["max_in_flight"], 64)
                 self.assertTrue(expected.generate)
+                self.assertTrue(expected.verify_recovery)
