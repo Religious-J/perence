@@ -859,6 +859,13 @@
         },
         {
           "refId": "D",
+          "expr": "rate(perence_kv_admission_pauses_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "等待 KV 回收 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
           "expr": "rate(perence_prefix_evictions_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
           "legendFormat": "前缀淘汰 · {{instance}}",
           "range": true,

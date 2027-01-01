@@ -235,7 +235,12 @@ impl Worker {
             };
             let Some(found) = found else {
                 blocked_kv += 1;
+                let hold = self.schedule.hold_for_kv(job.response.submitted.elapsed());
                 self.waiting.push_back(job);
+                if hold {
+                    self.metrics.engine.kv_hold();
+                    break;
+                }
                 continue;
             };
             job.response.admitted();
@@ -287,6 +292,8 @@ impl Worker {
             self.active.push(s);
             available -= 1;
         }
+        self.schedule
+            .restore_waiters(&mut self.waiting, blocked_kv + blocked_vision);
         self.metrics.engine.blocked(blocked_kv, blocked_vision);
         Ok(())
     }

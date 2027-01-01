@@ -277,6 +277,21 @@ impl PrefillSchedule {
         }
     }
 
+    /// A shorter request can use a free slot during a brief KV shortage.
+    /// Once an earlier request has waited half a second, stop admitting
+    /// behind it until enough pages become available or it is cancelled.
+    pub fn hold_for_kv(self, age: std::time::Duration) -> bool {
+        self == Self::H20 && age >= std::time::Duration::from_millis(500)
+    }
+
+    /// The scan temporarily appends blocked jobs to the tail. If another
+    /// job used the last slot, put those skipped jobs before unvisited work.
+    pub fn restore_waiters<T>(self, queue: &mut std::collections::VecDeque<T>, skipped: usize) {
+        if self == Self::H20 && skipped > 0 {
+            queue.rotate_right(skipped);
+        }
+    }
+
     /// A 1024-row window already fits two short prompts. Increasing it
     /// changes the HC reduction tree and KV tiling without helping a long
     /// prompt finish. Keep the smaller window for a whole such dispatch.

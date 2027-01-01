@@ -601,7 +601,70 @@ async def deadline(p):
     return {"status": 504, "sse": "error+DONE", "ws": "error+reused", "recovered": True}
 
 
+def check_kv_progress(result):
+    check(result["success"] == 23 and result["cancelled"] == 1, "KV pressure recovery failed")
+    check(result["pauses"] > 0, "KV reservation was not protected")
+    check(result["passed"] < 21, "all later requests completed first")
+
+
+async def kv_pressure(p):
+    """An older 4096-token reservation competes with later 1280-token reservations."""
+    initial = await p.metrics()
+    requests = []
+    ends = []
+
+    async def small(i, n):
+        sc = await matrix.request(p.s, p.text[i], n)
+        complete(sc, n)
+        if i >= 3:
+            ends.append(time.perf_counter())
+
+    async def big():
+        async with p.s.post(
+            CHAT, json=body(p.text[2], 3072), headers={"Cache-Control": "no-store"}
+        ) as resp:
+            check(resp.status == 200, f"full KV request got {resp.status}")
+            async for line in resp.content:
+                if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                    continue
+                event = json.loads(line[5:])
+                if any(
+                    (choice.get("delta") or {}).get("content")
+                    for choice in event.get("choices", [])
+                ):
+                    return time.perf_counter()
+            raise ValueError("no first token for the full KV request")
+
+    try:
+        requests.extend(asyncio.create_task(small(i, 384)) for i in (0, 1))
+        await wait_for(p.metrics, lambda x: get(x, "running_requests") == 2)
+        start = time.perf_counter()
+        large = asyncio.create_task(big())
+        requests.append(large)
+        await wait_for(p.metrics, lambda x: get(x, "blocked_kv_requests") > 0)
+        requests.extend(asyncio.create_task(small(i, 128)) for i in range(3, 24))
+        await asyncio.gather(*requests)
+    finally:
+        for task in requests:
+            task.cancel()
+        await asyncio.gather(*requests, return_exceptions=True)
+    final = await wait_for(p.metrics, idle)
+    pauses = ("kv_admission_pauses_total", ())
+    result = {
+        "ttft_ms": 1000 * (large.result() - start),
+        "passed": sum(t < large.result() for t in ends),
+        "success": outcome(final, "success") - outcome(initial, "success"),
+        "cancelled": outcome(final, "cancelled") - outcome(initial, "cancelled"),
+        "pauses": final.get(pauses, 0) - initial.get(pauses, 0),
+        "seconds": time.perf_counter() - start,
+    }
+    print("KV pressure", result, flush=True)
+    check_kv_progress(result)
+    return result
+
+
 SCENARIOS = {
+    "kv_pressure": (kv_pressure, ["--slots", "6", "--capacity", "4096", "--max-in-flight", "32"]),
     "deadline": (deadline, ["--slots", "1", "--inference-timeout-ms", "350"]),
     "tokens": (tokens, ["--slots", "2", "--max-seq-len", "1151", "--max-output-tokens", "129"]),
     "admin": (admin, ["--slots", "2", "--max-http-connections", "1"]),

@@ -8,6 +8,7 @@ pub(crate) struct Engine {
     waiting: AtomicU64,
     waiting_vision: AtomicU64,
     blocked_kv: AtomicU64,
+    kv_pauses: AtomicU64,
     blocked_vision: AtomicU64,
     oldest_waiting_us: AtomicU64,
     oldest_prefill_us: AtomicU64,
@@ -112,6 +113,10 @@ impl Engine {
             &self.resume
         };
         hist.observe(wait.as_micros() as u64);
+    }
+
+    pub(crate) fn kv_hold(&self) {
+        self.kv_pauses.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn deferred(&self) {
@@ -258,6 +263,12 @@ impl Engine {
             "prefix_evictions_total",
             "Prefix evictions for KV capacity.",
             &self.evictions,
+        );
+        counter(
+            t,
+            "kv_admission_pauses_total",
+            "Worker iterations that stopped admission to let an older KV reservation fit.",
+            &self.kv_pauses,
         );
         counter(
             t,

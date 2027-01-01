@@ -41,6 +41,7 @@ class DashboardChecks(unittest.TestCase):
             "perence_prefill_resume_wait_seconds_bucket",
             "perence_inter_token_seconds_bucket",
             "perence_blocked_kv_requests",
+            "perence_kv_admission_pauses_total",
             "perence_blocked_vision_requests",
             "perence_kv_headroom_tokens",
             "perence_max_output_tokens",

@@ -4,6 +4,30 @@ use qwen4_server::qwen4_tokenizer::IMAGE_PAD_ID;
 use std::time::{Duration, Instant};
 
 #[test]
+fn h20_limits_kv_bypass_without_losing_prefix_or_image_order() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    use std::collections::VecDeque;
+
+    assert!(!H20.hold_for_kv(Duration::from_millis(499)));
+    assert!(H20.hold_for_kv(Duration::from_millis(500)));
+    assert!(H20.hold_for_kv(Duration::MAX));
+    assert!(!Legacy.hold_for_kv(Duration::MAX));
+    // A, B could not fit, C was placed into the last GPU slot, D
+    // was never inspected. A and B remain ahead of D next time.
+    let mut q = VecDeque::from(['D', 'A', 'B']);
+    Legacy.restore_waiters(&mut q, 2);
+    assert_eq!(q, ['D', 'A', 'B']);
+    H20.restore_waiters(&mut q, 2);
+    assert_eq!(q, ['A', 'B', 'D']);
+    H20.restore_waiters(&mut q, 0);
+    H20.restore_waiters(&mut q, 3);
+    assert_eq!(q, ['A', 'B', 'D']);
+    q.clear();
+    H20.restore_waiters(&mut q, 0);
+    assert!(q.is_empty());
+}
+
+#[test]
 fn private_snapshots_match_whole_prefixes_and_expire() {
     let mut cache = Prefixes::new(8, 2);
     let now = Instant::now();

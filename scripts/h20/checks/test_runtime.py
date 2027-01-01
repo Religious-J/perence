@@ -7,6 +7,14 @@ import service_checks as sc
 
 
 class TestService(unittest.IsolatedAsyncioTestCase):
+    def test_kv_progress_requires_partial_bypass_and_a_clean_recovery(self):
+        self.assertIn("kv_pressure", sc.SCENARIOS)
+        v = {"pauses": 12, "success": 23, "cancelled": 1, "passed": 4}
+        sc.check_kv_progress(v)
+        for bad in [{"pauses": 0}, {"success": 22}, {"cancelled": 0}, {"passed": 21}]:
+            with self.assertRaises(ValueError):
+                sc.check_kv_progress({**v, **bad})
+
     def test_inference_deadline_handles_error_inside_sse_instead_of_success(self):
         self.assertIn("deadline", sc.SCENARIOS)
         ok = 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'

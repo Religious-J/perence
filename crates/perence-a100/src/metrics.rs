@@ -744,6 +744,8 @@ mod tests {
         m.engine.step(7, 0, elapsed);
         m.engine.evicted();
         m.engine.deferred();
+        m.engine.kv_hold();
+        m.engine.kv_hold();
         m.engine
             .backlog(2, Duration::from_millis(57), Duration::from_millis(1200));
         m.engine.encoded(3, elapsed);
@@ -792,6 +794,7 @@ mod tests {
             "decode_sequences_total 15",
             "prefix_evictions_total 1",
             "prefill_deferrals_total 1",
+            "kv_admission_pauses_total 2",
         ] {
             assert!(
                 text.lines()
