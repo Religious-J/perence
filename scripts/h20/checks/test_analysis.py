@@ -1,4 +1,5 @@
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -90,6 +91,60 @@ class Analysis(unittest.TestCase):
             self.assertEqual(a.match(root, root, 1, 2)["same"], 4)
             self.assertRaises(ValueError, a.match, root, root, 1, 2, subset=5)
             self.assertEqual(a.summarize(data)[1]["ttft50"], 11.5)
+            # Same basename in separate build directories must never silently
+            # merge the two binaries or discard a failed round.
+            second = Path(tmp) / "after"
+            second.mkdir()
+            for child in (root / "r1_c1", root / "r1_c2"):
+                shutil.copytree(child, second / child.name)
+            other_cfg = second / "config.json"
+            other_cfg.write_text(json.dumps(cfg | {"binary": "new"}))
+            rows_path = second / "r1_c1" / "rows.json"
+            values = a.load(rows_path)
+            values["rows"][0]["output_sha"] = "different"
+            values["seconds"] = 0.8
+            rows_path.write_text(json.dumps(values))
+            (rows_path.parent / "summary.json").write_text(
+                json.dumps(a.matrix.summary(values["rows"], 1, 4, 0.8, 1024, 128))
+            )
+            result = a.compare(root, second)
+            self.assertEqual([r["c"] for r in result], [1, 2])
+            self.assertEqual(result[0]["same"], 3)
+            self.assertEqual(result[0]["compared"], 4)
+            self.assertEqual(result[0]["tps_before"], 512)
+            self.assertEqual(result[0]["tps_after"], 640)
+            self.assertAlmostEqual(result[0]["tps_pct"], 25.0)
+            self.assertEqual(result[1]["ttft95_pct"], 0.0)
+            self.assertRaises(ValueError, a.summarize, data + data)
+            for change in [
+                {"kv": "fp8"},
+                {"rounds": 2},
+                {"row": True},
+                {"start": 50},
+                {"depth": 0},
+                {"cases": "2:4"},
+                {"timings": False},
+                {"extra": ["--timings"]},
+                {"skip_warm_batch": True},
+            ]:
+                other_cfg.write_text(json.dumps(cfg | change))
+                self.assertRaises(ValueError, a.compare, root, second)
+            other_cfg.write_text(json.dumps(cfg))
+            values["rows"][0]["prompt"] = "changed"
+            rows_path.write_text(json.dumps(values))
+            self.assertRaises(ValueError, a.compare, root, second)
+            # Two repetitions must preserve integer folder keys and total
+            # counts, even though their arithmetic median may be fractional.
+            values["rows"][0]["prompt"] = "0"
+            rows_path.write_text(json.dumps(values))
+            for folder in (root, second):
+                (folder / "config.json").write_text(json.dumps(cfg | {"rounds": 2}))
+                for c in [1, 2]:
+                    shutil.copytree(folder / f"r1_c{c}", folder / f"r2_c{c}")
+            pair = a.compare(root, second)[0]
+            self.assertEqual((pair["same"], pair["compared"]), (6, 8))
+            self.assertIsInstance(pair["c"], int)
+            self.assertIsInstance(pair["depth"], int)
             summary = dest / "summary.json"
             summary.write_text(json.dumps(a.load(summary) | {"tps": 500.0}))
             self.assertRaises(ValueError, a.read, root, 1, 2)

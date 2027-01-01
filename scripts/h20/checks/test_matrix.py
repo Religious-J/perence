@@ -68,6 +68,25 @@ class Matrix(unittest.TestCase):
         a.depth = 3
         self.assertRaises(ValueError, m.command, a, 1881)
 
+    def test_configuration_preserves_unwarmed_runs(self):
+        a = SimpleNamespace(
+            binary=Path(__file__),
+            image=None,
+            depth=3,
+            kv="bf16",
+            timings=False,
+            extra=[],
+            rounds=2,
+            cases="1:3",
+            input_len=1024,
+            output_len=128,
+            start=0,
+            skip_warm_batch=True,
+        )
+        self.assertTrue(m.configuration(a)["skip_warm_batch"])
+        a.rounds = 0
+        self.assertRaises(ValueError, m.configuration, a)
+
     def test_parse(self):
         self.assertEqual(
             m.parse("1:10,8:32,16:64,32:96,64:192"),

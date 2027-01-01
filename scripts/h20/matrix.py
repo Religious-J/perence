@@ -310,6 +310,25 @@ async def server_process(cmd, log, gpu):
                     raise
 
 
+def configuration(a):
+    if a.rounds < 1:
+        raise ValueError("rounds must be positive")
+    return {
+        "binary": hashlib.sha256(a.binary.read_bytes()).hexdigest(),
+        "row": a.image is not None,
+        "depth": a.depth,
+        "kv": a.kv,
+        "timings": a.timings,
+        "extra": a.extra,
+        "rounds": a.rounds,
+        "cases": a.cases,
+        "input_len": a.input_len,
+        "output_len": a.output_len,
+        "start": a.start,
+        "skip_warm_batch": a.skip_warm_batch,
+    }
+
+
 async def run(a):
     import aiohttp
     from tokenizers import Tokenizer
@@ -326,23 +345,7 @@ async def run(a):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     cmd = command(a, port)
-    (a.output / "config.json").write_text(
-        json.dumps(
-            {
-                "binary": hashlib.sha256(a.binary.read_bytes()).hexdigest(),
-                "row": a.image is not None,
-                "depth": a.depth,
-                "kv": a.kv,
-                "timings": a.timings,
-                "extra": a.extra,
-                "rounds": a.rounds,
-                "cases": a.cases,
-                "input_len": a.input_len,
-                "output_len": a.output_len,
-                "start": a.start,
-            }
-        )
-    )
+    (a.output / "config.json").write_text(json.dumps(configuration(a)))
     log = a.output / "server.log"
     async with (
         server_process(cmd, log, a.gpu) as proc,

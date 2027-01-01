@@ -148,12 +148,53 @@ def summarize(data):
         groups[(r["experiment"], r["c"])].append(r)
     out = []
     for group in groups.values():
+        check(len({x["round"] for x in group}) == len(group), "duplicate experiment and round")
         row = dict(group[0])
         for k, v in row.items():
-            if type(v) in (int, float) and k != "round":
+            # Stable dimensions, notably the directory key c, must
+            # remain integers when the number of repetitions is even.
+            if type(v) in (int, float) and k != "round" and any(s[k] != v for s in group):
                 row[k] = median(s[k] for s in group)
         row.pop("round")
         row["rounds"] = len(group)
+        out.append(row)
+    return out
+
+
+def compare(before, after):
+    """Median of round summaries, counting matched outputs over all observations."""
+    configs = [load(root / "config.json") for root in (before, after)]
+    for cfg in configs:
+        cfg.pop("binary", None)
+    check(configs[0] == configs[1], "configuration mismatch")
+    check(configs[0]["rounds"] > 0, "no repetitions")
+    left, right = [summarize(grid(root)) for root in (before, after)]
+    out = []
+    for old, new in zip(left, right, strict=True):
+        level = old["c"]
+        matches = Counter()
+        for rep in range(1, old["rounds"] + 1):
+            matches.update(match(before, after, rep, level))
+        row = {
+            key: old[key]
+            for key in (
+                "format",
+                "depth",
+                "kv",
+                "timings",
+                "input_len",
+                "output_len",
+                "c",
+                "rounds",
+                "requests",
+            )
+        }
+        row.update(compared=matches.pop("n"), **matches)
+        for name in ("tps", "decode50", "ttft50", "ttft95", "tpot95", "gap95", "end95"):
+            x, y = old[name], new[name]
+            row[name + "_before"] = x
+            row[name + "_after"] = y
+            row[name + "_pct"] = (y / x - 1) * 100 if x else None
         out.append(row)
     return out
 
@@ -171,10 +212,20 @@ if __name__ == "__main__":
     args.add_argument("runs", nargs="+", type=Path)
     args.add_argument("--csv", type=Path)
     args.add_argument("--raw", action="store_true")
+    args.add_argument(
+        "--paired", action="store_true", help="Validate two matched runs in before/after order"
+    )
     parsed = args.parse_args()
-    data = [x for d in parsed.runs for x in grid(d)]
-    if not parsed.raw:
-        data = summarize(data)
+    if parsed.paired:
+        if parsed.raw or len(parsed.runs) != 2:
+            args.error("--paired requires exactly two runs without --raw")
+        data = compare(*parsed.runs)
+    else:
+        if len({d.name for d in parsed.runs}) != len(parsed.runs):
+            args.error("use unique experiment basenames or --paired")
+        data = [x for d in parsed.runs for x in grid(d)]
+        if not parsed.raw:
+            data = summarize(data)
     cols = [
         "experiment",
         "c",
@@ -188,7 +239,24 @@ if __name__ == "__main__":
         "first_ttft50",
         "remaining_ttft50",
     ]
-    if data[0]["timings"]:
+    if parsed.paired:
+        cols = [
+            "format",
+            "depth",
+            "kv",
+            "c",
+            "compared",
+            "same",
+            "same_spec",
+            "tps_pct",
+            "decode50_pct",
+            "ttft50_pct",
+            "ttft95_pct",
+            "tpot95_pct",
+            "gap95_pct",
+            "end95_pct",
+        ]
+    elif data[0]["timings"]:
         cols += ["incomplete_peak", "fragments", "pre_s", "mixed_s", "decode_s"]
     print(*cols)
     for row in data:
