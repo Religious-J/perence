@@ -86,13 +86,26 @@ pub(crate) fn overlap_many<T>(maps: &[&[u8]], warm: bool, upload: impl FnOnce() 
 }
 
 #[cfg(test)]
+fn cold_anon(bytes: usize) -> memmap2::MmapMut {
+    let mem = memmap2::MmapMut::map_anon(bytes).unwrap();
+    // On THP=always a fault next door can populate this fresh mapping
+    // between mmap and MADV_NOHUGEPAGE. Splitting the huge page alone
+    // leaves the shared zero pages resident. Start from known cold pages.
+    mem.advise(memmap2::Advice::NoHugePage).unwrap();
+    // SAFETY: fresh private anonymous memory with no outstanding references
+    // or contents to preserve. Never apply this to checkpoint mappings.
+    unsafe { mem.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) }.unwrap();
+    mem
+}
+
+#[cfg(test)]
 mod tests {
     use memmap2::MmapMut;
 
     #[test]
     fn only_whole_resident_spans_can_be_prepared() {
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-        let mut memory = MmapMut::map_anon(page * 6).unwrap();
+        let mut memory = super::cold_anon(page * 6);
         memory[page] = 71;
         memory[page * 2] = 9;
         let memory = memory.make_read_only().unwrap();
@@ -150,8 +163,7 @@ mod tests {
     #[test]
     fn requested_read_ahead_visits_nonresident_spans_after_fast_upload() {
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-        let memory = MmapMut::map_anon((33 << 20) + 3 * page)
-            .unwrap()
+        let memory = super::cold_anon((33 << 20) + 3 * page)
             .make_read_only()
             .unwrap();
         assert!(!super::resident(&memory));
@@ -441,8 +453,8 @@ mod mapped_tests {
     fn mapping_respects_cold_start_policy_and_rollback() {
         use super::{PleState, ple_state};
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-        let a = memmap2::MmapMut::map_anon(3 * page).unwrap().make_read_only().unwrap();
-        let mut b = memmap2::MmapMut::map_anon(3 * page).unwrap();
+        let a = super::cold_anon(3 * page).make_read_only().unwrap();
+        let mut b = super::cold_anon(3 * page);
         b[page * 2] = 31;
         let b = b.make_read_only().unwrap();
         assert_eq!(ple_state(std::slice::from_ref(&a)), PleState::Cold);
@@ -461,7 +473,7 @@ mod mapped_tests {
 
     #[test]
     fn upload_once_error_preserved_and_hint_window_starts_after_upload() {
-        let memory = memmap2::MmapMut::map_anon(1 << 20).unwrap().make_read_only().unwrap();
+        let memory = super::cold_anon(1 << 20).make_read_only().unwrap();
         let maps = [memory];
         let mut hints = PleHints::new(&maps).unwrap();
         let mut calls = 0;
@@ -481,9 +493,12 @@ mod mapped_tests {
     fn map_only_present_pages_including_partial_edges() {
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
         let n = 1029;
-        let mut mem = memmap2::MmapMut::map_anon(page * n).unwrap();
-        // The test needs isolated 4 KiB pages even on hosts with THP=always.
-        mem.advise(memmap2::Advice::NoHugePage).unwrap();
+        let mut mem = super::cold_anon(page * n);
+        let mut flags = vec![0u8; n];
+        // SAFETY: mem spans exactly n pages, flags holds one byte per page.
+        let rc = unsafe { libc::mincore(mem.as_mut_ptr().cast(), mem.len(), flags.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        assert!(flags.iter().all(|flag| flag & 1 == 0));
         for i in [0, 1023, 1026, 1028] {
             mem[i * page + 101] = 1;
         }
