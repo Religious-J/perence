@@ -8,6 +8,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import statistics
@@ -76,7 +77,9 @@ def audit_wave(rows, delta):
 def drift(points):
     """Window medians after the initial high-water mark. Report, never hide, growth."""
     result = {}
-    for key in ("rss_kib", "fds", "gpu_mib"):
+    components = ("anon_kib", "file_kib", "shared_kib", "swap_kib")
+    optional = [k for k in components if all(k in p for p in points)]
+    for key in ("rss_kib", "fds", "gpu_mib", *optional):
         series = [p[key] for p in points]
         width = len(series) // 4
         delta = None
@@ -123,6 +126,34 @@ def dashboard_queries():
     return list(dict.fromkeys(expressions))
 
 
+# An unlimited quota, v1-only kernel or unavailable controller has no
+# corresponding series. Only explicitly known, absent metrics are optional.
+OPTIONAL = {
+    "cgroup_memory_usage_bytes",
+    "cgroup_memory_cache_bytes",
+    "cgroup_memory_anonymous_bytes",
+    "cgroup_memory_limit_bytes",
+    "cgroup_memory_limit_hits_total",
+    "cgroup_oom_kills_total",
+    "cgroup_cpu_quota_cores",
+    "cgroup_cpu_periods_total",
+    "cgroup_cpu_throttled_periods_total",
+    "cgroup_cpu_throttled_seconds_total",
+    "process_anonymous_memory_bytes",
+    "process_file_memory_bytes",
+    "process_peak_resident_memory_bytes",
+    "process_locked_memory_bytes",
+    "process_shared_memory_bytes",
+    "process_swap_bytes",
+    "process_max_fds",
+}
+
+
+def unavailable(expr, samples):
+    names = set(re.findall(r"\bperence_([a-zA-Z0-9_]+)\b", expr))
+    return names <= OPTIONAL and any((k, ()) not in samples for k in names)
+
+
 def check_process(sample):
     ap.check(
         all(math.isfinite(v) for v in sample.values())
@@ -144,15 +175,29 @@ def verify_group(rules, up, worker):
     )
 
 
+def proc_memory(status):
+    fields = {
+        "VmRSS:": "rss_kib",
+        "RssAnon:": "anon_kib",
+        "RssFile:": "file_kib",
+        "RssShmem:": "shared_kib",
+        "VmSwap:": "swap_kib",
+    }
+    stats = {}
+    for line in status.splitlines():
+        parts = line.split()
+        if parts and parts[0] in fields:
+            ap.check(
+                len(parts) == 3 and parts[2] == "kB" and parts[1].isdigit(), "invalid RSS component"
+            )
+            stats[fields[parts[0]]] = int(parts[1])
+    ap.check("rss_kib" in stats, "no RSS field")
+    return stats
+
+
 def resources(pid, gpu):
     proc = Path("/proc") / str(pid)
-    rss = int(
-        next(
-            line.split()[1]
-            for line in (proc / "status").read_text().splitlines()
-            if line.startswith("VmRSS:")
-        )
-    )
+    memory = proc_memory((proc / "status").read_text())
     result = subprocess.check_output(
         [
             "nvidia-smi",
@@ -168,7 +213,7 @@ def resources(pid, gpu):
         int(mem) for row in result.splitlines() for p, mem in [row.split(",")] if int(p) == pid
     ]
     ap.check(len(usage) == 1, "could not identify server GPU memory")
-    return {"rss_kib": rss, "fds": len(list((proc / "fd").iterdir())), "gpu_mib": usage[0]}
+    return {**memory, "fds": len(list((proc / "fd").iterdir())), "gpu_mib": usage[0]}
 
 
 @asynccontextmanager
@@ -207,7 +252,7 @@ async def observe(p, binary):
                     raise
 
 
-async def observed(url):
+async def observed(url, samples):
     async with aiohttp.ClientSession(
         url, trust_env=False, timeout=aiohttp.ClientTimeout(total=5)
     ) as session:
@@ -239,14 +284,18 @@ async def observed(url):
         }
         check_process(sample)
         queries = dashboard_queries()
+        missing = []
         for expr in queries:
             # Empty histograms may have NaN values but must still have series.
             result = await api("query", query=expr)
-            ap.check(result["result"], f"empty dashboard query: {expr}")
+            if not result["result"]:
+                ap.check(unavailable(expr, samples), f"empty dashboard query: {expr}")
+                missing.append(expr)
         alerts = sorted(a["labels"]["alertname"] for a in (await api("alerts"))["alerts"])
         return {
             "healthy_rules": len(rules),
             "dashboard_queries": len(queries),
+            "empty_optional_queries": missing,
             "process": sample,
             "up": up,
             "worker": worker,
@@ -353,7 +402,7 @@ async def run(a):
                     },
                 )
                 if url:
-                    report["prometheus"] = await observed(url)
+                    report["prometheus"] = await observed(url, await p.metrics())
                 await matrix.snapshot(p.admin, p.dest / "after.prom")
         p.proc.terminate()
         await p.exit()

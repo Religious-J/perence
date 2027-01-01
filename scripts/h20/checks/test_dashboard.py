@@ -53,6 +53,13 @@ class DashboardChecks(unittest.TestCase):
             "perence_process_open_fds",
             "perence_process_resident_memory_bytes",
             "perence_process_cpu_seconds_total",
+            "perence_process_anonymous_memory_bytes",
+            "perence_process_file_memory_bytes",
+            "perence_cgroup_memory_cache_bytes",
+            "perence_cgroup_memory_anonymous_bytes",
+            "perence_cgroup_memory_limit_bytes",
+            "perence_cgroup_cpu_throttled_periods_total",
+            "perence_cgroup_oom_kills_total",
             "perence_server_info",
             "perence_startup_duration_seconds",
             "perence_queue_timeout_seconds",
@@ -62,6 +69,18 @@ class DashboardChecks(unittest.TestCase):
             "perence_vision_encode_seconds_bucket",
         ):
             self.assertIn(key, expr)
+
+    def test_cgroup_unavailable_is_explicit_and_typo_cannot_pass(self):
+        s = {("cgroup_memory_cache_bytes", ()): 120}
+        for name in ("cgroup_oom_kills_total", "cgroup_cpu_quota_cores", "process_swap_bytes"):
+            self.assertTrue(soak.unavailable(f'perence_{name}{{job="perence-h20"}}', s))
+        self.assertFalse(
+            soak.unavailable(
+                "rate(perence_cgroup_oom_kills_total[5m])", {("cgroup_oom_kills_total", ()): 0}
+            )
+        )
+        for name in ("cgroup_memory_cache_bytes", "cgroup_cpu_typo", "worker_live"):
+            self.assertFalse(soak.unavailable(f'perence_{name}{{job="perence-h20"}}', s))
 
     def test_linux_process_sample_must_be_fresh_and_healthy(self):
         good = {"age": 0.5, "rss": 1500, "threads": 5, "fds": 40, "errors": 0}

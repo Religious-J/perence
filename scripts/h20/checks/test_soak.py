@@ -51,6 +51,25 @@ class TestSoak(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 soak.audit_wave(batch, bad)
 
+    def test_mapped_file_growth_is_separate_from_anonymous_memory(self):
+        raw = "VmRSS:\t128 kB\nRssAnon: 57 kB\nRssFile: 70 kB\nRssShmem: 1 kB\nVmSwap: 0 kB\n"
+        x = soak.proc_memory(raw)
+        self.assertEqual(
+            x, {"rss_kib": 128, "anon_kib": 57, "file_kib": 70, "shared_kib": 1, "swap_kib": 0}
+        )
+        self.assertEqual(soak.proc_memory("VmRSS: 32 kB\n"), {"rss_kib": 32})
+        for bad in ["", "VmRSS: 32 MB", "VmRSS: -1 kB"]:
+            with self.assertRaises(ValueError):
+                soak.proc_memory(bad)
+        points = [
+            dict(x, rss_kib=128 + i, file_kib=70 + i, fds=4, gpu_mib=44000) for i in range(40)
+        ]
+        result = soak.drift(points)
+        self.assertEqual(result["anon_kib"]["tail_delta"], 0)
+        self.assertEqual(result["file_kib"]["tail_delta"], 20)
+        del points[0]["file_kib"]
+        self.assertNotIn("file_kib", soak.drift(points))
+
     def test_leak_summary_separates_warmup_from_growth(self):
         points = [{"rss_kib": 22, "fds": 20, "gpu_mib": 2048}] + [
             {"rss_kib": 100 + n, "fds": 6, "gpu_mib": 41462} for n in range(18)
@@ -77,7 +96,10 @@ class TestSoak(unittest.TestCase):
 
     def test_prometheus_health_rejects_missing_series_and_failed_evaluations(self):
         rules = [{"health": "ok", "name": name} for name in sorted(soak.rule_names())]
-        self.assertEqual(len(rules), 20)
+        self.assertEqual(len(rules), 23)
+        self.assertIn("PerenceCgroupAnonymousPressure", soak.rule_names())
+        self.assertIn("PerenceCpuThrottling", soak.rule_names())
+        self.assertIn("PerenceCgroupOomKilled", soak.rule_names())
         self.assertIn("PerenceSlowConsumers", soak.rule_names())
         self.assertIn("PerenceDescriptorPressure", soak.rule_names())
         soak.verify_group(rules, 1, 1)

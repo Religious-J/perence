@@ -260,3 +260,41 @@ tests:
       - eval_time: 5m
         alertname: PerenceAdmissionPressure
         exp_alerts: []
+  - interval: 15s
+    input_series:
+      - series: 'perence_cgroup_memory_usage_bytes{job="perence-h20",instance="file"}'
+        values: '999+0x40'
+      - series: 'perence_cgroup_memory_limit_bytes{job="perence-h20",instance="file"}'
+        values: '1000+0x40'
+      - series: 'perence_cgroup_memory_anonymous_bytes{job="perence-h20",instance="file"}'
+        values: '10+0x40'
+      - series: 'perence_cgroup_memory_limit_bytes{job="perence-h20",instance="hot"}'
+        values: '1000+0x40'
+      - series: 'perence_cgroup_memory_anonymous_bytes{job="perence-h20",instance="hot"}'
+        values: '900+0x40'
+      - series: 'perence_cgroup_oom_kills_total{job="perence-h20",instance="victim"}'
+        values: '0+0x17 1+0x22'
+      - series: 'perence_cgroup_cpu_periods_total{job="perence-h20",instance="hot"}'
+        values: '0+150x40'
+      - series: 'perence_cgroup_cpu_throttled_periods_total{job="perence-h20",instance="hot"}'
+        values: '0+50x40'
+      - series: 'perence_cgroup_cpu_periods_total{job="perence-h20",instance="idle"}'
+        values: '0+0x40'
+      - series: 'perence_cgroup_cpu_throttled_periods_total{job="perence-h20",instance="idle"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PerenceCgroupAnonymousPressure
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: hot, severity: warning}
+            exp_annotations: {summary: "Anonymous memory exceeds 85% of the cgroup limit on hot"}
+      - eval_time: 6m
+        alertname: PerenceCgroupOomKilled
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: victim, severity: critical}
+            exp_annotations: {summary: "OOM kill in the serving cgroup on victim"}
+      - eval_time: 6m
+        alertname: PerenceCpuThrottling
+        exp_alerts:
+          - exp_labels: {job: perence-h20, instance: hot, severity: warning}
+            exp_annotations: {summary: "CPU throttled in over 25% of bandwidth periods on hot"}

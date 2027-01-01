@@ -131,3 +131,26 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Process samples stale or unavailable on {{ $labels.instance }}"
+      # Mapped PLE pages and reclaimable file cache can fill memory.current.
+      # Page only on sustained anonymous pressure or an actual v2 OOM kill.
+      - alert: PerenceCgroupAnonymousPressure
+        expr: |
+          perence_cgroup_memory_anonymous_bytes{job="perence-h20"}
+          / perence_cgroup_memory_limit_bytes{job="perence-h20"} > 0.85
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Anonymous memory exceeds 85% of the cgroup limit on {{ $labels.instance }}"
+      - alert: PerenceCgroupOomKilled
+        expr: increase(perence_cgroup_oom_kills_total{job="perence-h20"}[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "OOM kill in the serving cgroup on {{ $labels.instance }}"
+      - alert: PerenceCpuThrottling
+        expr: |
+          rate(perence_cgroup_cpu_throttled_periods_total{job="perence-h20"}[5m])
+          / rate(perence_cgroup_cpu_periods_total{job="perence-h20"}[5m]) > 0.25
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "CPU throttled in over 25% of bandwidth periods on {{ $labels.instance }}"
