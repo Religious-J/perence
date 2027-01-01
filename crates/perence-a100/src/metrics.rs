@@ -11,6 +11,10 @@ use std::{
     time::Instant,
 };
 
+#[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(all(target_os = "linux", test))]
+mod cgroup_tests;
 mod engine;
 mod info;
 pub(crate) use info::RuntimeInfo;

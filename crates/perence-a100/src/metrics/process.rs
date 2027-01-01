@@ -1,6 +1,6 @@
 //! Periodic Linux process counters. Scrapes use a cached value. No GPU
 //! work, directory traversal or kernel queries on the request path.
-use super::{counter, family, gauge};
+use super::{cgroup::Container, counter, family, gauge};
 use std::{
     fmt::Write,
     fs,
@@ -14,6 +14,13 @@ use std::{
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
     pub(super) rss: u64,
+    anonymous: Option<u64>,
+    file: Option<u64>,
+    shared: Option<u64>,
+    peak: Option<u64>,
+    locked: Option<u64>,
+    swap: Option<u64>,
+    container: Container,
     pub(super) threads: u64,
     pub(super) fds: u64,
     pub(super) limit: Option<u64>,
@@ -31,12 +38,15 @@ impl Snapshot {
                 .find_map(|line| line.strip_prefix(name))
                 .map(str::trim)
         };
-        let rss = field("VmRSS:")?
-            .strip_suffix("kB")?
-            .trim()
-            .parse::<u64>()
-            .ok()?
-            .checked_mul(1024)?;
+        let kib = |key| {
+            field(key)?
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        };
+        let rss = kib("VmRSS:")?;
         let threads = field("Threads:")?.parse().ok()?;
         let soft = limits
             .lines()
@@ -49,6 +59,13 @@ impl Snapshot {
         };
         Some(Self {
             rss,
+            anonymous: kib("RssAnon:"),
+            file: kib("RssFile:"),
+            shared: kib("RssShmem:"),
+            peak: kib("VmHWM:"),
+            locked: kib("VmLck:"),
+            swap: kib("VmSwap:"),
+            container: Container::default(),
             threads,
             fds,
             limit,
@@ -73,12 +90,14 @@ impl Snapshot {
         if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) } != 0 {
             return None;
         }
-        Self::parse(
+        let mut snapshot = Self::parse(
             &status,
             &limits,
             fds,
             t.tv_sec as f64 + t.tv_nsec as f64 / 1e9,
-        )
+        )?;
+        snapshot.container = Container::read();
+        Some(snapshot)
     }
 }
 
@@ -124,6 +143,43 @@ impl Process {
             "Linux resident memory including mapped file pages.",
             s.rss,
         );
+        for (key, help, value) in [
+            (
+                "process_anonymous_memory_bytes",
+                "Anonymous resident memory.",
+                s.anonymous,
+            ),
+            (
+                "process_file_memory_bytes",
+                "File-backed resident memory, including mapped checkpoint pages.",
+                s.file,
+            ),
+            (
+                "process_shared_memory_bytes",
+                "Shared resident memory.",
+                s.shared,
+            ),
+            (
+                "process_peak_resident_memory_bytes",
+                "Resident high-water mark.",
+                s.peak,
+            ),
+            (
+                "process_locked_memory_bytes",
+                "Locked virtual memory.",
+                s.locked,
+            ),
+            (
+                "process_swap_bytes",
+                "Swapped private anonymous memory.",
+                s.swap,
+            ),
+        ] {
+            if let Some(n) = value {
+                gauge(t, key, help, n)
+            }
+        }
+        s.container.render(t);
         gauge(t, "process_threads", "Threads in this process.", s.threads);
         gauge(t, "process_open_fds", "Open file descriptors.", s.fds);
         if let Some(value) = s.limit {

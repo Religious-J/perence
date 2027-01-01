@@ -72,3 +72,35 @@ async fn live_process_sampling_is_cached_and_failure_keeps_the_last_snapshot() {
     );
     assert!(!after.contains("/proc/"));
 }
+
+#[test]
+fn file_backed_ple_and_anonymous_rss_are_separate_when_reported() {
+    let m = Metrics::default();
+    let status = "VmRSS:\t180 kB\nRssAnon: 27 kB\nRssFile: 143 kB\nRssShmem: 10 kB\nVmHWM: 777 kB\nVmSwap: 1 kB\nVmLck: 0 kB\nThreads: 3\n";
+    let limits = "Max open files 4000 5000 files";
+    m.process.publish(Snapshot::parse(status, limits, 71, 2.3));
+    let render = || m.render(true, 2, 4, 0, 6, Duration::from_secs(60));
+    let first = render();
+    for (key, v) in [
+        ("resident_memory", 180),
+        ("anonymous_memory", 27),
+        ("file_memory", 143),
+        ("shared_memory", 10),
+        ("peak_resident_memory", 777),
+        ("swap", 1),
+        ("locked_memory", 0),
+    ] {
+        assert!(
+            first.contains(&format!("perence_process_{key}_bytes {}\n", v * 1024)),
+            "{key}"
+        );
+    }
+    let bad = status
+        .replace("143 kB", "143 MB")
+        .replace("777 kB", "18446744073709551615 kB");
+    m.process.publish(Snapshot::parse(&bad, limits, 71, 2.3));
+    let after = render();
+    assert!(!after.contains("perence_process_file_memory_bytes"));
+    assert!(!after.contains("perence_process_peak_resident_memory_bytes"));
+    assert!(after.contains("perence_process_anonymous_memory_bytes 27648\n"));
+}
