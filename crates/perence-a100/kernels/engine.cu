@@ -601,7 +601,9 @@ struct Engine:Device {
         auto *row_q=xq;
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
-        auto ws=hopper::experts::layout(workspace,m,l.gu.block128);
+        const bool native_row=h20.row && !l.gu.block128 && !l.shared_gu.bf16;
+        dispatch.h20_prefill=native_row && hopper::experts::compact_prompt(m);
+        auto ws=hopper::experts::layout(workspace,m,l.gu.block128 || dispatch.h20_prefill);
         if(l.shared_gu.bf16) {
             // The final m rows of terms are reserved for shared Down. Routed
             // activation packing, sorting and Down never overlap this range.
@@ -650,7 +652,7 @@ struct Engine:Device {
         } else {
             a100_project(*this,x,l.router,low,m,256);
         }
-        dispatch.h20_row=h20.row && hopper::experts::warp_rows(m) && !l.gu.block128 && !l.shared_gu.bf16;
+        dispatch.h20_row=native_row && hopper::experts::warp_rows(m);
         if(!dispatch.prepared) dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
                                                 ws,l.gu.block128,dispatch.h20_row);
         if(l.gu.block128) dispatch.block_input=x;
