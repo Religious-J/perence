@@ -1,5 +1,10 @@
 # Qwen4 on one H100 SXM or H20-3e
 
+For H20 rollout, telemetry, limits and shutdown, see the
+[serving guide](../../deploy/h20/README.md). For isolated HTTP load tests,
+latency analysis, Prometheus reconciliation and soak tests, see the
+[validation guide](../../scripts/h20/README.md).
+
 ## Official Qwen4-35B-A3B-FP8 on H20-3e
 
 The Hopper backend also supports a single H20-3e with 78 SMs. For the official
@@ -59,12 +64,23 @@ expert. CUDA graphs use stable, engine-owned staging for greedy requests.
 Other lengths, sampling and FP8 KV use the regular code wherever an
 optimization's preconditions fail.
 
-The split output projection and the packed prompt projection require cuBLAS
-version `130101` to preserve the validated reduction order. The latter also
-requires one full prompt of 256–1,024 rows, divisible by 16. Set
-`PERENCE_H20_VERIFY=0` to disable this round of H20 optimizations including
-resident PLE mapping, while keeping the draft model enabled. Set
-`PERENCE_RESIDENT_PLE=0` to disable just the PLE mapping worker.
+The split output projection and BF16 packed prompt projections require
+cuBLAS version `130101` to preserve the validated reduction order. They
+cover single prompts of 256–1,024 rows in multiples of 16 and eligible
+uniform packed prompt spans up to 2,048 prompt rows. Ragged batches and
+unsupported shapes use the existing fallbacks.
+
+On H20-3e both FP8 formats can use the automatic prefill scheduler,
+including a window of up to 2,048 prompt rows after reserving verifier
+space. Short prompts retain the smaller scheduling window. A visual
+prompt with exclusive encoder input can advance by up to 1,024 rows
+in a mixed step. Compare with `--legacy-scheduler` for a rollback.
+An explicit `--active-chunk` also disables automatic H20 scheduling.
+
+Set `PERENCE_H20_VERIFY=0` for diagnosis of architecture-specific paths
+and resident PLE mapping while keeping the draft model enabled. Set
+`PERENCE_RESIDENT_PLE=0` to disable just the PLE mapping worker. Scheduler
+selection is independent of these environment settings.
 
 Run the CUDA suite on an idle Hopper GPU from the repository root. Use a
 fresh output directory and an existing row-scaled image for the vision and
@@ -78,7 +94,7 @@ python3 crates/perence-a100/scripts/check_cuda.py "$OUT" --hopper --image "$ROW_
 
 ## Row-scaled H8 with DFlash2
 
-This engine runs Qwen4-35B-A3B and DFlash2 (a small model that drafts several tokens for Qwen4 to check) on a single H100 SXM. It uses FP8 (eight-bit floating point) for large matrix products and for the attention cache (the keys and values stored for previously read tokens). The router (which selects experts), normalization and recurrent state (the running memory of earlier tokens) keep higher precision.
+This engine runs Qwen4-35B-A3B and DFlash2 (a small model that drafts several tokens for Qwen4 to check) on a single H100 SXM or H20-3e. It uses FP8 (eight-bit floating point) for large matrix products and for the attention cache (the keys and values stored for previously read tokens). The router (which selects experts), normalization and recurrent state (the running memory of earlier tokens) keep higher precision.
 
 ## Build and pack
 

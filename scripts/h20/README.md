@@ -1,0 +1,91 @@
+# H20 单卡验证手册
+
+从仓库根目录运行，先按 [服务上线手册](../../deploy/h20/README.md) 构建。脚本只启动并停止自己的本地测试进程。每次只使用一张空闲卡。每轮使用新输出目录，权限设为仅本人可读。脚本会记录输入和输出摘要、并发、耗时、运行日志和可用的指标快照。
+
+## 输入
+
+使用 Python 3.10 以上、CUDA 环境、`nvidia-smi`。下例假定已设置 `MODEL`、`DRAFT`、`ROW_H8`。需要能独立编码的 Hugging Face tokenizer JSON，默认读 `$MODEL/tokenizer-compat/tokenizer.json`。如果目录只包含原始 tiktoken 数据，可用 `--tokenizer /path/to/tokenizer.json` 指向与模型匹配的等价文件。脚本逐请求核对输入长度和缓存命中情况。
+
+```bash
+python3 -m pip install aiohttp tokenizers prometheus-client
+(cd scripts/h20 && python3 -B -m unittest discover -s checks)
+umask 077
+RUN=$(mktemp -d)
+BIN=$PWD/target/release/perence-h100
+COMMON=(--binary "$BIN" --model "$MODEL" --gpu 0)
+OFFICIAL=("${COMMON[@]}" --draft "$DRAFT")
+ROW=("${COMMON[@]}" --image "$ROW_H8")
+```
+
+## 固定并发和延迟分解
+
+```bash
+python3 -B scripts/h20/matrix.py "${OFFICIAL[@]}" --depth 3 --kv bf16 \
+  --cases 1:24,8:32,16:64,32:96,64:192 --rounds 2 --output "$RUN/official"
+python3 -B scripts/h20/matrix.py "${ROW[@]}" --depth 3 --kv bf16 \
+  --cases 1:24,8:32,16:64,32:96,64:192 --rounds 2 --output "$RUN/row"
+python3 -B scripts/h20/analysis.py "$RUN/official" "$RUN/row" --csv "$RUN/results.csv"
+python3 -B scripts/h20/audit_prom.py "$RUN/official" "$RUN/row"
+```
+
+- `并发:总请求` 形式的每档有独立预热，第二轮逆序。只比较相同输入、轮次、并发和请求数，尤其注意单并发的输入分布会影响草稿接受率。
+- 默认输入 1,024、输出 128，贪心，关闭思考和前缀复用，完整词表，DFlash2 上限 3。用 `--depth 0` 测无草稿，`--kv fp8` 测 FP8 E4M3 KV。分组对比时只变更一个条件。
+- `tps` 是所有成功输出 token 数除以从发起到全部完成的时间。`decode50` 是各请求的 `(输出长度−1)/(末个内容块时间−首个内容块时间)` 的中位数。两者都使用客户端 SSE 时间。TTFT 取第一个非空内容块，TPOT 用同一时间区间，`gap95` 是每请求最大内容块间隔的 P95，`end95` 是端到端 P95。延迟单位为毫秒。P95、P99 使用向上取整的样本序号。
+- `--timings` 单独打开，记录每步预填充、混合、解码和分块，方便核对调度。带跟踪的运行单独汇报。可在命令最后追加 `--extra --legacy-scheduler` 比较旧策略。校验实际输出数量、各类请求终态、接受量、步骤计数及 KV 边界。
+- 旧版缺少 `/metrics` 时仍可做客户端矩阵对比。指标核账只对能导出相关样本的版本运行。
+
+对照两个构建时，在同一机器上使用同一版压测脚本。设置 `OLD_BIN` 为基线二进制，保持模型、KV、请求、运行参数和预热一致。
+
+```bash
+python3 -B scripts/h20/matrix.py --binary "$OLD_BIN" --model "$MODEL" --draft "$DRAFT" \
+  --depth 3 --kv bf16 --cases 1:24,8:32,16:64,32:96,64:192 --rounds 2 --output "$RUN/baseline"
+python3 -B scripts/h20/analysis.py --paired "$RUN/baseline" "$RUN/official" --csv "$RUN/paired.csv"
+```
+
+`--paired` 会逐轮核对输入摘要、长度和停止原因。各轮独立计算分位数，再取各轮中位数。`_pct` 是新值相对旧值的变化百分比，延迟为负代表缩短。`same` 是两侧输出文本摘要一致的次数，`same_spec` 是响应里的投机统计一致次数，分母为 `compared`。这些计数覆盖所有轮次，不能替代精度评估。压测配置不含模型路径或内容摘要，仍需自行核实两次加载的是同一份模型。
+
+## 单并发解码分析
+
+使用包含 `nsys` 的 Linux 环境，在空闲 H20 上运行。下面的采集只把两条测试请求写入追踪，预热和前十条请求不计入内核统计。另测逐行 FP8、关闭投机时替换为对应参数。
+
+```bash
+python3 -B scripts/h20/nsys_decode.py capture "${OFFICIAL[@]}" --depth 3 --kv bf16 --output "$RUN/nsys"
+python3 -B scripts/h20/nsys_decode.py report "$RUN/nsys" --out "$RUN/steps.csv"
+```
+
+`capture` 生成的 `steps.csv` 可由 `report` 离线重算，输出路径必须未被占用。每个完整解码步骤从目标模型的嵌入算子开始，截止到最后一次词表读出。投机上限 3 时只取有 3 个候选的完整四行验证步骤。未计入草稿执行、提交、HTTP 或上下文预填充。
+
+各组按单条 CUDA 流上相邻内核的启动时差分摊微秒，最后一个内核计自身耗时。前一内核对应的区间包含启动间隙。每一步各部分加总须和目标段实测时间相等，各分项的中位数不一定可加。多流、非 40 层模型、算子名变动或者步骤边界不符时，先重新确认对应关系。性能结论用没有分析器、没有 `--timings` 的单独运行。
+
+## 固定到达速率与过载
+
+```bash
+python3 -B scripts/h20/arrival.py "${OFFICIAL[@]}" --rates 8,12,16 \
+  --count 192 --burst 8 --client-limit 64 --slo-ttft-ms 2000 --slo-tpot-ms 50 \
+  --output "$RUN/arrival"
+python3 -B scripts/h20/arrival.py "${OFFICIAL[@]}" --rates 32 --count 192 \
+  --slots 8 --capacity 8192 --max-in-flight 32 --queue-ms 550 --burst 64 \
+  --output "$RUN/pressure"
+```
+
+每秒按指定速率到达，每批同时发出 `burst` 个请求，每个速率单独计量。限制同时在途客户端至多 64，满额记为 `client_drop`，不积压补发。HTTP 429 记为 `overloaded`，明确的排队超时 503 记为 `queue_timeout`，其余错误使测试失败。每档核对服务端计数差值和 KV 回收。
+
+`lag_ms` 包含负载发生器的发出延迟。`goodput_rps` 只计从目标到达时刻起同时满足首字和 TPOT 预算的完整请求，按发出窗口与实际结束时间中较长的时间折算。示例延迟预算不代表生产承诺。增加 `--legacy-scheduler` 在同一构建产物上重跑旧调度。
+
+## 正确性、稳定性与监控
+
+```bash
+python3 -B scripts/h20/isolation.py "${OFFICIAL[@]}" --lengths 768 1024 1025 1536 \
+  --count 192 --concurrency 64 --output "$RUN/isolation"
+python3 -B scripts/h20/service_checks.py "${OFFICIAL[@]}" --output "$RUN/service"
+python3 -B scripts/h20/soak.py "${OFFICIAL[@]}" --seconds 1800 --concurrency 64 \
+  --separate-admin --prometheus "$(command -v prometheus)" --output "$RUN/soak"
+```
+
+`isolation.py` 检查是否返回其他请求的六位编号，另报完全正确、未命中和截断。它只能发现这个数据集能触发的错误。需搭配权重审计、算子逐位对照和业务精度评估。
+
+`service_checks.py` 在独立进程中验证取消、重试、过载、输入、超时、探针与排空路径。可用 `--scenarios admin overload deadline kv_pressure frames` 选取子集。`kv_pressure` 在 4,096 个 KV token、6 个槽位下检查先到的大请求能否获得资源，另测等待中的取消和空间回收。`frames` 使用本地构造的 PNG 检查单请求图像超限、后续图像排队、聚合预算耗尽、恢复和实际编码计数。故意制造的排空超时应得到非零退出，其他正常停止需返回 0。
+
+`soak.py` 交替使用 256 到 2,048 的多种输入长度，生成预算 32 到 192，覆盖主动断开、无效请求和恢复。每轮结束核对存活、就绪、HTTP 计数、发出量、成功量、KV 空间和资源。内存变化取最后四分之一与第二个四分之一的中位数之差，单次波动与持续增长需分开分析。提供 `--prometheus` 后独立启动一个临时本机 Prometheus，使用临时数据目录和 2 秒抓取周期，核对规则状态及仪表盘查询。未提供的可选系统指标会显式列出。
+
+完整 CUDA 和批处理回归命令见 [Hopper README](../../crates/perence-h100/README.md)。业务数据、模型分片、启动日志和原始追踪文件均应留在获准的存储位置。
