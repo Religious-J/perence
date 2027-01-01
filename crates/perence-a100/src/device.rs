@@ -275,6 +275,7 @@ pub struct Device {
     pub(crate) capacity: usize,
     table_offset: usize,
     ngrams: Ngrams,
+    pub(crate) last_ple: Option<std::time::Duration>,
     ngram_lut: Option<[u16; 256]>,
     hint_ple: Option<crate::cache::PleHints>,
     features: Features,
@@ -543,6 +544,7 @@ impl Device {
             table_offset,
             ngrams,
             ngram_lut,
+            last_ple: None,
             hint_ple,
             features: Features::new(format, chunk),
             picks: vec![],
@@ -819,6 +821,7 @@ impl Device {
             "missing prefix state"
         );
         self.idle()?;
+        self.last_ple = None;
         self.submit(&[row], 1, 1, output, Pass::Replay, false)
     }
 
@@ -940,6 +943,8 @@ impl Device {
                 }
             }
         };
+        let ple_start = std::time::Instant::now();
+        self.last_ple = None;
         if !self.ngrams.gather_table(
             rows,
             table,
@@ -948,6 +953,7 @@ impl Device {
         ) {
             return Ok(());
         }
+        self.last_ple = Some(ple_start.elapsed());
         for seq in sequences() {
             let slot = seq[0].slot as usize;
             let changes = self.pool.extend(slot, seq[0].pos as usize + seq.len())?;

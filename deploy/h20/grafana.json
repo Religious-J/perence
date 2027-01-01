@@ -762,6 +762,98 @@
     },
     {
       "id": 18,
+      "title": "PLE 查表耗时 · P95",
+      "description": "目标模型在主机收集 PLE 特征的耗时，包含可能的缺页等待。已计入调度步骤。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 59, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, rate(perence_prefill_ple_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "纯预填充 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, rate(perence_mixed_ple_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "混合 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, rate(perence_decode_ple_seconds_bucket{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]))",
+          "legendFormat": "纯解码 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "title": "PLE 在步骤中的耗时占比",
+      "description": "按最近五分钟累计耗时计算。无此类步骤时留空。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 59, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_prefill_ple_seconds_sum{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]) / rate(perence_prefill_step_seconds_sum{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "纯预填充 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_mixed_ple_seconds_sum{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]) / rate(perence_mixed_step_seconds_sum{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "混合 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(perence_decode_ple_seconds_sum{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m]) / rate(perence_decode_step_seconds_sum{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "纯解码 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 20,
       "title": "调度步骤耗时 · P95",
       "description": "服务侧步骤计时，包含同步与主机处理。",
       "type": "timeseries",
@@ -769,7 +861,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 59, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 67, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -814,7 +906,7 @@
       ]
     },
     {
-      "id": 19,
+      "id": 21,
       "title": "预填充与解码速率",
       "description": "",
       "type": "timeseries",
@@ -822,7 +914,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 59, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 67, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -874,7 +966,7 @@
       ]
     },
     {
-      "id": 20,
+      "id": 22,
       "title": "KV 容量",
       "description": "单位为 token。空闲页与承诺给运行请求的预算应分开看。",
       "type": "timeseries",
@@ -882,7 +974,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 67, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 75, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -927,7 +1019,7 @@
       ]
     },
     {
-      "id": 21,
+      "id": 23,
       "title": "设备分配与预留",
       "description": "引擎内部分配快照。整卡显存、带宽、功率及 Xid 另看 DCGM。",
       "type": "timeseries",
@@ -935,7 +1027,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 67, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 75, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -973,7 +1065,7 @@
       ]
     },
     {
-      "id": 22,
+      "id": 24,
       "title": "视觉请求与编码",
       "description": "",
       "type": "timeseries",
@@ -981,7 +1073,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 75, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 83, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1019,7 +1111,7 @@
       ]
     },
     {
-      "id": 23,
+      "id": 25,
       "title": "视觉编码耗时 · P95",
       "description": "",
       "type": "timeseries",
@@ -1027,7 +1119,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 75, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 83, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -1051,7 +1143,7 @@
       ]
     },
     {
-      "id": 24,
+      "id": 26,
       "title": "单请求 token 上限",
       "description": "单请求上限独立于 KV 池总容量。最后一次采样无需写入 KV。",
       "type": "timeseries",
@@ -1059,7 +1151,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 83, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 91, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1090,7 +1182,7 @@
       ]
     },
     {
-      "id": 25,
+      "id": 27,
       "title": "单请求超限拒绝",
       "description": "这些请求计入无效输入，可与服务端处理错误区分。",
       "type": "timeseries",
@@ -1098,7 +1190,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 83, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 91, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "reqps",
@@ -1129,15 +1221,15 @@
       ]
     },
     {
-      "id": 26,
+      "id": 28,
       "type": "row",
       "title": "HTTP、实时连接与进程",
       "collapsed": false,
       "panels": [],
-      "gridPos": { "x": 0, "y": 91, "w": 24, "h": 1 }
+      "gridPos": { "x": 0, "y": 99, "w": 24, "h": 1 }
     },
     {
-      "id": 27,
+      "id": 29,
       "title": "连接与限额",
       "description": "",
       "type": "timeseries",
@@ -1145,7 +1237,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 92, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 100, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1190,7 +1282,7 @@
       ]
     },
     {
-      "id": 28,
+      "id": 30,
       "title": "上传与图像缓冲预算",
       "description": "",
       "type": "timeseries",
@@ -1198,7 +1290,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 92, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 100, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1250,7 +1342,7 @@
       ]
     },
     {
-      "id": 29,
+      "id": 31,
       "title": "网络错误与拒绝",
       "description": "",
       "type": "timeseries",
@@ -1258,7 +1350,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 100, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 108, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1317,7 +1409,7 @@
       ]
     },
     {
-      "id": 30,
+      "id": 32,
       "title": "WebSocket 异常",
       "description": "",
       "type": "timeseries",
@@ -1325,7 +1417,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 100, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 108, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1370,7 +1462,7 @@
       ]
     },
     {
-      "id": 31,
+      "id": 33,
       "title": "进程 CPU 使用核数",
       "description": "",
       "type": "timeseries",
@@ -1378,7 +1470,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 108, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 116, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1402,7 +1494,7 @@
       ]
     },
     {
-      "id": 32,
+      "id": 34,
       "title": "进程常驻内存",
       "description": "PLE 文件映射会计入常驻内存。排查内存增长时，同时观察匿名内存、文件映射和业务波动。",
       "type": "timeseries",
@@ -1410,7 +1502,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 108, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 116, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1462,7 +1554,7 @@
       ]
     },
     {
-      "id": 33,
+      "id": 35,
       "title": "进程缺页",
       "description": "主缺页需要 I/O。数值覆盖整个进程，不能单独归因给 PLE。",
       "type": "timeseries",
@@ -1470,7 +1562,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 116, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 124, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1501,7 +1593,7 @@
       ]
     },
     {
-      "id": 34,
+      "id": 36,
       "title": "进程存储读写",
       "description": "Linux 记录的进程存储读写量，不含缓存命中的普通读。",
       "type": "timeseries",
@@ -1509,7 +1601,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 116, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 124, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "Bps",
@@ -1540,7 +1632,7 @@
       ]
     },
     {
-      "id": 35,
+      "id": 37,
       "title": "文件描述符与线程",
       "description": "",
       "type": "timeseries",
@@ -1548,7 +1640,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 124, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 132, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1586,7 +1678,7 @@
       ]
     },
     {
-      "id": 36,
+      "id": 38,
       "title": "进程采样距今",
       "description": "采样周期为 5 秒，超过 30 秒时应检查采样失败计数。",
       "type": "timeseries",
@@ -1594,7 +1686,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 124, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 132, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -1618,15 +1710,15 @@
       ]
     },
     {
-      "id": 37,
+      "id": 39,
       "type": "row",
       "title": "容器资源",
       "collapsed": false,
       "panels": [],
-      "gridPos": { "x": 0, "y": 132, "w": 24, "h": 1 }
+      "gridPos": { "x": 0, "y": 140, "w": 24, "h": 1 }
     },
     {
-      "id": 38,
+      "id": 40,
       "title": "容器内存",
       "description": "包括同一 cgroup 内的其他进程。文件缓存可能被内核回收。无限额或无法读取时，相应曲线留空。",
       "type": "timeseries",
@@ -1634,7 +1726,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 133, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 141, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1679,7 +1771,7 @@
       ]
     },
     {
-      "id": 39,
+      "id": 41,
       "title": "容器内存事件",
       "description": "v1 的 failcnt 与 v2 的 max 统计触及硬限制的次数。只有 v2 提供此处的 OOM 终止计数。",
       "type": "timeseries",
@@ -1687,7 +1779,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 133, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 141, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1718,7 +1810,7 @@
       ]
     },
     {
-      "id": 40,
+      "id": 42,
       "title": "CPU 限流周期占比",
       "description": "最近五分钟内，发生限流的周期数占全部带宽周期数的比例。",
       "type": "timeseries",
@@ -1726,7 +1818,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 141, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 149, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
@@ -1750,7 +1842,7 @@
       ]
     },
     {
-      "id": 41,
+      "id": 43,
       "title": "CPU 配额与限流",
       "description": "多核累计限流时间每秒可超过一秒。配额只展示本级有限值。",
       "type": "timeseries",
@@ -1758,7 +1850,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 141, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 149, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",

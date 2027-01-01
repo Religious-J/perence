@@ -102,6 +102,20 @@ perence_test_seconds_sum 1
             },
         )
 
+    def test_lexical_trace_rejects_unaccounted_time_and_missing_steps(self):
+        sample = {"prefill": 2, "elapsed_us": 30, "segments": [[0, 2]], "ple_us": 5}
+        mixed = {"mixed_rows": 2, "batch": 1, "elapsed_us": 25, "segments": [[0, 2]], "ple_us": 10}
+        decode = dict(mixed, mixed_rows=0, segments=[], ple_us=0)
+        expected = ap.expected_steps([sample, mixed, decode, decode])
+        self.assertEqual(expected["prefill_ple_seconds_count"], 1)
+        self.assertEqual(expected["mixed_ple_seconds_count"], 1)
+        self.assertEqual(expected["decode_ple_seconds_count"], 2)
+        for bad in (-1, None, 31):
+            self.assertRaises(ValueError, ap.expected_steps, [dict(sample, ple_us=bad)])
+        old = dict(mixed)
+        del old["ple_us"]
+        self.assertRaises(ValueError, ap.expected_steps, [old, sample])
+
     def test_readouts_cover_draft_rows_and_extra_rows_in_partial_packs(self):
         trace = [
             {"prefill": 128, "packed": 1, "emitted": 0},

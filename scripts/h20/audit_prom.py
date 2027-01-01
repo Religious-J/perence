@@ -94,10 +94,19 @@ def expected_steps(trace):
         "prefill_wait_seconds_count": 0,
         "prefill_resume_wait_seconds_count": 0,
     }
+    lexical = any("ple_us" in t for t in trace)
+    if lexical:
+        for part in ("prefill", "mixed", "decode"):
+            result[part + "_ple_seconds_count"] = 0
     for t in trace:
         p = t.get("prefill", t.get("mixed_rows", 0))
         key = "prefill" if "prefill" in t else "mixed" if p else "decode"
         result[key + "_step_seconds_count"] += 1
+        if lexical:
+            # The matrix turns off prefix reuse. Every step gathers PLE.
+            us = t.get("ple_us")
+            check(type(us) is int and 0 <= us <= t["elapsed_us"], "invalid PLE time")
+            result[key + "_ple_seconds_count"] += 1
         result["prefill_tokens_total"] += p
         for start, _ in t["segments"]:
             key = "prefill_wait" if not start else "prefill_resume_wait"

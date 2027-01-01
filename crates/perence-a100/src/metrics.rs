@@ -729,6 +729,15 @@ mod tests {
     }
 
     #[test]
+    fn prefix_replay_is_not_a_zero_cost_lexical_lookup() {
+        let m = Metrics::default();
+        m.engine.step(0, 0, Duration::from_millis(2), None);
+        let t = m.render(true, 2, 2, 0, 2, Duration::from_secs(30));
+        assert!(t.contains("perence_prefill_step_seconds_count 1\n"));
+        assert!(t.contains("perence_prefill_ple_seconds_count 0\n"));
+    }
+
+    #[test]
     fn engine_snapshot_distinguishes_idle_slots_kv_and_step_kinds() {
         let m = Metrics::default();
         let elapsed = Duration::from_millis(27);
@@ -739,9 +748,12 @@ mod tests {
         m.engine.dispatch(true, Duration::from_millis(413));
         m.engine.dispatch(false, Duration::from_millis(2750));
         m.engine.dispatch(false, Duration::from_millis(150));
-        m.engine.step(0, 1024, elapsed);
-        m.engine.step(8, 992, elapsed);
-        m.engine.step(7, 0, elapsed);
+        m.engine
+            .step(0, 1024, elapsed, Some(Duration::from_micros(320)));
+        m.engine
+            .step(8, 992, elapsed, Some(Duration::from_micros(162)));
+        m.engine
+            .step(7, 0, elapsed, Some(Duration::from_micros(48)));
         m.engine.evicted();
         m.engine.deferred();
         m.engine.kv_hold();
@@ -768,6 +780,12 @@ mod tests {
             "greedy_rows_total 20",
             "ranked_rows_total 13",
             "full_logit_rows_total 9",
+            "prefill_ple_seconds_count 1",
+            "mixed_ple_seconds_count 1",
+            "decode_ple_seconds_count 1",
+            "prefill_ple_seconds_sum 0.00032",
+            "mixed_ple_seconds_sum 0.000162",
+            "decode_ple_seconds_sum 0.000048",
             "decode_sampling_seconds_count 2",
             "decode_sampling_seconds_sum 0.005",
             "vision_encode_seconds_count 1",
