@@ -122,6 +122,8 @@ promtool test rules rules.test.yml
 
 把规则与配置放在同一目录后再检查实际生效配置。合并到现有监控时保留任务名，确保 `job,instance` 唯一，配置自己的 Alertmanager 路由。导入 [grafana.json](grafana.json) 时选择 Prometheus 数据源。支持按实例过滤。
 
+使用 `--admin-listen` 时，另可导入 [grafana-ops.json](grafana-ops.json) 排查管理端口和进程资源。它按独立监听器选择实例，沿用同一采集任务。管理口上限覆盖探针和抓取连接。读头超时可能来自空闲连接到期，结合 `up`、拒绝、写超时和连接错误判断。工作线程入口通道与内部等待槽位的请求分开计数。视觉面板区分输入准备、槽位等待和暂存区占用。检查进程锁页、换页前，先确认采样年龄和失败次数。
+
 | 观察项 | 如何读数 |
 | --- | --- |
 | 实例身份 | `perence_server_info` 提供权重、KV、调度、草稿及加载模式。按部署版本保留外部发布标识 |

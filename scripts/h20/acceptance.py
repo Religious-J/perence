@@ -34,14 +34,19 @@ def check_drift(resources, anon, gpu, fds):
             check(change <= budget * scale, f"{key} grew by {change}, allowed {budget * scale}")
 
 
-def check_monitoring(sample, slo, fail_on_alert):
+def check_monitoring(sample, slo, fail_on_alert, separate_admin=None):
     check(
         sample and sample["up"] == sample["worker"] == 1,
         "required live Prometheus observation missing",
     )
+    # Earlier reports predate the optional operations dashboard.
+    ops = sample.get("ops_dashboard", False)
+    check(type(ops) is bool, "invalid operations dashboard flag")
+    if separate_admin is not None and "ops_dashboard" in sample:
+        check(ops == separate_admin, "operations dashboard does not match listener")
     check(
         sample["healthy_rules"] == len(soak.rule_names(slo))
-        and sample["dashboard_queries"] == len(soak.dashboard_queries(slo)),
+        and sample["dashboard_queries"] == len(soak.dashboard_queries(slo, ops)),
         "rule or dashboard coverage changed",
     )
     if fail_on_alert:
@@ -162,7 +167,9 @@ def validate(args):
         r["resources"], args.max_anon_growth_mib, args.max_gpu_growth_mib, args.max_fd_growth
     )
     if args.require_prometheus or args.fail_on_alert:
-        check_monitoring(r.get("prometheus"), "slo" in r, args.fail_on_alert)
+        check_monitoring(
+            r.get("prometheus"), "slo" in r, args.fail_on_alert, config.get("separate_admin")
+        )
     ratio = r["slo"]["met"] / r["success"] if "slo" in r else None
     check_ratio(ratio, args.min_attainment)
     return {

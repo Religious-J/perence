@@ -157,10 +157,12 @@ def rule_names(slo=False):
     }
 
 
-def dashboard_queries(slo=False):
+def dashboard_queries(slo=False, ops=False):
     board = json.loads((DEPLOY / "grafana.json").read_text())
     if slo:
         board["panels"].extend(json.loads((DEPLOY / "grafana-slo.json").read_text())["panels"])
+    if ops:
+        board["panels"].extend(json.loads((DEPLOY / "grafana-ops.json").read_text())["panels"])
     expressions = (
         target["expr"].replace("${instance:regex}", ".*")
         for panel in board["panels"]
@@ -301,7 +303,7 @@ async def observe(p, binary, slo=False):
                     raise
 
 
-async def observed(url, samples, slo=False):
+async def observed(url, samples, slo=False, ops=False):
     async with aiohttp.ClientSession(
         url, trust_env=False, timeout=aiohttp.ClientTimeout(total=5)
     ) as session:
@@ -332,7 +334,7 @@ async def observed(url, samples, slo=False):
             "fds": await query("perence_process_open_fds"),
         }
         check_process(sample)
-        queries = dashboard_queries(slo)
+        queries = dashboard_queries(slo, ops)
         missing = []
         for expr in queries:
             # Empty histograms may have NaN values but must still have series.
@@ -344,6 +346,7 @@ async def observed(url, samples, slo=False):
         return {
             "healthy_rules": len(rules),
             "dashboard_queries": len(queries),
+            "ops_dashboard": ops,
             "empty_optional_queries": missing,
             "process": sample,
             "up": up,
@@ -456,7 +459,9 @@ async def run(a):
                         await p.metrics(), report["success"], report["tokens"]
                     )
                 if url:
-                    report["prometheus"] = await observed(url, await p.metrics(), bool(extra))
+                    report["prometheus"] = await observed(
+                        url, await p.metrics(), bool(extra), ops=a.separate_admin
+                    )
                 await matrix.snapshot(p.admin, p.dest / "after.prom")
         p.proc.terminate()
         await p.exit()
