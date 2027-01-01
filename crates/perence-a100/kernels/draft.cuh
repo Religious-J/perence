@@ -3,6 +3,10 @@
 #include "attention.cuh"
 #include "target.cuh"
 #include "hyper.cuh"
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/batch_projection.cuh"
+#include "../../perence-h100/kernels/h20_verify.cuh"
+#endif
 #include <algorithm>
 #include <climits>
 #include <stdexcept>
@@ -1127,16 +1131,24 @@ struct A100Draft {
             // tail can alias logits. Copy the input out before overwriting the shared score buffer.
             constexpr int n=draft80::vocabulary;
             to_bf16<<<rows*2,256,0,s>>>(tail,norm,rows*2048);
-            if(rows>32 || !a100_bf_packed(s,norm,bf_head,logits,rows,n,2048))
-                d.gemm_bf(norm,bf_head,logits,rows,n,2048);
 #ifdef PERENCE_HOPPER
-            if(batch==1 && (rows==3 || rows==4))
-                draft80::select_bf16(s,logits,partial,values,ids,rows);
-            else
+            if(h20_compact && hopper::H20Verify::batch_rows(rows)) {
+                hopper::batch_project(s,norm,bf_head,logits,rows,n);
+                draft80::select(s,logits,nullptr,partial,values,ids,rows,n,n);
+            } else
 #endif
             {
-                draft80::round_head<<<rows*n/256,256,0,s>>>(logits);
-                draft80::select(s,logits,nullptr,partial,values,ids,rows,n,n);
+                if(rows>32 || !a100_bf_packed(s,norm,bf_head,logits,rows,n,2048))
+                    d.gemm_bf(norm,bf_head,logits,rows,n,2048);
+#ifdef PERENCE_HOPPER
+                if(batch==1 && (rows==3 || rows==4))
+                    draft80::select_bf16(s,logits,partial,values,ids,rows);
+                else
+#endif
+                {
+                    draft80::round_head<<<rows*n/256,256,0,s>>>(logits);
+                    draft80::select(s,logits,nullptr,partial,values,ids,rows,n,n);
+                }
             }
             draft80::choose<<<batch,256,0,s>>>(anchors,coeff,pred,succ,values,ids,temperatures,
                                               uniforms,tokens,probs,steps);

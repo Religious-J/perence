@@ -12,6 +12,7 @@
 #include "../../perence-h100/kernels/verify_out.cuh"
 #include "../../perence-h100/kernels/short_verify.cuh"
 #include "../../perence-h100/kernels/h20_verify.cuh"
+#include "../../perence-h100/kernels/batch_projection.cuh"
 #include "../../perence-h100/kernels/prompt_project.cuh"
 #include "../../perence-h100/kernels/packed_prefill.cuh"
 #endif
@@ -724,8 +725,12 @@ struct Engine:Device {
                     moe(l,m,i>0 && i<39 ? &pending : nullptr);
                     continue;
                 }
+                // mix already packed these rows for the side projection.
+                if(h20.batch_projection(m,l.qkv.n,l.qkv.k))
+                    hopper::batch_project(stream,bf_input+256*m,l.qkv.bf16,buf,m,l.qkv.n);
+                else
 #endif
-                linear(x,l.qkv,buf,m);
+                    linear(x,l.qkv,buf,m);
             } else if(hc80::combined_projection(m,width)) {
                 auto *saved=tap?taps+2048*(i/4-5):nullptr;
 #ifdef PERENCE_HOPPER
@@ -854,8 +859,12 @@ struct Engine:Device {
             } else round_bf16<<<vocab/256,256,0,stream>>>(logits,vocab);
             return;
         }
+        if(head.bf16 && h20.batch_projection(outputs,head.n,head.k)) {
+            to_bf16<<<outputs*2,256,0,stream>>>(values,bf_input,outputs*2048);
+            hopper::batch_project(stream,bf_input,head.bf16,logits,outputs,head.n);
+        } else
 #endif
-        linear(values,head,logits,outputs);
+            linear(values,head,logits,outputs);
         if((mode&3)==1) {
             max_word<<<dim3(128,outputs),256,0,stream>>>(logits,nullptr,vocab,partial,choice);
             max_word<<<dim3(1,outputs),256,0,stream>>>(partial,choice,128,nullptr,pick);
