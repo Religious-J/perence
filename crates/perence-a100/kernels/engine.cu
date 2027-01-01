@@ -603,7 +603,8 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         const bool native_row=h20.row && !l.gu.block128 && !l.shared_gu.bf16;
         dispatch.h20_prefill=native_row && hopper::experts::compact_prompt(m);
-        auto ws=hopper::experts::layout(workspace,m,l.gu.block128 || dispatch.h20_prefill);
+        dispatch.h20_batch=native_row || (h20.enabled && l.gu.block128 && l.shared_gu.bf16);
+        auto ws=hopper::experts::layout(workspace,m,l.gu.block128 || dispatch.h20_prefill,dispatch.h20_batch);
         if(l.shared_gu.bf16) {
             // The final m rows of terms are reserved for shared Down. Routed
             // activation packing, sorting and Down never overlap this range.

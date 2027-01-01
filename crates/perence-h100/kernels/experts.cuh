@@ -13,7 +13,11 @@ constexpr int width=512;
 constexpr int routes=8;
 constexpr int total=routes+1;
 
-inline int tile_height(int m,bool block=false) {
+inline int tile_height(int m,bool block=false,bool h20=false) {
+    // At 32-48 concurrent four-row packs the block kernel favors
+    // narrow tiles. The row kernel can retain TMA Down through m=256.
+    if(h20 && block && m<=192) return 8;
+    if(h20 && !block && m>192 && m<=256) return 16;
     if(m<=192) return m<=112?8:16;
     // Prefill with 128-column scales accumulates after every K panel.
     // A 32-row tile bounds register and shared-memory demand on SM90.
@@ -26,15 +30,20 @@ inline int tile_height(int m,bool block=false) {
 // tiles. Reuse the block path's 32-row capacity, with row scales throughout.
 inline bool compact_prompt(int m) {return m>=992 && m<=4096;}
 
-inline int capacity(int m,bool block=false) {
-    return m*routes<=256?m*routes:256+(m*routes-256)/tile_height(m,block);
+inline int tile_capacity(int m,int rows) {
+    return m*routes<=256?m*routes:256+(m*routes-256)/rows;
+}
+
+inline int capacity(int m,bool block=false,bool h20=false) {
+    return tile_capacity(m,tile_height(m,block,h20));
 }
 
 inline size_t bytes(int m) {
     if(m<1 || m>8192) return 0;
     constexpr size_t per_token=total*(hidden*sizeof(float)+width+4*sizeof(float))+routes*sizeof(int);
-    // The block path has the smaller tile height, so it bounds both layouts.
-    return size_t(m)*per_token+(1+capacity(m,true))*sizeof(int4);
+    // Bound all layouts, including row FP8's smaller tiles at 193..256.
+    const int block=capacity(m,true,true),row=capacity(m,false,true);
+    return size_t(m)*per_token+(1+(block>row?block:row))*sizeof(int4);
 }
 
 struct Panel {
@@ -68,6 +77,7 @@ struct Routes {
     bool h20_verify4=false;
     bool h20_row=false;
     bool h20_prefill=false;
+    bool h20_batch=false;
 };
 
 struct Workspace {
@@ -81,9 +91,9 @@ struct Workspace {
     SharedCta extra{};
 };
 
-inline Workspace layout(void *base,int m,bool block=false) {
+inline Workspace layout(void *base,int m,bool block=false,bool h20=false) {
     auto tiles=static_cast<int4*>(base);
-    auto sorted=reinterpret_cast<int*>(tiles+capacity(m,block)+1);
+    auto sorted=reinterpret_cast<int*>(tiles+capacity(m,block,h20)+1);
     auto terms=reinterpret_cast<float*>(sorted+m*routes);
     auto hq=reinterpret_cast<int8_t*>(terms+m*total*hidden);
     auto hs=reinterpret_cast<float*>(hq+m*total*width);
@@ -547,7 +557,7 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
            describe(maps.routed,routed.down,256*hidden,width,64)!=CUDA_SUCCESS ||
            (!ws.bf16_shared && describe(maps.shared,common.down,hidden,width,64)!=CUDA_SUCCESS)) return cudaErrorInvalidValue;
     }
-    int groups=capacity(ws.m,Block || Compact)+(ws.bf16_shared?0:(ws.m+Rows-1)/Rows);
+    int groups=tile_capacity(ws.m,Rows)+(ws.bf16_shared?0:(ws.m+Rows-1)/Rows);
     int count=ws.m*(ws.bf16_shared?routes:total);
     if(ids) q4_plan::plan<Rows><<<q4_plan::partitions<Rows>,q4_plan::workers<Rows>,0,stream>>>(
         ids,ws.sorted,ws.tiles,ws.m*routes);
@@ -589,7 +599,7 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         return cudaErrorInvalidValue;
     const Panel expert{gu,gs,down,ds},shared{shared_gu,shared_gs,shared_down,shared_ds};
     if(plan.h20_prefill && (plan.block_input || !compact_prompt(m)))return cudaErrorInvalidValue;
-    Workspace ws=layout(workspace,m,plan.block_input || plan.h20_prefill);
+    Workspace ws=layout(workspace,m,plan.block_input || plan.h20_prefill,plan.h20_batch);
     ws.bf16_shared=plan.bf16_shared;
     if(plan.join && !plan.bf16_shared) return cudaErrorInvalidValue;
     if(plan.extra.mid && (!plan.bf16_shared || m>32 || !plan.extra.down ||
@@ -602,7 +612,7 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
     }
     auto dispatch=[&](auto mode) {
         constexpr bool Block=decltype(mode)::value;
-        const int rows=tile_height(m,Block);
+        const int rows=tile_height(m,Block,plan.h20_batch);
         if constexpr(Block) {
             if(plan.verify4_grouped && m==4 && plan.bf16_shared && plan.extra.mid && !plan.extra.gu) {
                 if(plan.h20_verify4) return verify4::run(stream,expert,ws);

@@ -12,7 +12,7 @@ TESTS = Path(__file__).resolve().parents[1] / "tests"
 CASES = ("attention attention_bench attention_memory attention_projection block block_ple delta draft experts "
          "graphs hyper hyper_prompt hyper_sigmoid linear loading pages primitives router sampling verify "
          "vision vision_fused vision_model vision_rgb").split()
-HOPPER_CASES = ("contract decode_gdn dense draft experts graphs heads history index links loading official "
+HOPPER_CASES = ("batch_tiles contract decode_gdn dense draft experts graphs heads history index links loading official "
                 "official_router packed_attention packed_gdn packed_projection pages prompt prompt_links "
                 "prompt_project route row_choice row_prompt row_warp spec_head_round verify verify4_grouped "
                 "verify_attention verify_batch_attention verify_commit verify_draft verify_exchange verify_gdn "
