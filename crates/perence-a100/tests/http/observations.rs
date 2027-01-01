@@ -763,6 +763,81 @@ async fn limits_reject_oversize_body_and_cumulative_decoded_pixels_before_submis
     assert_eq!(value(&text, "perence_prepared_images_total"), 1.);
 }
 
+#[tokio::test]
+async fn decoded_image_budget_follows_the_gpu_job_until_clear_or_drop() {
+    use base64::Engine;
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, mut rx) = mpsc::channel(8);
+    let limits = Limits::new(8, 3000).unwrap();
+    assert!(limits.with_image_budget(0).is_err());
+    assert!(limits.with_image_budget((4u64 << 40) + 1).is_err());
+    let app = limits.with_image_budget(64 * 64 * 3).unwrap().router(
+        tokenizer(),
+        tx,
+        65536,
+        8,
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        Format::Fp8,
+    );
+    let mut data = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(64, 64)
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    let raw = base64::engine::general_purpose::STANDARD.encode(data.into_inner());
+    let image =
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{raw}")}});
+    let single = || {
+        chat(
+            json!({"messages":[{"role":"user","content":[image,{"type":"text","text":"A"}]}]}),
+            &[],
+        )
+    };
+    let pair = chat(
+        json!({"messages":[{"role":"user","content":[image,image,{"type":"text","text":"A"}]}]}),
+        &[],
+    );
+    let reply = app.clone().oneshot(pair).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    assert!(body(reply).await.contains("decoded image"));
+    assert!(rx.is_empty());
+    let (mut first, pending) = submit(&app, &mut rx, single()).await;
+    let text = scrape(&app).await;
+    assert_eq!(value(&text, "perence_image_buffer_limit_bytes"), 12288.);
+    assert_eq!(value(&text, "perence_image_buffer_reserved_bytes"), 12288.);
+    assert_eq!(value(&text, "perence_http_body_reserved_bytes"), 0.);
+    // Cancelling the network request cannot release frames held on the worker.
+    pending.abort();
+    let _ = pending.await;
+    let busy = app.clone().oneshot(single()).await.unwrap();
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(busy.headers()["retry-after"], "1");
+    assert!(rx.is_empty());
+    let (plain, answer) = submit(
+        &app,
+        &mut rx,
+        chat(json!({"messages":[{"role":"user","content":"A"}]}), &[]),
+    )
+    .await;
+    done(&plain, 0);
+    assert_eq!(answer.await.unwrap().status(), StatusCode::OK);
+    first.clear_images();
+    first.clear_images();
+    let (last, reply) = submit(&app, &mut rx, single()).await;
+    drop(first);
+    assert_eq!(
+        value(&scrape(&app).await, "perence_image_buffer_reserved_bytes"),
+        12288.
+    );
+    done(&last, 0);
+    drop(last);
+    assert_eq!(reply.await.unwrap().status(), StatusCode::OK);
+    let text = scrape(&app).await;
+    assert_eq!(value(&text, "perence_image_buffer_reserved_bytes"), 0.);
+    assert_eq!(value(&text, "perence_image_buffer_rejections_total"), 2.);
+    assert_eq!(count(&text, "chat", "overloaded"), 1.);
+    assert_eq!(count(&text, "chat", "invalid"), 1.);
+}
+
 fn ws_app(max: usize, idle: u64, bytes: usize) -> (Router, mpsc::Receiver<Job>) {
     use perence_a100::{http::Limits, weights::Format};
     let (tx, rx) = mpsc::channel(8);

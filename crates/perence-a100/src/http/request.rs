@@ -37,14 +37,12 @@ pub(super) struct Prepared {
     schema: Option<SchemaNode>,
 }
 
-struct ImageInputs(Vec<VisionImageInput>);
+struct ImageInput(VisionImageInput);
 
-impl Drop for ImageInputs {
+impl Drop for ImageInput {
     fn drop(&mut self) {
-        for image in &mut self.0 {
-            if let VisionImageInput::Bytes { bytes, .. } = image {
-                bytes.zeroize();
-            }
+        if let VisionImageInput::Bytes { bytes, .. } = &mut self.0 {
+            bytes.zeroize();
         }
     }
 }
@@ -328,22 +326,22 @@ impl Server {
             thinking,
             thinking_open,
             images: Vec::new(),
+            image_lease: None,
             visual: None,
             response,
         };
         if !encoded.images.is_empty() {
             let policy = VisionUrlPolicy::from_env();
-            let mut inputs = ImageInputs(Vec::with_capacity(encoded.images.len()));
-            for image in &encoded.images {
-                inputs
-                    .0
-                    .push(resolve_image_input(&image.url, &policy).map_err(|e| e.to_string())?);
-            }
+            // Resolve and scrub one compressed frame at a time. Do not
+            // materialize the full request before checking the pixel budget.
             let mut digest = job.scope.as_ref().map(|_| Sha256::new());
             let mut patches = 0;
             let mut pixels = self.limits.source_pixels;
-            for input in &inputs.0 {
-                let VisionImageInput::Bytes { bytes, .. } = input else {
+            for source in &encoded.images {
+                let input = ImageInput(
+                    resolve_image_input(&source.url, &policy).map_err(|e| e.to_string())?,
+                );
+                let VisionImageInput::Bytes { bytes, .. } = &input.0 else {
                     return Err("image reference requires image bytes".into());
                 };
                 if let Some(h) = &mut digest {
@@ -525,6 +523,7 @@ impl Server {
                 thinking: None,
                 thinking_open: false,
                 images: vec![],
+                image_lease: None,
                 visual: None,
                 response,
             },

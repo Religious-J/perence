@@ -24,6 +24,7 @@ pub struct Limits {
     pub(super) max_preparing: usize,
     pub(super) request_bytes: usize,
     pub(super) body_budget: u64,
+    pub(super) image_budget: u64,
     pub(super) source_pixels: u64,
     pub(super) max_seq_len: usize,
     pub(super) max_output_tokens: usize,
@@ -53,6 +54,7 @@ impl Limits {
             max_preparing: max_in_flight.min(16),
             request_bytes: 64 << 20,
             body_budget: 1 << 30,
+            image_budget: 2 << 30,
             source_pixels: crate::resize::DEFAULT_SOURCE_PIXELS,
             max_seq_len: usize::MAX,
             max_output_tokens: usize::MAX,
@@ -132,6 +134,17 @@ impl Limits {
             "max-buffered-bytes must cover max-request-bytes and be at most 4 TiB"
         );
         self.body_budget = limit;
+        Ok(self)
+    }
+
+    /// Aggregate RGB allocations held after preparation. The separate
+    /// preparation and source-pixel limits bound transient decoder memory.
+    pub fn with_image_budget(mut self, limit: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=4u64 << 40).contains(&limit),
+            "max-image-buffer-bytes must be in 1..=4398046511104"
+        );
+        self.image_budget = limit;
         Ok(self)
     }
 
@@ -233,7 +246,7 @@ enum Payload {
     Body {
         headers: HeaderMap,
         body: Bytes,
-        _lease: crate::metrics::BodyLease,
+        _lease: crate::metrics::ByteLease,
     },
     Event(HeaderMap, Value),
 }
@@ -309,19 +322,39 @@ impl Payload {
         s: &Server,
         action: Action,
         task: crate::metrics::Preparation,
-    ) -> Result<(Prepared, Generation), String> {
-        let result = match &self {
+    ) -> Result<(Prepared, Generation), Rejection> {
+        let mut result = match &self {
             Self::Body { headers, body, .. } => s.prepare(headers, body, action),
             Self::Event(headers, body) => {
                 let mut raw = EventBody {
                     bytes: Zeroizing::new(Vec::new()),
                     limit: s.limits.request_bytes,
                 };
-                serde_json::to_writer(&mut raw, body).map_err(|e| e.to_string())?;
+                serde_json::to_writer(&mut raw, body)
+                    .map_err(|e| Rejection::Invalid(e.to_string()))?;
                 s.prepare(headers, &raw.bytes, action)
             }
-        }?;
-        task.images(&result.0.job.images);
+        }
+        .map_err(Rejection::Invalid)?;
+        let job = &mut result.0.job;
+        task.images(&job.images);
+        // Charge the job before leaving the bounded CPU pool. The network
+        // request may be cancelled while the worker still retains its frames.
+        if !job.images.is_empty() {
+            let bytes = job
+                .images
+                .iter()
+                .map(|f| f.rgb.as_raw().capacity() as u64)
+                .sum();
+            let limit = s.limits.image_budget;
+            job.image_lease = Some(s.metrics.reserve_images(bytes, limit).ok_or_else(|| {
+                if bytes > limit {
+                    Rejection::Invalid("decoded image buffer exceeds the per-server budget".into())
+                } else {
+                    Rejection::Overloaded
+                }
+            })?);
+        }
         Ok(result)
     }
 }
@@ -471,8 +504,7 @@ impl Server {
             data.prepare(&state, action, task)
         })
         .await
-        .map_err(|_| Rejection::Preparation)?
-        .map_err(Rejection::Invalid)?;
+        .map_err(|_| Rejection::Preparation)??;
         let job = &mut prepared.job;
         if prewarm && !job.cache_write {
             return Err(Rejection::Invalid("prewarm requires cache writes".into()));

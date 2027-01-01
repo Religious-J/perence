@@ -27,6 +27,7 @@ pub struct Job {
     pub thinking: Option<ThinkingBudget>,
     pub thinking_open: bool,
     pub images: Vec<crate::resize::Frame>,
+    image_lease: Option<crate::metrics::ByteLease>,
     pub visual: Option<[u8; 32]>,
     pub response: Replies,
 }
@@ -44,6 +45,7 @@ impl Job {
 
     pub fn clear_images(&mut self) {
         self.images.clear();
+        self.image_lease = None;
     }
 }
 
@@ -441,7 +443,7 @@ async fn metrics<const ADMIN: bool>(State(s): State<Arc<Server>>) -> Response {
     }
     s.metrics
         .transport
-        .render_bodies(&mut output, s.limits.body_budget);
+        .render_bodies(&mut output, s.limits.body_budget, s.limits.image_budget);
     s.metrics
         .sockets
         .render(&mut output, s.limits.max_websockets);

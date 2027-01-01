@@ -83,10 +83,26 @@ class TestService(unittest.IsolatedAsyncioTestCase):
             "waiting_vision_requests",
             "oldest_waiting_seconds",
             "oldest_prefill_seconds",
+            "http_body_reserved_bytes",
+            "image_buffer_reserved_bytes",
         }
         self.assertTrue(active.issubset(sc.ACTIVE))
         self.assertIn("inputs", sc.SCENARIOS)
         self.assertEqual(sc.SCENARIOS["inputs"][1].count("--max-preparing"), 1)
+
+    def test_queued_pixels_charge_the_worker_until_consumed(self):
+        _, opts = sc.SCENARIOS["frames"]
+        self.assertEqual(opts[opts.index("--max-image-buffer-bytes") + 1], str(64 * 64 * 3))
+        samples = {
+            ("image_buffer_limit_bytes", ()): 12288,
+            ("image_buffer_reserved_bytes", ()): 12288,
+            ("image_buffer_rejections_total", ()): 2,
+        }
+        self.assertFalse(sc.frames_recovered(samples))
+        samples[("image_buffer_reserved_bytes", ())] = 0
+        self.assertTrue(sc.frames_recovered(samples))
+        samples[("image_buffer_rejections_total", ())] = 1
+        self.assertFalse(sc.frames_recovered(samples))
 
     def test_pixel_limit_probe_has_one_valid_rgb_frame_and_an_oversize_pair(self):
         import base64

@@ -28,6 +28,8 @@ ACTIVE = (
     "waiting_vision_requests",
     "oldest_waiting_seconds",
     "oldest_prefill_seconds",
+    "http_body_reserved_bytes",
+    "image_buffer_reserved_bytes",
 )
 CHAT = "/v1/chat/completions"
 
@@ -388,6 +390,43 @@ async def inputs(p):
     }
 
 
+def frames_recovered(samples):
+    return (
+        get(samples, "image_buffer_limit_bytes") == 12288
+        and get(samples, "image_buffer_reserved_bytes") == 0
+        and get(samples, "image_buffer_rejections_total") == 2
+    )
+
+
+async def frames(p):
+    # A text generation holds the only GPU slot. In the meantime one
+    # prepared 64x64 RGB image consumes the whole decoded frame budget.
+    async def visual_request(n, status):
+        async with p.s.post(CHAT, json=visual(n)) as resp:
+            check(resp.status == status, "unexpected frame status")
+            obj = await resp.json()
+            if status == 200:
+                check(obj["usage"]["completion_tokens"] > 0, "empty frame output")
+            else:
+                check("error" in obj, "missing frame rejection")
+
+    await visual_request(2, 400)
+    running = asyncio.create_task(matrix.request(p.s, p.text[0], 512))
+    await wait_for(p.metrics, lambda x: get(x, "running_requests") == 1)
+    queued = asyncio.create_task(visual_request(1, 200))
+    await wait_for(p.metrics, lambda x: get(x, "image_buffer_reserved_bytes") == 12288)
+    await visual_request(1, 429)
+    complete(await running, 512)
+    await queued
+    await wait_for(p.metrics, lambda x: idle(x) and frames_recovered(x))
+    await visual_request(1, 200)
+    after = await wait_for(p.metrics, lambda x: idle(x) and frames_recovered(x))
+    for key, n in {"success": 3, "invalid": 1, "overloaded": 1}.items():
+        check(outcome(after, key) == n, key)
+    check(get(after, "encoded_images_total") == 2, "duplicate or lost frame")
+    return {"queued_bytes": 12288, "rejected": 2, "encoded": 2, "buffer_recovered": True}
+
+
 def transport_recovered(samples):
     expected = {
         "max_http_connections": 2,
@@ -665,6 +704,7 @@ async def kv_pressure(p):
 
 SCENARIOS = {
     "kv_pressure": (kv_pressure, ["--slots", "6", "--capacity", "4096", "--max-in-flight", "32"]),
+    "frames": (frames, ["--slots", "1", "--max-image-buffer-bytes", "12288"]),
     "deadline": (deadline, ["--slots", "1", "--inference-timeout-ms", "350"]),
     "tokens": (tokens, ["--slots", "2", "--max-seq-len", "1151", "--max-output-tokens", "129"]),
     "admin": (admin, ["--slots", "2", "--max-http-connections", "1"]),

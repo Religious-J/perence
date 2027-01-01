@@ -151,6 +151,8 @@ tests:
         values: '0+1x40'
       - series: 'perence_websocket_rejections_total{job="perence-h20",instance="b"}'
         values: '0+1x40'
+      - series: 'perence_image_buffer_rejections_total{job="perence-h20",instance="d"}'
+        values: '0+1x40'
       - series: 'perence_http_body_rejections_total{job="perence-h20",instance="a"}'
         values: '0+1x40'
       - series: 'perence_waiting_preparation_requests{job="perence-h20",instance="b"}'
@@ -202,9 +204,11 @@ tests:
         alertname: PerenceInputPressure
         exp_alerts:
           - exp_labels: {job: perence-h20, instance: a, severity: warning}
-            exp_annotations: {summary: "HTTP body limit or sustained preparation backlog on a"}
+            exp_annotations: {summary: "Input buffers full or preparation backlog on a"}
           - exp_labels: {job: perence-h20, instance: b, severity: warning}
-            exp_annotations: {summary: "HTTP body limit or sustained preparation backlog on b"}
+            exp_annotations: {summary: "Input buffers full or preparation backlog on b"}
+          - exp_labels: {job: perence-h20, instance: d, severity: warning}
+            exp_annotations: {summary: "Input buffers full or preparation backlog on d"}
       - eval_time: 30s
         alertname: PerenceInputPressure
         exp_alerts: []

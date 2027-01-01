@@ -1008,6 +1008,13 @@
           "legendFormat": "编码图像 · {{instance}}",
           "range": true,
           "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(perence_image_buffer_rejections_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "图像缓冲拒绝 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
         }
       ]
     },
@@ -1184,7 +1191,7 @@
     },
     {
       "id": 28,
-      "title": "上传缓冲预算",
+      "title": "上传与图像缓冲预算",
       "description": "",
       "type": "timeseries",
       "datasource": {
@@ -1208,14 +1215,14 @@
         {
           "refId": "A",
           "expr": "perence_http_body_reserved_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
-          "legendFormat": "已预留 · {{instance}}",
+          "legendFormat": "已预留上传 · {{instance}}",
           "range": true,
           "editorMode": "code"
         },
         {
           "refId": "B",
           "expr": "perence_http_body_limit_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
-          "legendFormat": "共享预算 · {{instance}}",
+          "legendFormat": "上传预算 · {{instance}}",
           "range": true,
           "editorMode": "code"
         },
@@ -1223,6 +1230,20 @@
           "refId": "C",
           "expr": "perence_max_request_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
           "legendFormat": "单请求上限 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "expr": "perence_image_buffer_reserved_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "已预留图像 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "E",
+          "expr": "perence_image_buffer_limit_bytes{job=\"perence-h20\",instance=~\"${instance:regex}\"}",
+          "legendFormat": "图像预算 · {{instance}}",
           "range": true,
           "editorMode": "code"
         }

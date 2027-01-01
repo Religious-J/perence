@@ -100,12 +100,13 @@ groups:
       - alert: PerenceInputPressure
         expr: |
           increase(perence_http_body_rejections_total{job="perence-h20"}[5m]) >= 5
+          or increase(perence_image_buffer_rejections_total{job="perence-h20"}[5m]) >= 5
           or (perence_waiting_preparation_requests{job="perence-h20"} > 0
               and perence_preparing_requests{job="perence-h20"} >= perence_max_preparing{job="perence-h20"})
         for: 2m
         labels: {severity: warning}
         annotations:
-          summary: "HTTP body limit or sustained preparation backlog on {{ $labels.instance }}"
+          summary: "Input buffers full or preparation backlog on {{ $labels.instance }}"
       - alert: PerenceSlowConsumers
         expr: |
           increase(perence_stalled_responses_total{job="perence-h20"}[5m]) >= 3
