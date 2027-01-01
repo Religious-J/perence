@@ -1463,6 +1463,84 @@
     },
     {
       "id": 33,
+      "title": "进程缺页",
+      "description": "主缺页需要 I/O。数值覆盖整个进程，不能单独归因给 PLE。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 0, "y": 116, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_process_major_faults_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "主缺页 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_process_minor_faults_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "次缺页 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "title": "进程存储读写",
+      "description": "Linux 记录的进程存储读写量，不含缓存命中的普通读。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": { "x": 12, "y": 116, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 6, "showPoints": "never", "spanNulls": false }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": [ "lastNotNull" ] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(perence_process_read_bytes_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "读 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(perence_process_write_bytes_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
+          "legendFormat": "写 · {{instance}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 35,
       "title": "文件描述符与线程",
       "description": "",
       "type": "timeseries",
@@ -1470,7 +1548,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 116, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 124, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1508,7 +1586,7 @@
       ]
     },
     {
-      "id": 34,
+      "id": 36,
       "title": "进程采样距今",
       "description": "采样周期为 5 秒，超过 30 秒时应检查采样失败计数。",
       "type": "timeseries",
@@ -1516,7 +1594,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 116, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 124, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -1540,15 +1618,15 @@
       ]
     },
     {
-      "id": 35,
+      "id": 37,
       "type": "row",
       "title": "容器资源",
       "collapsed": false,
       "panels": [],
-      "gridPos": { "x": 0, "y": 124, "w": 24, "h": 1 }
+      "gridPos": { "x": 0, "y": 132, "w": 24, "h": 1 }
     },
     {
-      "id": 36,
+      "id": 38,
       "title": "容器内存",
       "description": "包括同一 cgroup 内的其他进程。文件缓存可能被内核回收。无限额或无法读取时，相应曲线留空。",
       "type": "timeseries",
@@ -1556,7 +1634,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 125, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 133, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1601,7 +1679,7 @@
       ]
     },
     {
-      "id": 37,
+      "id": 39,
       "title": "容器内存事件",
       "description": "v1 的 failcnt 与 v2 的 max 统计触及硬限制的次数。只有 v2 提供此处的 OOM 终止计数。",
       "type": "timeseries",
@@ -1609,7 +1687,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 125, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 133, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "ops",
@@ -1640,7 +1718,7 @@
       ]
     },
     {
-      "id": 38,
+      "id": 40,
       "title": "CPU 限流周期占比",
       "description": "最近五分钟内，发生限流的周期数占全部带宽周期数的比例。",
       "type": "timeseries",
@@ -1648,7 +1726,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 0, "y": 133, "w": 12, "h": 8 },
+      "gridPos": { "x": 0, "y": 141, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
@@ -1672,7 +1750,7 @@
       ]
     },
     {
-      "id": 39,
+      "id": 41,
       "title": "CPU 配额与限流",
       "description": "多核累计限流时间每秒可超过一秒。配额只展示本级有限值。",
       "type": "timeseries",
@@ -1680,7 +1758,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "gridPos": { "x": 12, "y": 133, "w": 12, "h": 8 },
+      "gridPos": { "x": 12, "y": 141, "w": 12, "h": 8 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",

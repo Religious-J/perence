@@ -57,6 +57,10 @@ class DashboardChecks(unittest.TestCase):
             "perence_process_open_fds",
             "perence_process_resident_memory_bytes",
             "perence_process_cpu_seconds_total",
+            "perence_process_major_faults_total",
+            "perence_process_minor_faults_total",
+            "perence_process_read_bytes_total",
+            "perence_process_write_bytes_total",
             "perence_process_anonymous_memory_bytes",
             "perence_process_file_memory_bytes",
             "perence_cgroup_memory_cache_bytes",
@@ -76,7 +80,15 @@ class DashboardChecks(unittest.TestCase):
 
     def test_cgroup_unavailable_is_explicit_and_typo_cannot_pass(self):
         s = {("cgroup_memory_cache_bytes", ()): 120}
-        for name in ("cgroup_oom_kills_total", "cgroup_cpu_quota_cores", "process_swap_bytes"):
+        for name in (
+            "cgroup_oom_kills_total",
+            "cgroup_cpu_quota_cores",
+            "process_swap_bytes",
+            "process_major_faults_total",
+            "process_minor_faults_total",
+            "process_read_bytes_total",
+            "process_write_bytes_total",
+        ):
             self.assertTrue(soak.unavailable(f'perence_{name}{{job="perence-h20"}}', s))
         self.assertFalse(
             soak.unavailable(

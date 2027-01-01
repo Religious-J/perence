@@ -25,6 +25,9 @@ pub(super) struct Snapshot {
     pub(super) fds: u64,
     pub(super) limit: Option<u64>,
     pub(super) cpu: f64,
+    faults: Option<(u64, u64)>,
+    read: Option<u64>,
+    written: Option<u64>,
 }
 
 impl Snapshot {
@@ -70,7 +73,29 @@ impl Snapshot {
             fds,
             limit,
             cpu,
+            faults: None,
+            read: None,
+            written: None,
         })
+    }
+
+    pub(super) fn with_storage(mut self, stat: &str, io: &str) -> Self {
+        // Field 2 (comm) may contain spaces and ')'. Fields 10 and 12
+        // are this process's faults. Do not add child process counters.
+        self.faults = stat.rsplit_once(')').and_then(|(_, tail)| {
+            let mut fields = tail.split_ascii_whitespace();
+            Some((fields.nth(7)?.parse().ok()?, fields.nth(1)?.parse().ok()?))
+        });
+        let bytes = |name| {
+            io.lines()
+                .find_map(|line| line.strip_prefix(name))?
+                .trim()
+                .parse()
+                .ok()
+        };
+        self.read = bytes("read_bytes:");
+        self.written = bytes("write_bytes:");
+        self
     }
 
     fn read() -> Option<Self> {
@@ -97,7 +122,10 @@ impl Snapshot {
             t.tv_sec as f64 + t.tv_nsec as f64 / 1e9,
         )?;
         snapshot.container = Container::read();
-        Some(snapshot)
+        // Keep the other gauges if procfs restricts the optional IO data.
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let io = fs::read_to_string("/proc/self/io").unwrap_or_default();
+        Some(snapshot.with_storage(&stat, &io))
     }
 }
 
@@ -177,6 +205,33 @@ impl Process {
         ] {
             if let Some(n) = value {
                 gauge(t, key, help, n)
+            }
+        }
+        for (key, help, value) in [
+            (
+                "process_minor_faults_total",
+                "Process minor page faults without IO.",
+                s.faults.map(|x| x.0),
+            ),
+            (
+                "process_major_faults_total",
+                "Process major page faults requiring IO.",
+                s.faults.map(|x| x.1),
+            ),
+            (
+                "process_read_bytes_total",
+                "Bytes this process caused to be read from storage.",
+                s.read,
+            ),
+            (
+                "process_write_bytes_total",
+                "Bytes this process caused to be written to storage.",
+                s.written,
+            ),
+        ] {
+            if let Some(n) = value {
+                family(t, key, help, "counter");
+                let _ = writeln!(t, "perence_{key} {n}");
             }
         }
         s.container.render(t);

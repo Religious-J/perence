@@ -74,6 +74,49 @@ async fn live_process_sampling_is_cached_and_failure_keeps_the_last_snapshot() {
 }
 
 #[test]
+fn process_io_excludes_child_faults_and_distinguishes_cached_from_disk_bytes() {
+    let p = Metrics::default();
+    let sample = Snapshot::parse(
+        "VmRSS: 1 kB\nThreads: 3\n",
+        "Max open files 200 400 files",
+        18,
+        3.,
+    )
+    .unwrap();
+    let stat = "31 (engine (snapshot) test) S 4 3 2 0 -1 513 711 81 17 90 118 115";
+    let io =
+        "rchar: 9091\nwchar: 87\nread_bytes: 8192\ncancelled_write_bytes: 4096\nwrite_bytes: 256\n";
+    p.process.publish(Some(sample.with_storage(stat, io)));
+    let show = || p.render(true, 2, 2, 0, 4, Duration::from_secs(60));
+    let first = show();
+    for (k, v) in [
+        ("minor_faults", 711),
+        ("major_faults", 17),
+        ("read_bytes", 8192),
+        ("write_bytes", 256),
+    ] {
+        assert!(first.contains(&format!("perence_process_{k}_total {v}\n")));
+        assert!(first.contains(&format!("# TYPE perence_process_{k}_total counter\n")));
+    }
+    assert!(!first.contains("snapshot)"));
+    p.process.publish(Some(
+        sample.with_storage("bad", "rchar: 1\nread_bytes: no\n"),
+    ));
+    let missing = show();
+    assert!(missing.contains("perence_process_resident_memory_bytes 1024\n"));
+    assert!(
+        !missing.contains("process_read_bytes_total")
+            && !missing.contains("process_write_bytes_total")
+    );
+    assert!(
+        !missing.contains("process_major_faults_total")
+            && !missing.contains("process_minor_faults_total")
+    );
+    p.process.publish(Some(sample.with_storage(stat, "")));
+    assert!(show().contains("perence_process_major_faults_total 17\n"));
+}
+
+#[test]
 fn file_backed_ple_and_anonymous_rss_are_separate_when_reported() {
     let m = Metrics::default();
     let status = "VmRSS:\t180 kB\nRssAnon: 27 kB\nRssFile: 143 kB\nRssShmem: 10 kB\nVmHWM: 777 kB\nVmSwap: 1 kB\nVmLck: 0 kB\nThreads: 3\n";
