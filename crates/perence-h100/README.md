@@ -62,10 +62,12 @@ target on a 78-SM H20-3e. At concurrency one, a draft length of 3 gives four
 target rows including the anchor. Short BF16 attention, joined projections
 and the four-row MoE path retain eight routed experts and a BF16 shared
 expert. CUDA graphs use stable, engine-owned staging for greedy requests.
-For 17–32 rows, GDN/QSA input projections and both full-vocabulary heads
-use a 64-column BF16 warp-group kernel. It keeps the original eight FP32
-partials, reduction order and BF16 rounding. For example, eight requests
-with three proposals each give 32 target rows and 24 draft head rows.
+GDN/QSA input projections and both full-vocabulary heads use a 16-column
+BF16 MMA for 5–8 rows. For 9–16 and 17–32 rows, one warp group computes
+64 output columns over a tile of 16 or 32 input rows. All three kernels
+keep the original eight FP32 partials, reduction order and BF16 rounding.
+Eight requests with three proposals each give 32 target rows and 24 draft
+head rows. With speculation disabled the same batch has eight rows.
 At 33–256 rows, greedy target selection and full-vocabulary draft
 selection round each FP32 score to BF16 while reading it. This saves a
 second write and read of the score matrix. Requests for logits still

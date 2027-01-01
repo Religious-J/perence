@@ -10,7 +10,7 @@ inline constexpr unsigned commit_key(int len,int count) {
 
 struct H20Verify {
     bool enabled=false,split=false,row=false;
-    static constexpr bool batch_rows(int m) { return m>16 && m<=32; }
+    static constexpr bool batch_rows(int m) { return m>4 && m<=32; }
     static constexpr bool wide_rows(int m) { return m>32 && m<=256; }
     bool wide_projection(int batch,int len,int tail,int groups,bool verify) const {
         return split && !tail && !groups && wide_rows(batch*len) &&

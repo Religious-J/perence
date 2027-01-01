@@ -33,8 +33,8 @@ int main() {
     auto policy=hopper::H20Verify::select(nullptr,78,true,130101);
     for(bool enabled:{false,true}) for(bool official:{false,true}) {
         auto config=hopper::H20Verify::select(enabled?"1":"0",78,official,130101,!official);
-        for(int m:{1,4,8,16,17,24,31,32,33,64}) for(int n:{640,2048,9216,12288,12352,248320}) {
-            bool want=enabled && official && m>=17 && m<=32 && (n==9216 || n==12288 || n==248320);
+        for(int m:{1,4,5,8,9,12,16,17,24,31,32,33,64}) for(int n:{640,2048,9216,12288,12352,248320}) {
+            bool want=enabled && official && m>=5 && m<=32 && (n==9216 || n==12288 || n==248320);
             if(config.batch_projection(m,n,2048)!=want || config.batch_projection(m,n,4096))return 2;
         }
     }
@@ -47,7 +47,7 @@ int main() {
     Buffer<int> bad(1);
     for(int n:{9216,12288,N}) {
         fill<<<n*8,256,0,s>>>(weight.p,n*2048,n+617);
-        for(int m=17;m<=32;m++) for(bool round:{false,true}) {
+        for(int m=5;m<=32;m++) for(bool round:{false,true}) {
             if(!policy.batch_projection(m,n,2048))return 4;
             const int words=m*n+Guard;
             check_cuda(cudaMemsetAsync(ref.p,0,words*sizeof(float),s));
