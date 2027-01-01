@@ -137,6 +137,7 @@ promtool test rules rules.test.yml
 | 存储 | `process_major_faults_total`、`process_minor_faults_total`、`process_read_bytes_total`、`process_write_bytes_total` 反映整个进程。主缺页和物理读同步上升时对照 PLE 耗时、缓存占用和存储端延迟，单项无法证明具体原因 |
 | 采样 | `greedy_rows_total`、`ranked_rows_total`、`full_logit_rows_total` 反映目标模型回传的数据量与路径。对照 `decode_sampling_seconds` 排查 CPU 采样开销 |
 | 内存与限流 | 每 5 秒采集一次 Linux 进程、可用的 cgroup v1/v2 数据。看匿名内存、文件映射、文件缓存、FD 和 CPU 限流周期。cgroup 可能包含其他进程，只展示本级有限配额。缺字段时相应曲线为空 |
+| OOM | `cgroup_oom_kills_total` 读取 v1 `memory.oom_control` 或 v2 `memory.events` 中的 `oom_kill`。缺失时不导出，0 表示可读取且计数为零。`memory.failcnt`、`under_oom` 和 `oom_kill_disable` 均不能作为 OOM 终止次数 |
 | 硬件 | 服务进程里的 GPU 字节数来自引擎分配。物理卡利用率、功率、温度、显存和 ECC 需另采集 |
 
 表中省略前缀的服务指标统一加 `perence_`。直方图是服务端近似分位数。首个 token 和 token 间隔会覆盖后来被取消的部分流，成功时长和成功 token 计数只在完整生成后更新。

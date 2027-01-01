@@ -1773,7 +1773,7 @@
     {
       "id": 41,
       "title": "容器内存事件",
-      "description": "v1 的 failcnt 与 v2 的 max 统计触及硬限制的次数。只有 v2 提供此处的 OOM 终止计数。",
+      "description": "v1 的 failcnt 与 v2 的 max 统计触及硬限制的次数。OOM 终止数取自 v1 memory.oom_control 或 v2 memory.events 的 oom_kill。无该字段时不显示。",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -1803,7 +1803,7 @@
         {
           "refId": "B",
           "expr": "rate(perence_cgroup_oom_kills_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
-          "legendFormat": "OOM 终止 · v2 · {{instance}}",
+          "legendFormat": "OOM 终止 · {{instance}}",
           "range": true,
           "editorMode": "code"
         }

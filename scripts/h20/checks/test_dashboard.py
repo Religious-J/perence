@@ -81,6 +81,18 @@ class DashboardChecks(unittest.TestCase):
         ):
             self.assertIn(key, expr)
 
+    def test_oom_panel_explains_both_counter_sources(self):
+        board = json.loads((soak.DEPLOY / "grafana.json").read_text())
+        [(panel, target)] = [
+            (p, t)
+            for p in board["panels"]
+            for t in p.get("targets", [])
+            if "perence_cgroup_oom_kills_total" in t["expr"]
+        ]
+        self.assertIn("memory.oom_control", panel["description"])
+        self.assertIn("memory.events", panel["description"])
+        self.assertNotIn("v2", target["legendFormat"])
+
     def test_cgroup_unavailable_is_explicit_and_typo_cannot_pass(self):
         s = {("cgroup_memory_cache_bytes", ()): 120}
         for name in (

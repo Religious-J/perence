@@ -137,6 +137,9 @@ impl Container {
                 c.cache = field(&stat, "total_cache");
                 c.anonymous = field(&stat, "total_rss");
                 c.hits = value("memory.failcnt");
+                // Some v1 kernels expose only the OOM policy and current
+                // pressure. Neither is a kill count, so leave it absent.
+                c.kills = file("memory.oom_control").and_then(|s| field(&s, "oom_kill"));
             }
         }
         if let Some((base, v2)) = controller(groups, mounts, "cpu") {
@@ -200,7 +203,11 @@ impl Container {
                 "Cgroup hard limit events (v1 failcnt or v2 max), not necessarily OOMs.",
                 self.hits,
             ),
-            ("cgroup_oom_kills_total", "Cgroup v2 OOM kills.", self.kills),
+            (
+                "cgroup_oom_kills_total",
+                "Cgroup OOM kills from v1 memory.oom_control or v2 memory.events.",
+                self.kills,
+            ),
             (
                 "cgroup_cpu_periods_total",
                 "CPU bandwidth periods in this cgroup.",

@@ -133,7 +133,7 @@ groups:
         annotations:
           summary: "Process samples stale or unavailable on {{ $labels.instance }}"
       # Mapped PLE pages and reclaimable file cache can fill memory.current.
-      # Page only on sustained anonymous pressure or an actual v2 OOM kill.
+      # Page only on sustained anonymous pressure or an observed cgroup OOM kill.
       - alert: PerenceCgroupAnonymousPressure
         expr: |
           perence_cgroup_memory_anonymous_bytes{job="perence-h20"}

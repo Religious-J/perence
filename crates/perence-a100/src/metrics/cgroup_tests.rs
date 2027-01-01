@@ -158,3 +158,35 @@ fn unrelated_or_ambiguous_mounts_do_not_fall_back_to_host_values() {
     }
     assert!(sample("0::/", V2, &[]).is_empty());
 }
+
+#[test]
+fn v1_oom_kills_are_optional_and_distinct_from_pressure_and_policy() {
+    let groups = "7:memory:/pool/task\n";
+    for count in [0, 9] {
+        let input = format!("oom_kill_disable 1\nunder_oom 1\noom_kill {count}\n");
+        let body = sample(
+            groups,
+            V1,
+            &[
+                ("memory/memory.failcnt", "738"),
+                ("memory/memory.oom_control", &input),
+            ],
+        );
+        expect(
+            &body,
+            &[
+                "memory_limit_hits_total 738",
+                &format!("oom_kills_total {count}"),
+            ],
+        );
+    }
+    for input in [
+        "oom_kill_disable 0\nunder_oom 0\n",
+        "oom_kill -1\n",
+        "oom_kill unknown\n",
+        "oom_kill\n",
+    ] {
+        let body = sample(groups, V1, &[("memory/memory.oom_control", input)]);
+        assert!(!body.contains("oom_kills"));
+    }
+}
