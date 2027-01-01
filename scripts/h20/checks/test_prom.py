@@ -13,6 +13,24 @@ class TestProm(unittest.TestCase):
         with self.assertRaises(ValueError):
             ap.parse(s.replace("inference_timeout", "timeout_42"))
 
+    def test_slo_labels_are_bounded_and_scrapes_keep_them(self):
+        for key, name, values in (
+            ("slo_threshold_seconds", "objective", ("ttft", "tpot", "gap", "duration")),
+            ("slo_misses_total", "objective", ("ttft", "tpot", "gap", "duration")),
+            ("slo_requests_total", "result", ("met", "missed", "empty")),
+        ):
+            for value in values:
+                line = f'perence_{key}{{{name}="{value}"}} 1'
+                self.assertEqual(ap.get(ap.parse(line), key, **{name: value}), 1.0)
+                for bad in (
+                    line.replace(value, "unknown-0"),
+                    line.replace("} 1", ',tenant="demo"} 1'),
+                    line.replace(name + "=", "label="),
+                    f"perence_{key} 1",
+                ):
+                    with self.assertRaises(ValueError):
+                        ap.parse(bad)
+
     def test_bounded_modes_accept_one_server_info_and_reject_dynamic_values(self):
         line = 'perence_server_info{weights="official_fp8",kv="bf16",scheduler="h20",draft="3",loader="direct"} 1'
         samples = ap.parse(line)

@@ -43,6 +43,17 @@ def parse(text):
                     and labels["outcome"] in OUTCOMES,
                     "unknown request labels",
                 )
+            elif name in {"slo_threshold_seconds", "slo_misses_total"}:
+                check(
+                    set(labels) == {"objective"}
+                    and labels["objective"] in {"ttft", "tpot", "gap", "duration"},
+                    "unknown SLO objective",
+                )
+            elif name == "slo_requests_total":
+                check(
+                    set(labels) == {"result"} and labels["result"] in {"met", "missed", "empty"},
+                    "unknown SLO result",
+                )
             elif name == "server_info":
                 fields = {
                     "weights": {"int8", "official_fp8", "row_fp8"},
