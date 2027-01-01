@@ -88,8 +88,12 @@ __global__ void shared_decode(const float *x,const BF *router,const BF *gu,
     }
 }
 
+__device__ __forceinline__ float verify_top8(const float *low,int *ids,int lane);
+__device__ __forceinline__ void verify_scores(float v,float *scores,int lane);
+
 // The single-row HC already packed its result. Read the two weight
 // panels before waiting for it, then reuse one activation for Gate and Up.
+template<bool Paired>
 __global__ __launch_bounds__(512,2)
 void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *mid,experts::Workspace ws,
                    const float *x,const BF *gate_w,float *raw,float *scores) {
@@ -124,7 +128,7 @@ void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *
     // Leave one of four panels until after the wait. This reduces the
     // simultaneous weight traffic with the preceding HC projection.
     constexpr int Early=3;
-    uint4 gate[4],up[4];
+    uint4 gate[4],up[4]={};
     #pragma unroll
     for(int i=0;i<Early;i++) {
         gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
@@ -139,31 +143,56 @@ void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *
             gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
             if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
         }
-        hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
-        hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
-        if(!route) {
-            hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
-            hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+        if constexpr(Paired) {
+            // M holds eight Gate and eight Up channels, N broadcasts
+            // the single input. Each dot retains the same 16 K stripes.
+            hc80::mma(g,{gate[i].x,up[i].x,gate[i].y,up[i].y},v.x,v.y);
+            hc80::mma(g,{gate[i].z,up[i].z,gate[i].w,up[i].w},v.z,v.w);
+        } else {
+            hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
+            hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
+            if(!route) {
+                hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
+                hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+            }
         }
     }
-    __shared__ float4 sums[16][4];
-    if(lane<4) sums[warp][lane]={g.x,g.y,u.x,u.y};
-    __syncthreads();
-    if(warp) return;
-    if(t<4) {
-        #pragma unroll
-        for(int i=1;i<16;i++) {
-            float4 v=sums[i][t];
-            g.x+=v.x; g.y+=v.y;
-            u.x+=v.z; u.y+=v.w;
+    if constexpr(Paired) {
+        __shared__ float2 sums[16][8];
+        if(lane%4==0) sums[warp][lane/4]={g.x,g.z};
+        __syncthreads();
+        if(warp) return;
+        if(t<8) {
+            auto d=sums[0][t];
+            #pragma unroll
+            for(int i=1;i<16;i++) {
+                auto v=sums[i][t];
+                d.x+=v.x; d.y+=v.y;
+            }
+            col+=t;
+            if(route) low[col]=__uint_as_float(bf16_key(float(BF(d.x)),col));
+            else mid[col]=BF(swish(float(BF(d.x)))*float(BF(d.y)));
         }
-        col+=2*t;
-        if(route) {
-            *reinterpret_cast<float2*>(low+col)={__uint_as_float(bf16_key(float(BF(g.x)),col)),
-                                                __uint_as_float(bf16_key(float(BF(g.y)),col+1))};
-        } else {
-            mid[col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
-            mid[col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+    } else {
+        __shared__ float4 sums[16][4];
+        if(lane<4) sums[warp][lane]={g.x,g.y,u.x,u.y};
+        __syncthreads();
+        if(warp) return;
+        if(t<4) {
+            #pragma unroll
+            for(int i=1;i<16;i++) {
+                float4 v=sums[i][t];
+                g.x+=v.x; g.y+=v.y;
+                u.x+=v.z; u.y+=v.w;
+            }
+            col+=2*t;
+            if(route) {
+                *reinterpret_cast<float2*>(low+col)={__uint_as_float(bf16_key(float(BF(g.x)),col)),
+                                                    __uint_as_float(bf16_key(float(BF(g.y)),col+1))};
+            } else {
+                mid[col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
+                mid[col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+            }
         }
     }
     if(!route) return;
@@ -177,7 +206,8 @@ void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *
     }
     if(__shfl_sync(0xffffffff,ticket,0)==31) {
         __syncwarp();
-        best_eight<true>(low,ws.sorted,scores,t,0);
+        if constexpr(Paired) verify_scores(verify_top8(low,ws.sorted,t),scores,t);
+        else best_eight<true>(low,ws.sorted,scores,t,0);
     }
 }
 

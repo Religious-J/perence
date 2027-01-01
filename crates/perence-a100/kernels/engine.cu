@@ -611,7 +611,8 @@ struct Engine:Device {
                 // Two more CTAs produce block activations and the shared gate.
                 auto *input=bf_input+256;
                 auto *activation=input+2048;
-                check(hopper::dependent(stream,98,512,0,hopper::shared_single,
+                auto kernel=h20.enabled?hopper::shared_single<true>:hopper::shared_single<false>;
+                check(hopper::dependent(stream,98,512,0,kernel,
                     input,l.router,l.shared_gu.bf16,low,activation,ws,x,l.shared,ab,routing));
                 dispatch.prepared=true;
                 // The MLP HC has consumed all 16 x 264 partials in buf.
