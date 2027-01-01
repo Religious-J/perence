@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import aiohttp
+import preflight
 
 import matrix
 from audit_prom import check, get, parse
@@ -120,7 +121,7 @@ async def launch(a, scenario, extra, texts):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
         admin = None
-        if scenario == "admin" or getattr(a, "separate_admin", False):
+        if scenario in {"admin", "rollout"} or getattr(a, "separate_admin", False):
             with socket.socket() as control:
                 control.bind(("127.0.0.1", 0))
                 admin = control.getsockname()[1]
@@ -753,7 +754,115 @@ def slo_limits(latency):
     ]
 
 
+# Mirror the deployment example, with ephemeral loopback ports from launch().
+ROLLOUT = [
+    "--slots",
+    "64",
+    "--capacity",
+    "1048576",
+    "--max-seq-len",
+    "16384",
+    "--max-output-tokens",
+    "12288",
+    "--max-in-flight",
+    "64",
+    "--max-preparing",
+    "8",
+    "--max-http-connections",
+    "256",
+    "--max-request-bytes",
+    "16777216",
+    "--max-buffered-bytes",
+    "268435456",
+    "--max-source-pixels",
+    "33554432",
+    "--max-image-buffer-bytes",
+    "2147483648",
+    "--max-websockets",
+    "0",
+    "--header-timeout-ms",
+    "10000",
+    "--write-timeout-ms",
+    "30000",
+    "--queue-timeout-ms",
+    "30000",
+    "--inference-timeout-ms",
+    "120000",
+    "--worker-timeout-ms",
+    "120000",
+    "--drain-timeout-ms",
+    "160000",
+    "--slo-ttft-ms",
+    "2000",
+    "--slo-tpot-ms",
+    "50",
+    "--slo-gap-ms",
+    "500",
+    "--slo-duration-ms",
+    "10000",
+]
+
+
+def rollout_config(meta, port, admin):
+    row = meta["row"]
+    expectations = [
+        "prefix_slots=0",
+        "max_slots=64",
+        "max_seq_len=16384",
+        "max_output_tokens=12288",
+        "max_in_flight=64",
+        "max_preparing=8",
+        "max_http_connections=256",
+        "max_request_bytes=16777216",
+        "http_body_limit_bytes=268435456",
+        "max_source_pixels=33554432",
+        "image_buffer_limit_bytes=2147483648",
+        "max_websockets=0",
+        "queue_timeout_seconds=30",
+        "inference_timeout_seconds=120",
+        "worker_timeout_seconds=120",
+        "drain_timeout_seconds=160",
+    ]
+    return preflight.arguments(
+        [
+            "--port",
+            str(port),
+            "--admin-port",
+            str(admin),
+            "--weights",
+            "row_fp8" if row else "official_fp8",
+            "--kv",
+            meta["kv"],
+            "--loader",
+            "image" if row else "direct",
+            "--scheduler",
+            "h20",
+            "--draft",
+            str(meta["depth"]),
+            "--slo-ms",
+            "2000",
+            "50",
+            "500",
+            "10000",
+            "--generate",
+            *(arg for item in expectations for arg in ("--expect", item)),
+        ]
+    )
+
+
+async def rollout(p):
+    info = json.loads((p.dest / "config.json").read_text())
+    probe = rollout_config(info, p.port, p.admin_port)
+    result = await preflight.probe(probe)
+    samples = await wait_for(p.metrics, idle)
+    check(outcome(samples, "success") == 1, "unexpected request count")
+    completed = sum(get(samples, "slo_requests_total", result=k) for k in ("met", "missed"))
+    check(completed == 1, "no SLO observation for the canary request")
+    return {"success": 1, "limits": len(result["checked"]), "tokens": result["generation"]["m"]}
+
+
 SCENARIOS = {
+    "rollout": (rollout, ROLLOUT),
     "slo": (slo, slo_limits("60000")),
     "slo_tight": (slo, slo_limits("1")),
     "kv_pressure": (kv_pressure, ["--slots", "6", "--capacity", "4096", "--max-in-flight", "32"]),

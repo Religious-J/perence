@@ -1374,7 +1374,7 @@
         {
           "refId": "B",
           "expr": "rate(perence_http_header_timeouts_total{job=\"perence-h20\",instance=~\"${instance:regex}\"}[5m])",
-          "legendFormat": "头部超时 · {{instance}}",
+          "legendFormat": "读头超时（含空闲长连接） · {{instance}}",
           "range": true,
           "editorMode": "code"
         },

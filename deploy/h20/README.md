@@ -66,6 +66,22 @@ curl --fail --silent --show-error http://127.0.0.1:8000/v1/models
 
 滚动发布时先撤掉后端流量，等待路由传播，再发 SIGTERM。SIGINT 也能触发摘流。已接收的请求继续处理，等待 HTTP 响应写完。超过 `--drain-timeout-ms` 后进程返回错误。终止宽限期需覆盖摘流传播、排空与清理。本例建议从 190 秒开始演练。同步 CUDA 调用或驱动卡死可能阻塞进程内定时器，务必配置外部强制结束和替换实例的策略。
 
+### 放量前核对单副本
+
+在应用容器或同一网络命名空间内运行下方脚本。先安装 `aiohttp` 和 `prometheus-client`。端口必须指向同一实例的本机回环地址，不能经过多个副本共用的负载均衡。官方与逐行 FP8 的模型名可以相同，脚本还会检查实际的权重类型、KV 格式、加载方式、调度策略和草稿上限。
+
+```bash
+python3 -B scripts/h20/preflight.py --port 8000 --admin-port 9901 \
+  --weights official_fp8 --kv bf16 --loader direct --scheduler h20 --draft 3 \
+  --expect prefix_slots=0 --expect max_in_flight=64 --expect max_preparing=8 \
+  --expect max_seq_len=16384 --expect max_output_tokens=12288 \
+  --expect max_websockets=0 --expect inference_timeout_seconds=120
+```
+
+- 默认只发 GET，同时检查就绪、存活、摘流状态、模型列表和两个端口的路由隔离。逐行示例把权重、KV 和加载参数改为 `--weights row_fp8 --kv fp8 --loader image`。启动参数与预期不符、实例不可用或超过总时限（默认 15 秒）时返回非零。
+- `--expect` 可重复指定无标签的数值指标，省去 `perence_` 前缀。要核对联合目标可加 `--slo-ms 2000 50 500 10000`，四个零要求关闭，省略则跳过该项。
+- 确认实例可承接测试流量后加 `--generate`。它会再发一次最多 8 个 token 的合成流式请求，检查内容、用量与结束标记，计入请求指标。该检查验证生成链路，模型内容和二进制版本仍须另行独立校验。
+
 ## 3. 容量与超时
 
 | 配置 | 默认值 | 需要关注的行为 |
@@ -110,6 +126,7 @@ promtool test rules rules.test.yml
 | --- | --- |
 | 实例身份 | `perence_server_info` 提供权重、KV、调度、草稿及加载模式。按部署版本保留外部发布标识 |
 | 输出速度 | `rate(perence_emitted_tokens_total[5m])` 包括进行中和后来取消的输出。成功生成量用 `rate(perence_generation_tokens_total[5m])` |
+| 连接 | `http_header_timeouts_total` 和 `admin_header_timeouts_total` 包含等待下一条请求时的空闲 Keep-Alive 到期。检查实际采集是否失败应看 Prometheus 的 `up` 及管理端拒绝、写超时与连接错误 |
 | 失败 | `perence_requests_total{operation,outcome}` 按操作和终态统计。无效输入、取消、容量拒绝、排队到期、推理到期、服务不可用各自独立 |
 | 首字 | `time_to_first_token_seconds` 计到服务端响应消费方收到首个模型 token。另看入口代理和客户端首个非空内容块 |
 | 逐 token | `time_per_output_token_seconds` 为成功请求首尾 token 时间差除以输出长度减 1。单 token 请求无此项。`inter_token_seconds` 含投机验证突发 |
