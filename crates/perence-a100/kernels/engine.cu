@@ -449,10 +449,31 @@ struct Engine:Device {
                 l.decay,l.dt,l.conv,cv,memory,aux+n*8192,mid+n*4096,workspace);
             hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,raw,l.norm,bf_input);
         }
+        packed_residual(l,m);
+    }
+
+    void packed_residual(const Layer &l,int m) {
         auto *out=reinterpret_cast<BF*>(y);
         check(prompt_gemm.run(handle,stream,workspace,bf_input,l.out.bf16,out,m,2048,4096));
         const auto &h=l.mlp;
         a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},h20.enabled || h20.row);
+    }
+
+    // Above the small-kernel cutoff the mix and side projection already
+    // share a BF16 input. Stage QKV in the idle 8192-float auxiliary rows,
+    // then expand once for the unchanged attention and state kernels.
+    void wide_block(const Layer &l,int layer,int batch,int len,int stride,bool verify,bool window) {
+        int m=batch*len;
+        auto *qkv=reinterpret_cast<BF*>(aux);
+        check(hopper::prompt_project(handle,bf_input+256*m,l.qkv.bf16,qkv,m,l.qkv.n,2048));
+        hopper::expand_verify<<<m*l.qkv.n/1024,256,0,stream>>>(qkv,buf);
+        if(layer%4==3) {
+            attention(l,layer/4,m,len,0,stride,{},true,window);
+        } else {
+            gdn_state(l,layer-layer/4,batch,len,0,verify,{},false);
+            hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,bf_input);
+        }
+        packed_residual(l,m);
     }
 
     // BF16 rows, 2048 outputs each. The two batches read disjoint halves
@@ -471,16 +492,15 @@ struct Engine:Device {
     }
 #endif
 
-    void gdn(const Layer &l,int j,int batch,int len,int tail,bool verify,Group pack,
-             bool packed_out,bool linked) {
-        int n=batch*len,m=n+tail;
+    void gdn_state(const Layer &l,int j,int batch,int len,int tail,bool verify,Group pack,bool linked) {
+        int n=batch*len;
         float *memory=ssm+size_t(j)*state_words;
         float *cv=conv+size_t(j)*slots*conv_words;
         if(verify) {
             transitions.trace(stream,rows,batch,len,buf,l.conv,cv,aux,
                 convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j,linked);
 #ifdef PERENCE_HOPPER
-        } else if(m==1 && batch==1 &&
+        } else if(n+tail==1 && batch==1 &&
                   ((h20.split && l.qkv.bf16 && l.out.bf16) ||
                    (linked && h20.row && !l.qkv.bf16 && !l.out.bf16))) {
             check(hopper::decode_gdn<30>(stream,rows,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid));
@@ -500,6 +520,12 @@ struct Engine:Device {
             fast_gdn<30>(stream,rows+n,1,tail,buf+n*12288,l.conv,cv,aux+n*8192,ab+n*64,
                 l.decay,l.dt,memory,mid+n*4096,workspace);
         }
+    }
+
+    void gdn(const Layer &l,int j,int batch,int len,int tail,bool verify,Group pack,
+             bool packed_out,bool linked) {
+        int m=batch*len+tail;
+        gdn_state(l,j,batch,len,tail,verify,pack,linked);
 #ifdef PERENCE_HOPPER
         if(packed_out) {
             if(linked) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input,m));
@@ -551,7 +577,7 @@ struct Engine:Device {
             return check(sparse80::indexed_verify<2>(stream,rows,pages,buf,aux,cache,top,gated,m,scores));
         }
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
-            if(window && ((h20.row && !l.out.bf16) || (h20.enabled && m>len && l.out.bf16)))
+            if(window && !packed_out && ((h20.row && !l.out.bf16) || (h20.enabled && m>len && l.out.bf16)))
                 return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
                             cache,ix,l.ikn,raw,blocks,gated,m,scores,len));
             if(window && h20.split && (packed_out || (m==1 && l.out.bf16)))
@@ -675,6 +701,7 @@ struct Engine:Device {
         q4::experts::Reduction pending{};
 #ifdef PERENCE_HOPPER
         const bool prompt=h20.pack_prompt(batch,len,tail,pack.count,verify) && workspace;
+        const bool wide=verify_output && h20.wide_projection(batch,len,tail,pack.count,verify);
         const int packed_width=workspace && (!n || verify) ? h20.prompt_span(n,tail,pack.count,pack.width) : 0;
         const bool dense=prompt || (packed_width && !arena.scales());
         const int bytes=dense && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
@@ -722,6 +749,11 @@ struct Engine:Device {
                 a100_project(*this,x,side,output,m,width);
 #ifdef PERENCE_HOPPER
                 round_bf16<<<(m*width+255)/256,256,0,stream>>>(output,m*width);
+                if(wide && l.out.bf16) {
+                    wide_block(l,i,batch,len,stride,verify,window);
+                    moe(l,m,i>0 && i<39 ? &pending : nullptr);
+                    continue;
+                }
                 if(l.out.bf16 && (sparse ? bytes!=0 : (prompt || packed_width))) {
                     prompt_block(l,i,batch,len,tail,width,stride,bytes,prompt?m:packed_width);
                     moe(l,m,i>0 && i<39 ? &pending : nullptr);
@@ -859,6 +891,13 @@ struct Engine:Device {
                 max_word_bf16<1><<<tiles,256,0,stream>>>(reinterpret_cast<float4*>(logits),partial,choice);
                 max_word<<<1,256,0,stream>>>(partial,choice,tiles,nullptr,pick);
             } else round_bf16<<<vocab/256,256,0,stream>>>(logits,vocab);
+            return;
+        }
+        // For large greedy batches the only consumer is argmax. Round
+        // there, avoiding a second full-vocabulary write and reread.
+        if(h20.enabled && head.bf16 && (mode&3)==1 && hopper::H20Verify::wide_rows(outputs)) {
+            gemm(values,head.bf16,logits,outputs,head.n,head.k);
+            greedy_bf16_rows(stream,logits,partial,choice,pick,outputs);
             return;
         }
         if(head.bf16 && h20.batch_projection(outputs,head.n,head.k)) {

@@ -1141,7 +1141,8 @@ struct A100Draft {
                 if(rows>32 || !a100_bf_packed(s,norm,bf_head,logits,rows,n,2048))
                     d.gemm_bf(norm,bf_head,logits,rows,n,2048);
 #ifdef PERENCE_HOPPER
-                if(batch==1 && (rows==3 || rows==4))
+                if((batch==1 && (rows==3 || rows==4)) ||
+                   (h20_compact && hopper::H20Verify::wide_rows(rows)))
                     draft80::select_bf16(s,logits,partial,values,ids,rows);
                 else
 #endif

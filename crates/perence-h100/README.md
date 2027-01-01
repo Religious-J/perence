@@ -66,14 +66,23 @@ For 17–32 rows, GDN/QSA input projections and both full-vocabulary heads
 use a 64-column BF16 warp-group kernel. It keeps the original eight FP32
 partials, reduction order and BF16 rounding. For example, eight requests
 with three proposals each give 32 target rows and 24 draft head rows.
-Other lengths, sampling and FP8 KV use the regular code wherever an
-optimization's preconditions fail.
+At 33–256 rows, greedy target selection and full-vocabulary draft
+selection round each FP32 score to BF16 while reading it. This saves a
+second write and read of the score matrix. Requests for logits still
+materialize the rounded scores. Both BF16 and FP8 E4M3 KV are supported.
 
 The split output projection and BF16 packed prompt projections require
 cuBLAS version `130101` to preserve the validated reduction order. They
 cover single prompts of 256–1,024 rows in multiples of 16 and eligible
 uniform packed prompt spans up to 2,048 prompt rows. Ragged batches and
 unsupported shapes use the existing fallbacks.
+
+With the same cuBLAS version, a pure decode step of 33–256 rows can
+reuse the mix's packed input for QKV and keep the output projection in
+BF16 through the residual addition. This covers one row per request in
+ordinary decode and two to four rows in DFlash2 verification. The QKV
+scratch occupies the auxiliary buffer before the state update. GDN state
+and residual arithmetic stay in FP32. No new device buffer is allocated.
 
 For the official target on H20-3e, packed prompts totaling 1,024–1,088
 or 2,048–2,304 rows (including verification) use fixed cuBLASLt tiles
