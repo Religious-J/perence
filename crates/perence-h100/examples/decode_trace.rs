@@ -21,12 +21,19 @@ fn main() -> Result<()> {
     ensure!(seqs.len() == 32 && seqs.iter().all(|v| v.len() == 1152));
     let format = Format::Fp8;
     let mut dev = Device::open_for(
-        Path::new(&args[1]), 32, 65536, 2048, true, false,
+        Path::new(&args[1]),
+        32,
+        65536,
+        2048,
+        true,
+        false,
         (format, format.cache(Some("bf16"))?),
     )?;
     let repeats: i32 = env::var("REPEATS").unwrap_or_else(|_| "4".into()).parse()?;
     let profile = env::var_os("CAPTURE").is_some();
-    let batch = env::var("BATCH").unwrap_or_else(|_| "1".into()).parse::<usize>()?;
+    let batch = env::var("BATCH")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()?;
     ensure!((1..=32).contains(&batch));
     {
         for trial in -1..repeats {

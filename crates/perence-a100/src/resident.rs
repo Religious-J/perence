@@ -178,18 +178,29 @@ fn random_ple_advice_preserves_unaligned_cross_page_rows() {
     use memmap2::MmapOptions;
     use std::os::unix::fs::FileExt;
     let path = std::env::temp_dir().join(format!("perence-faults-{}", std::process::id()));
-    let file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
     std::fs::remove_file(&path).unwrap();
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
     file.set_len((page * 3) as u64).unwrap();
     file.write_all_at(&[7; 128], (page - 9) as u64).unwrap();
-    let map = unsafe { MmapOptions::new().offset((page - 9) as u64).len(page).map(&file).unwrap() };
+    let map = unsafe {
+        MmapOptions::new()
+            .offset((page - 9) as u64)
+            .len(page)
+            .map(&file)
+            .unwrap()
+    };
     assert_eq!(ple_state(std::slice::from_ref(&map)), PleState::Cold);
     assert!(random_ple(std::slice::from_ref(&map)));
     hint_ple(&map, 0);
     hint_ple(&map, page - 128);
     assert_eq!(map[..128], [7; 128]);
-    assert_eq!(map[page-128..], [0;128]);
+    assert_eq!(map[page - 128..], [0; 128]);
 }
 
 // PLE addresses are hashes, so streaming read-ahead brings in mostly unrelated
@@ -238,7 +249,11 @@ pub(crate) fn ple_state(maps: &[memmap2::Mmap]) -> PleState {
     for map in maps {
         let middle = &map[map.len() / 2..];
         let skip = middle.as_ptr().align_offset(page);
-        if middle.get(skip..).and_then(|s| s.get(..page)).is_some_and(resident) {
+        if middle
+            .get(skip..)
+            .and_then(|s| s.get(..page))
+            .is_some_and(resident)
+        {
             hit = true;
         } else {
             miss = true;
@@ -271,17 +286,22 @@ impl PleHints {
         if page < 128 || !page.is_power_of_two() {
             return None;
         }
-        let ranges = maps.iter().map(|map| (map.as_ptr() as usize % page, map.len()));
+        let ranges = maps
+            .iter()
+            .map(|map| (map.as_ptr() as usize % page, map.len()));
         Some(Self::with_layout(page, ranges))
     }
 
     fn with_layout(page: usize, ranges: impl IntoIterator<Item = (usize, usize)>) -> Self {
         let mut pages = 0;
-        let bases = ranges.into_iter().map(|(offset, len)| {
-            let base = pages * page + offset;
-            pages += (offset + len).div_ceil(page);
-            base
-        }).collect();
+        let bases = ranges
+            .into_iter()
+            .map(|(offset, len)| {
+                let base = pages * page + offset;
+                pages += (offset + len).div_ceil(page);
+                base
+            })
+            .collect();
         Self {
             shift: page.trailing_zeros(),
             bases,
@@ -353,14 +373,18 @@ impl PleHints {
                 }
                 touched
             };
-            let worker = if thread::available_parallelism().is_ok_and(|n| Self::can_overlap(n.get())) {
-                thread::Builder::new().spawn_scoped(scope, reader).ok()
-            } else {
-                None
-            };
+            let worker =
+                if thread::available_parallelism().is_ok_and(|n| Self::can_overlap(n.get())) {
+                    thread::Builder::new().spawn_scoped(scope, reader).ok()
+                } else {
+                    None
+                };
             let result = upload();
             stop.store(true, Ordering::Relaxed);
-            (result, worker.map_or(0, |w| w.join().expect("PLE mapping worker panicked")))
+            (
+                result,
+                worker.map_or(0, |w| w.join().expect("PLE mapping worker panicked")),
+            )
         });
         self.started = Instant::now();
         result
@@ -428,11 +452,19 @@ mod hint_tests {
                 .map(|lane| {
                     let hints = &hints;
                     s.spawn(move || {
-                        (0..129).filter(|i| hints.claim(0, i * 4096 + lane * 128)).count()
+                        (0..129)
+                            .filter(|i| hints.claim(0, i * 4096 + lane * 128))
+                            .count()
                     })
                 })
                 .collect();
-            assert_eq!(handles.into_iter().map(|h| h.join().unwrap()).sum::<usize>(), 129);
+            assert_eq!(
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .sum::<usize>(),
+                129
+            );
         });
     }
 }

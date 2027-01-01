@@ -102,7 +102,12 @@ fn lexical_blocks_match_each_row_across_slots_and_irregular_tails() {
         .collect::<Vec<_>>();
     let mut expected = vec![0; rows.len() * WORDS];
     for (row, out) in rows.iter().zip(expected.as_chunks_mut::<WORDS>().0) {
-        for (chunk, id) in out.as_chunks_mut::<128>().0.iter_mut().zip(reference(&groups, row)) {
+        for (chunk, id) in out
+            .as_chunks_mut::<128>()
+            .0
+            .iter_mut()
+            .zip(reference(&groups, row))
+        {
             chunk.copy_from_slice(&source[id * 128..id * 128 + 128]);
         }
     }

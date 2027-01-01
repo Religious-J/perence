@@ -10,10 +10,18 @@ use std::{io::BufRead, path::Path};
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    ensure!(args.len() == 2, "usage: official-check IMAGE < reference.jsonl");
+    ensure!(
+        args.len() == 2,
+        "usage: official-check IMAGE < reference.jsonl"
+    );
     let format = Format::Fp8;
     let mut dev = Device::open_for(
-        Path::new(&args[1]), 2, 16384, 4096, true, false,
+        Path::new(&args[1]),
+        2,
+        16384,
+        4096,
+        true,
+        false,
         (format, format.cache(Some("bf16"))?),
     )?;
     for line in std::io::stdin().lock().lines() {
@@ -35,10 +43,16 @@ fn main() -> Result<()> {
             order.select_nth_unstable_by(10, cmp);
             order[..10].sort_unstable_by(cmp);
             let peak = f64::from(scores[order[0]]);
-            let sum = scores.iter().map(|&s| (f64::from(s) - peak).exp()).sum::<f64>();
+            let sum = scores
+                .iter()
+                .map(|&s| (f64::from(s) - peak).exp())
+                .sum::<f64>();
             let logprob = f64::from(scores[usize::try_from(token)?]) - peak - sum.ln();
-            println!("{}", json!({"case":item["case"], "n":n, "step":step, "top":&order[..10],
-                "target":token, "logprob":logprob, "max":peak}));
+            println!(
+                "{}",
+                json!({"case":item["case"], "n":n, "step":step, "top":&order[..10],
+                "target":token, "logprob":logprob, "max":peak})
+            );
             ids.push(token);
         }
         dev.clear(0)?;

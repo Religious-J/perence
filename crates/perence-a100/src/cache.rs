@@ -420,17 +420,23 @@ mod fp8_table_tests {
 
     #[test]
     fn official_lookup_keeps_history_order_and_cancellation() {
-        let n = Ngrams { factors:[1,2,4], sizes:[2;16], offsets:[0;16] };
-        let src:Vec<u8> = [vec![0x38;128],vec![0xc0;128]].concat();
+        let n = Ngrams {
+            factors: [1, 2, 4],
+            sizes: [2; 16],
+            offsets: [0; 16],
+        };
+        let src: Vec<u8> = [vec![0x38; 128], vec![0xc0; 128]].concat();
         let lut = fp8_ngram_lut(0.5);
-        let rows:Vec<_> = (0..513).map(|i|Row::from_history(0,&[i % 2],0).unwrap()).collect();
-        let mut out=vec![0; rows.len()*WORDS];
+        let rows: Vec<_> = (0..513)
+            .map(|i| Row::from_history(0, &[i % 2], 0).unwrap())
+            .collect();
+        let mut out = vec![0; rows.len() * WORDS];
         let table = NgramTable::Fp8(&src, &lut);
-        assert!(!n.gather_table(&rows,table,&mut out,||true));
-        assert!(n.gather_table(&rows,table,&mut out,||false));
-        for (i,word) in out.as_chunks::<WORDS>().0.iter().enumerate() {
-            let expected=if i%2==0 {0x3f00} else {0xbf80};
-            assert!(word.iter().all(|v| *v==expected));
+        assert!(!n.gather_table(&rows, table, &mut out, || true));
+        assert!(n.gather_table(&rows, table, &mut out, || false));
+        for (i, word) in out.as_chunks::<WORDS>().0.iter().enumerate() {
+            let expected = if i % 2 == 0 { 0x3f00 } else { 0xbf80 };
+            assert!(word.iter().all(|v| *v == expected));
         }
     }
 }
@@ -439,15 +445,26 @@ mod fp8_table_tests {
 #[test]
 fn split_ple_rows_match_the_contiguous_table() {
     use memmap2::MmapMut;
-    let source: Vec<u8> = (0..6).flat_map(|r| [0x30+r;128]).collect();
-    let maps: Vec<_> = source.as_chunks::<256>().0.iter().map(|chunk| {
-        let mut m = MmapMut::map_anon(256).unwrap();
-        m.copy_from_slice(chunk);
-        m.make_read_only().unwrap()
-    }).collect();
+    let source: Vec<u8> = (0..6).flat_map(|r| [0x30 + r; 128]).collect();
+    let maps: Vec<_> = source
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let mut m = MmapMut::map_anon(256).unwrap();
+            m.copy_from_slice(chunk);
+            m.make_read_only().unwrap()
+        })
+        .collect();
     let lut = fp8_ngram_lut(0.5);
-    let n = Ngrams { factors:[1,2,4], sizes:[6;16], offsets:[0;16] };
-    let rows:Vec<_> = (0..6).map(|i|Row::from_history(0,&[i],0).unwrap()).collect();
+    let n = Ngrams {
+        factors: [1, 2, 4],
+        sizes: [6; 16],
+        offsets: [0; 16],
+    };
+    let rows: Vec<_> = (0..6)
+        .map(|i| Row::from_history(0, &[i], 0).unwrap())
+        .collect();
     let mut expected = vec![0; WORDS * rows.len()];
     let mut actual = expected.clone();
     n.gather_block(&rows, NgramTable::Fp8(&source, &lut), &mut expected);
@@ -466,17 +483,19 @@ fn split_ple_rows_match_the_contiguous_table() {
 #[test]
 fn cold_hints_follow_logical_ple_rows_across_segments() {
     use memmap2::MmapMut;
-    let maps: Vec<_> = (0..3).map(|i| {
-        let mut m = MmapMut::map_anon(256).unwrap();
-        m[..128].fill(2*i);
-        m[128..].fill(2*i+1);
-        m.make_read_only().unwrap()
-    }).collect();
+    let maps: Vec<_> = (0..3)
+        .map(|i| {
+            let mut m = MmapMut::map_anon(256).unwrap();
+            m[..128].fill(2 * i);
+            m[128..].fill(2 * i + 1);
+            m.make_read_only().unwrap()
+        })
+        .collect();
     for id in 0..6 {
         let (map, pos) = split_row(&maps, id);
         assert_eq!(map[pos], id as u8);
         assert_eq!(pos, 128 * (id % 2));
         crate::resident::hint_ple(map, pos);
-        assert_eq!(map[pos+127], id as u8);
+        assert_eq!(map[pos + 127], id as u8);
     }
 }
