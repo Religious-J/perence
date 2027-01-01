@@ -10,6 +10,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, TraceConfig
 
 import audit_prom as ap
 import matrix
+from audit_prom import recovery_state
 
 
 def arguments(argv=None):
@@ -93,16 +94,6 @@ async def read(session, path, want=200):
 
 async def reject_redirect(*_):
     raise ValueError("redirect refused")
-
-
-def recovery_state(samples):
-    """Worker gauges can lag HTTP completion until commit and reap have finished."""
-    capacity = ap.get(samples, "kv_capacity_tokens")
-    free = ap.get(samples, "kv_free_tokens")
-    cached = ap.get(samples, "prefix_slots") > 0
-    ap.check(0 <= free <= capacity and capacity > 0, "invalid KV accounting")
-    busy = [key for key in ap.ACTIVE if ap.get(samples, key) != 0]
-    return not busy and (cached or free == capacity), free == capacity
 
 
 def counters(samples):
