@@ -90,4 +90,20 @@ python3 -B scripts/h20/soak.py "${OFFICIAL[@]}" --seconds 1800 --concurrency 64 
 
 可在上述 `soak.py` 命令中增加 `--slo-ms 2000 50 500 10000`，按顺序指定首字、平均输出间隔、最长间隔和总耗时的毫秒目标。程序会检查达标请求与输出的计数守恒。在指定 Prometheus 时还会加载可选的有效吞吐规则，检查附加仪表盘的全部查询。核对达标与超标两种极端情况可执行 `service_checks.py` 的 `--scenarios slo slo_tight`。
 
+## 离线验收
+
+`acceptance.py` 读取本版本工具保存的场景子目录。它不启动模型、修改运行结果或执行发布。需要校验测试所用二进制时传入 `--binary`。固定速率测试会在所有档位结束且服务正常退出后写入 `result.json`，只有中间汇总的目录无法通过验收。长测会重新计算各轮请求数、token 计数、资源变化，并与结束时的指标快照对账。
+
+```bash
+python3 -B scripts/h20/acceptance.py arrival "$RUN/arrival/arrival" --binary "$BIN"
+python3 -B scripts/h20/acceptance.py soak "$RUN/soak/soak" --binary "$BIN" \
+  --min-seconds 1800 --require-prometheus
+```
+
+核对失败时进程以非零状态退出。以下门槛需要按部署目标显式指定，工具不设默认上线指标。
+
+- 两种场景都可指定 `--min-attainment`，范围 0 到 1。固定速率场景逐档检查客户端达标请求数除以全部计划请求数，包含客户端未发出的请求。长测场景要求测试时启用 `--slo-ms`，检查服务端同时达标的成功生成占全部成功生成的比例。长测主动取消和故意发送的无效输入另行核对。
+- 长测支持 `--max-anon-growth-mib`、`--max-gpu-growth-mib` 和 `--max-fd-growth`。使用最后与第二个四分位时间段的中位数差，至少需要 8 轮且必须有相应系统指标。
+- `--require-prometheus` 要求长测保存 Prometheus 健康和面板查询结果。`--fail-on-alert` 还要求最后一次观测没有待触发或正在触发的告警。完整的历史告警需在外部监控系统核对。
+
 完整 CUDA 和批处理回归命令见 [Hopper README](../../crates/perence-h100/README.md)。业务数据、模型分片、启动日志和原始追踪文件均应留在获准的存储位置。

@@ -174,6 +174,12 @@ def warm_count(capacity, slots, max_in_flight, client_limit):
     return min(8, slots, max_in_flight, client_limit, max(1, capacity // 2048))
 
 
+def completed(path, rates, count):
+    # Mark the run complete only after all rates finish and the server exits cleanly.
+    with (path / "result.json").open("x") as stream:
+        json.dump({"exit": 0, "rates": rates, "count": count}, stream, allow_nan=False)
+
+
 async def run(a):
     from tokenizers import Tokenizer
 
@@ -235,6 +241,7 @@ async def run(a):
             print(json.dumps(result), flush=True)
         p.proc.terminate()
         await p.exit()
+        completed(p.dest, rates, a.count)
 
 
 if __name__ == "__main__":
