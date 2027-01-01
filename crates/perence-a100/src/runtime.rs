@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{
     cache::{LIMIT, PAGE},
@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--max-seq-len N] [--max-output-tokens N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-image-buffer-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--inference-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--max-seq-len N] [--max-output-tokens N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-image-buffer-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--inference-timeout-ms N] [--worker-timeout-ms N] [--slo-ttft-ms N] [--slo-tpot-ms N] [--slo-gap-ms N] [--slo-duration-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -59,6 +59,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut ws_session_bytes = 64 << 20;
     let mut queue_timeout_ms = 30_000;
     let mut inference_timeout_ms = 0;
+    let mut slo = crate::metrics::slo::Limits::default();
     let mut worker_timeout_ms = 120_000;
     let mut drain_timeout_ms = 30_000;
     let mut chunk = 8192;
@@ -109,6 +110,10 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--queue-timeout-ms" => queue_timeout_ms = value()?.parse()?,
             "--inference-timeout-ms" => inference_timeout_ms = value()?.parse()?,
             "--worker-timeout-ms" => worker_timeout_ms = value()?.parse()?,
+            "--slo-ttft-ms" => slo.ttft = Duration::from_millis(value()?.parse()?),
+            "--slo-tpot-ms" => slo.tpot = Duration::from_millis(value()?.parse()?),
+            "--slo-gap-ms" => slo.gap = Duration::from_millis(value()?.parse()?),
+            "--slo-duration-ms" => slo.duration = Duration::from_millis(value()?.parse()?),
             "--drain-timeout-ms" => drain_timeout_ms = value()?.parse()?,
             "--prefixes" => cfg.prefixes = value()?.parse()?,
             "--capacity" => cfg.capacity = value()?.parse()?,
@@ -240,6 +245,8 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         );
     }
     let ready = Instant::now();
+    worker.metrics.slo.limits.set(slo)
+        .map_err(|_| anyhow::anyhow!("latency objectives already initialized"))?;
     worker.metrics.runtime.set(crate::metrics::RuntimeInfo {
         format,
         official,

@@ -23,6 +23,9 @@ mod process;
 #[cfg(all(target_os = "linux", test))]
 mod process_tests;
 mod progress;
+pub(crate) mod slo;
+#[cfg(test)]
+mod slo_tests;
 mod sockets;
 mod transport;
 pub(crate) use progress::Progress;
@@ -173,6 +176,7 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 #[derive(Default)]
 pub(crate) struct Metrics {
     pub(crate) runtime: std::sync::OnceLock<RuntimeInfo>,
+    pub(crate) slo: slo::Slo,
     pub(crate) engine: engine::Engine,
     pub(crate) sockets: Arc<Sockets>,
     pub(crate) transport: Arc<Transport>,
@@ -306,6 +310,7 @@ impl Metrics {
             start: Instant::now(),
             first: None,
             last: None,
+            max_gap: std::time::Duration::ZERO,
         })
     }
 
@@ -327,6 +332,7 @@ impl Metrics {
         if let Some(info) = self.runtime.get() {
             info.render(t);
         }
+        self.slo.render(t);
         seconds(
             t,
             "worker_timeout_seconds",
@@ -581,6 +587,7 @@ pub(crate) struct Request {
     start: Instant,
     first: Option<Instant>,
     last: Option<Instant>,
+    max_gap: std::time::Duration,
 }
 
 impl Request {
@@ -590,10 +597,9 @@ impl Request {
 
     pub(crate) fn token(&mut self, now: Instant) {
         if let Some(previous) = self.last {
-            self.lease
-                .0
-                .interval
-                .observe((now - previous).as_micros() as u64);
+            let gap = now - previous;
+            self.max_gap = self.max_gap.max(gap);
+            self.lease.0.interval.observe(gap.as_micros() as u64);
         } else {
             self.lease
                 .0
@@ -612,7 +618,9 @@ impl Request {
         draft: Option<(usize, usize, usize)>,
     ) {
         let m = &self.lease.0;
-        m.duration.observe(self.start.elapsed().as_micros() as u64);
+        let elapsed = self.start.elapsed();
+        m.duration.observe(elapsed.as_micros() as u64);
+        m.slo.observe(&self, elapsed, tokens);
         m.prompt.fetch_add(prompt as u64, Relaxed);
         m.cached.fetch_add(cached as u64, Relaxed);
         m.generated.fetch_add(tokens as u64, Relaxed);
