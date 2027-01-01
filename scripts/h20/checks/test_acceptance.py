@@ -7,10 +7,9 @@ from pathlib import Path
 
 import acceptance as ac
 import arrival
-import soak
-
 import audit_prom as ap
 import service_checks as sc
+import soak
 
 
 class TestAcceptance(unittest.TestCase):

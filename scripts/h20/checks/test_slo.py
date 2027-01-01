@@ -1,9 +1,8 @@
 import json
 import unittest
 
-import soak
-
 import service_checks as sc
+import soak
 
 
 class ObjectiveChecks(unittest.TestCase):

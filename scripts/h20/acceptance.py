@@ -7,10 +7,9 @@ import math
 from pathlib import Path
 
 import arrival
-import soak
-
 import audit_prom as ap
 import service_checks as sc
+import soak
 from audit_prom import check
 
 

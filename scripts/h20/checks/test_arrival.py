@@ -5,7 +5,6 @@ import json
 import unittest
 
 import arrival as a
-
 import audit_prom as ap
 
 

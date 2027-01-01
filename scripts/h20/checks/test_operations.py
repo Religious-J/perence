@@ -76,13 +76,13 @@ class OperationsChecks(unittest.TestCase):
             self.assertFalse(soak.unavailable("perence_admin_connections", {}))
 
     def test_acceptance_checks_the_recorded_dashboard_set(self):
-        old = dict(
-            healthy_rules=len(soak.rule_names(False)),
-            dashboard_queries=len(soak.dashboard_queries()),
-            up=1,
-            worker=1,
-            alerts=[],
-        )
+        old = {
+            "healthy_rules": len(soak.rule_names(False)),
+            "dashboard_queries": len(soak.dashboard_queries()),
+            "up": 1,
+            "worker": 1,
+            "alerts": [],
+        }
         acceptance.check_monitoring(old, False, False)
         current = dict(
             old, ops_dashboard=True, dashboard_queries=len(soak.dashboard_queries(ops=True))

@@ -1,9 +1,10 @@
 import unittest
 from types import SimpleNamespace
 
-import gpu_metrics as gm
 from aiohttp.test_utils import TestClient, TestServer
 from prometheus_client.parser import text_string_to_metric_families
+
+import gpu_metrics as gm
 
 DEVICE = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
