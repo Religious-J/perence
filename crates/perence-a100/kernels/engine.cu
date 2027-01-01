@@ -13,7 +13,7 @@
 #include "../../perence-h100/kernels/short_verify.cuh"
 #include "../../perence-h100/kernels/h20_verify.cuh"
 #include "../../perence-h100/kernels/batch_projection.cuh"
-#include "../../perence-h100/kernels/prompt_project.cuh"
+#include "../../perence-h100/kernels/h20_prompt_gemm.cuh"
 #include "../../perence-h100/kernels/packed_prefill.cuh"
 #endif
 
@@ -187,6 +187,7 @@ struct Engine:Device {
     bool verify_projection{};
     bool verify_output{};
     hopper::H20Verify h20;
+    hopper::H20PromptGemm prompt_gemm;
     bool prefix_commit{};
     Graphs<9> commit_plans;
 #endif
@@ -328,6 +329,7 @@ struct Engine:Device {
         h20=hopper::H20Verify::select(std::getenv("PERENCE_H20_VERIFY"),sms,
                                      head.bf16 && layers[0].gu.block128,version,
                                      !head.bf16 && !layers[0].gu.block128 && !layers[0].qkv.bf16);
+        prompt_gemm.init(h20);
         if(drafting) draft.h20_compact=h20.enabled;
         if(h20.map_exchange(use_graphs,drafting,head.bf16!=nullptr))
             exchange.setup(stream,drafting);
@@ -409,7 +411,7 @@ struct Engine:Device {
                       int bytes,int span) {
         int m=batch*len+tail;
         auto *raw=reinterpret_cast<BF*>(buf);
-        check(hopper::prompt_project(handle,bf_input+256*m,l.qkv.bf16,raw,m,l.qkv.n,2048));
+        check(prompt_gemm.run(handle,stream,workspace,bf_input+256*m,l.qkv.bf16,raw,m,l.qkv.n,2048));
         if(layer%4==3) {
             size_t first=size_t(layer/4)*layer_span*256;
             auto run=[&](auto cache){
@@ -448,7 +450,7 @@ struct Engine:Device {
             hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,raw,l.norm,bf_input);
         }
         auto *out=reinterpret_cast<BF*>(y);
-        check(hopper::prompt_project(handle,bf_input,l.out.bf16,out,m,2048,4096));
+        check(prompt_gemm.run(handle,stream,workspace,bf_input,l.out.bf16,out,m,2048,4096));
         const auto &h=l.mlp;
         a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},h20.enabled || h20.row);
     }

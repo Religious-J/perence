@@ -75,6 +75,14 @@ cover single prompts of 256–1,024 rows in multiples of 16 and eligible
 uniform packed prompt spans up to 2,048 prompt rows. Ragged batches and
 unsupported shapes use the existing fallbacks.
 
+For the official target on H20-3e, packed prompts totaling 1,024–1,088
+or 2,048–2,304 rows (including verification) use fixed cuBLASLt tiles
+for the combined GDN QKV/Z, QSA input and 4,096-wide output projections.
+Each plan uses BF16 inputs, FP32 accumulation with no split K, and one BF16
+store. The engine caches one plan per projection shape and reuses the
+existing scratch space. Unsupported cuBLASLt versions or configurations
+fall back to the original GEMM. No online autotuning is required.
+
 On H20-3e both FP8 formats can use the automatic prefill scheduler,
 including a window of up to 2,048 prompt rows after reserving verifier
 space. Short prompts retain the smaller scheduling window. A visual
