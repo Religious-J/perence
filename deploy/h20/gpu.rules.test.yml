@@ -1,0 +1,50 @@
+rule_files:
+  - gpu.rules.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{job="perence-h20-gpu",instance="good"}'
+        values: "1+0x24"
+      - series: 'perence_gpu_sample_ok{job="perence-h20-gpu",instance="good"}'
+        values: "1+0x24"
+      - series: 'up{job="perence-h20-gpu",instance="lost"}'
+        values: "0+0x24"
+      - series: 'up{job="perence-h20-gpu",instance="stale"}'
+        values: "1+0x24"
+      - series: 'perence_gpu_sample_ok{job="perence-h20-gpu",instance="stale"}'
+        values: "0+0x24"
+      - series: 'up{job="perence-h20-gpu",instance="missing"}'
+        values: "1+0x24"
+      - series: 'perence_gpu_uncorrected_ecc_errors_total{job="perence-h20-gpu",instance="ecc"}'
+        values: "1+0x24"
+      - series: 'perence_gpu_memory_used_bytes{job="perence-h20-gpu",instance="full"}'
+        values: "97+0x24"
+      - series: 'perence_gpu_memory_total_bytes{job="perence-h20-gpu",instance="full"}'
+        values: "100+0x24"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PerenceGpuExporterUnavailable
+        exp_alerts:
+          - exp_labels: {job: perence-h20-gpu, instance: lost, severity: warning}
+            exp_annotations: {summary: "Perence GPU telemetry target is unreachable or missing"}
+      - eval_time: 2m
+        alertname: PerenceGpuSampleFailed
+        exp_alerts:
+          - exp_labels: {job: perence-h20-gpu, instance: stale, severity: warning}
+            exp_annotations: {summary: "No fresh GPU sample on stale"}
+          - exp_labels: {job: perence-h20-gpu, instance: missing, severity: warning}
+            exp_annotations: {summary: "No fresh GPU sample on missing"}
+      - eval_time: 1m
+        alertname: PerenceGpuUncorrectedEcc
+        exp_alerts:
+          - exp_labels: {job: perence-h20-gpu, instance: ecc, severity: critical}
+            exp_annotations: {summary: "Investigate uncorrected GPU ECC errors on ecc"}
+      - eval_time: 4m
+        alertname: PerenceGpuFramebufferPressure
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PerenceGpuFramebufferPressure
+        exp_alerts:
+          - exp_labels: {job: perence-h20-gpu, instance: full, severity: warning}
+            exp_annotations: {summary: "GPU framebuffer use above 96% on full"}
