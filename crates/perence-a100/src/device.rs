@@ -44,6 +44,8 @@ unsafe extern "C" {
         restore: i32,
     ) -> i32;
     fn q4_native_error() -> *const c_char;
+    fn q4_native_h20_large_batch(dev: *const c_void) -> i32;
+    fn q4_native_keep_busy(dev: *mut c_void, busy: i32) -> i32;
     fn q4_native_create(
         out: *mut *mut c_void,
         fd: i32,
@@ -591,6 +593,17 @@ impl Device {
             direct::check_snapshot(path, draft, stamp)?;
         }
         Ok(device)
+    }
+
+    pub(crate) fn h20_large_batch(&self) -> bool {
+        // SAFETY: the live engine owns immutable device dispatch flags.
+        unsafe { q4_native_h20_large_batch(self.dev) != 0 }
+    }
+
+    pub(crate) fn keep_busy(&mut self, busy: bool) -> Result<()> {
+        self.idle()?;
+        // SAFETY: called by the only owner, between steps and after scrub.
+        check(unsafe { q4_native_keep_busy(self.dev, i32::from(busy)) })
     }
 
     pub fn position(&self, slot: usize) -> usize {

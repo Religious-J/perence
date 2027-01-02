@@ -1037,6 +1037,25 @@ template<class F> int guard(F f) {
 
 extern "C" const char *q4_native_error(){return last_error.c_str();}
 
+extern "C" int q4_native_h20_large_batch([[maybe_unused]] const Engine *e) {
+#ifdef PERENCE_HOPPER
+    return e->h20.split;
+#else
+    return 0;
+#endif
+}
+
+extern "C" int q4_native_keep_busy(Engine *e,int busy) {
+    return guard([&]{
+        if(!q4_native_h20_large_batch(e) || (busy!=0 && busy!=1))
+            throw std::runtime_error("invalid H20 mapping policy");
+        e->arena.keep_busy(busy);
+        e->index.keep_busy(busy);
+        e->states.keep_busy(busy);
+        if(e->drafting) e->rings.keep_busy(busy);
+    });
+}
+
 extern "C" int q4_native_create(Engine **out,int fd,size_t offset,size_t bytes,const Entry *entries,
                            int count,int slots,int pages,int chunk,int graphs,size_t *memory,size_t *reserved,
                            const WeightTransfer *jobs,size_t transfers) {

@@ -4,6 +4,53 @@ use qwen4_server::qwen4_tokenizer::IMAGE_PAD_ID;
 use std::time::{Duration, Instant};
 
 #[test]
+fn h20_keeps_the_pair_window_for_target_only_unless_explicitly_enabled() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    use std::ffi::OsStr;
+
+    for draft in [None, Some(0), Some(1), Some(3), Some(7)] {
+        let enabled = Some(OsStr::new("1"));
+        assert_eq!(H20.use_burst(true, draft, None), draft != Some(0));
+        assert!(H20.use_burst(true, draft, enabled));
+        for flag in ["", "0", "invalid", "01"] {
+            assert!(!H20.use_burst(true, draft, Some(OsStr::new(flag))));
+        }
+        for flag in [None, enabled] {
+            assert!(!Legacy.use_burst(true, draft, flag));
+            assert!(!H20.use_burst(false, draft, flag));
+        }
+    }
+}
+
+#[test]
+fn h20_reuses_backing_only_for_a_busy_wave() {
+    use perence_a100::policy::MappingReuse;
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+
+    for (policy, supported) in [(Legacy, true), (H20, false), (Legacy, false)] {
+        let mut state = MappingReuse::new(policy, supported, None);
+        assert_eq!(state.update(64, true), None);
+        assert_eq!(state.update(0, false), None);
+    }
+    for flag in ["0", "", "invalid"] {
+        let mut state = MappingReuse::new(H20, true, Some(flag));
+        assert_eq!(state.update(64, true), None);
+    }
+    for flag in [None, Some("1")] {
+        let mut state = MappingReuse::new(H20, true, flag);
+        for _ in 0..2 {
+            assert_eq!(state.update(23, true), None);
+            assert_eq!(state.update(24, false), Some(true));
+            assert_eq!(state.update(64, true), None);
+            assert_eq!(state.update(1, false), None);
+            assert_eq!(state.update(0, true), None);
+            assert_eq!(state.update(0, false), Some(false));
+            assert_eq!(state.update(0, false), None);
+        }
+    }
+}
+
+#[test]
 fn h20_limits_kv_bypass_without_losing_prefix_or_image_order() {
     use perence_a100::policy::PrefillSchedule::{H20, Legacy};
     use std::collections::VecDeque;
@@ -397,6 +444,67 @@ fn h20_packs_complete_prompts_in_space_left_by_verification() {
     assert_eq!(H20.piece(1024, 2050, 128, None, 0), Some(1152));
     assert_eq!(H20.piece(0, 8192, 4096, None, 0), Some(4096));
     assert_eq!(H20.piece(1024, 1024, 48, None, 0), Some(1024));
+}
+
+#[test]
+fn h20_burst_is_bounded_by_slots_space_and_complete_uniform_prompts() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    let initial =
+        |live, space, widths: &[usize]| H20.burst(live, space, widths.iter().copied(), []);
+    for c in [24, 32, 64] {
+        for (room, count, rows) in [
+            (8192, 16, 4096),
+            (8192 - 512, 16, 4096),
+            (4095, 16, 3072),
+            (3072, 3, 3072),
+            (8192, 1, 1024),
+            (8192, 2, 2048),
+        ] {
+            assert_eq!(initial(c, room, &vec![1024; count]).unwrap().rows(), rows);
+        }
+        assert_eq!(initial(c, 8192, &[768; 5]).unwrap().rows(), 3072);
+        assert_eq!(initial(c, 8192, &[528; 8]).unwrap().rows(), 2112);
+        for (remaining, count) in [([99, 13], 3), ([12, 128], 2), ([50, 1], 2)] {
+            let group = H20.burst(c, 8192 - c * 4, [1024; 8], remaining).unwrap();
+            assert_eq!(group.rows(), count * 1024);
+        }
+    }
+    for c in [0, 8, 16, 23] {
+        assert!(initial(c, 8192, &[1024; 4]).is_none());
+    }
+    for w in [0, 512, 529, 1023, 1040, 2048, usize::MAX] {
+        assert!(initial(32, 8192, &[w; 6]).is_none());
+    }
+    for w in [
+        &[][..],
+        &[1024, 1024, 0, 1024],
+        &[1024, 1024, 1024, 1024, 768],
+    ] {
+        assert!(initial(64, 8192, w).is_none());
+    }
+    assert!(initial(64, 3071, &[1024; 4]).is_none());
+    assert!(Legacy.burst(64, 8192, [1024; 4], [1]).is_none());
+}
+
+#[test]
+fn h20_releases_full_packs_and_bounds_extra_decode_steps_at_the_tail() {
+    use perence_a100::policy::PrefillSchedule::H20;
+    use std::time::Duration;
+    let us = Duration::from_micros;
+    let refill = |n, left| H20.burst(64, 8192, vec![1024; n], [123, left]).unwrap();
+    assert!(!refill(4, 13).defer(0, us(0)));
+    assert!(!refill(3, 13).defer(0, us(0)));
+    assert!(refill(2, 13).defer(0, us(39_999)));
+    assert!(!refill(2, 13).defer(0, us(40_000)));
+    assert!(!refill(1, 13).defer(24, us(0)));
+    for n in [1, 2, 4, 24, 48] {
+        let batch = refill(n, 12);
+        assert_eq!(batch.rows(), n.min(2) * 1024);
+        assert!(batch.defer(23, us(159_999)));
+        assert!(!batch.defer(24, us(1)));
+        assert!(!batch.defer(5, us(160_000)));
+    }
+    assert_eq!(H20.burst(32, 8192, [1024; 32], []).unwrap().rows(), 4096);
 }
 
 #[test]

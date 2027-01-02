@@ -35,7 +35,7 @@ class Pool {
     CUdeviceptr base{};
     CUmemAllocationProp prop{};
     CUmemAccessDesc access{};
-    int count{},cached{};
+    int count{},cached{},deferred{};
     size_t unit{},live{},peak{};
     std::array<uint64_t,Capacity/Span> used{};
     struct Mapping {int units; bool retained;};
@@ -72,6 +72,13 @@ class Pool {
     }
 
     struct Address {int block,units; uint64_t mask;};
+
+    void unmap(int block) {
+        size_t bytes=resident[block].units*unit;
+        require(cuMemUnmap(base+block*unit,bytes));
+        resident[block]={};
+        live-=bytes;
+    }
 
     Address locate(int page) const {
         if(page<0 || page>=count) throw std::runtime_error("invalid GPU page");
@@ -117,13 +124,18 @@ protected:
     void release(int page) {
         auto [block,units,mask]=locate(page);
         if(!(used[block]&mask)) throw std::runtime_error("duplicate GPU page release");
-        if(!resident[block].retained && used[block]==mask) {
-            size_t bytes=units*unit;
-            require(cuMemUnmap(base+block*unit,bytes));
-            resident[block]={};
-            live-=bytes;
-        }
+        if(block>=deferred && !resident[block].retained && used[block]==mask) unmap(block);
         used[block]&=~mask;
+    }
+
+    // Physical backing only. Callers still scrub released data and update
+    // the logical masks. Never drop a live or permanently cached mapping.
+    void defer_release(int blocks) {
+        int next=std::min(blocks,(count+Span-1)/Span);
+        for(int i=next;i<deferred;i++) {
+            if(resident[i].units && !resident[i].retained && !used[i]) unmap(i);
+        }
+        deferred=next;
     }
 
 public:
@@ -150,6 +162,9 @@ class PageGroup:public vmm80::Pool<size_t(10)*256*Width*2,64,vmm80::max_pages,1>
 public:
     void *init(int pages) {return Base::reserve(pages);}
 
+    // Five 256-token pages for each of 64 slots. Do not preallocate.
+    void keep_busy(bool enabled) {Base::defer_release(enabled?5:0);}
+
     void acquire(const int *ids,int *offsets,int n) {
         for(int i=0;i<n;i++) {
             Base::acquire(ids[i]);
@@ -169,6 +184,7 @@ class SlotMemory:public vmm80::Pool<Bytes,1,128,8,12,4> {
     using Base=vmm80::Pool<Bytes,1,128,8,12,4>;
 public:
     T *init(int slots) {return static_cast<T*>(Base::reserve(slots));}
+    void keep_busy(bool enabled) {Base::defer_release(enabled?64:0);}
     using Base::active;
     using Base::acquire;
     using Base::release;
