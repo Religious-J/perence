@@ -230,19 +230,62 @@ __global__ void shared_prefill(const float *gu,float *low,BF *mid) {
 __device__ __forceinline__ void plan_warp(int id,int lane,int *sorted,int4 *tiles) {
     unsigned peers=__match_any_sync(0xffffffff,id);
     int first=__ffs(peers)-1;
-    unsigned leaders=__ballot_sync(0xffffffff,lane==first);
-    unsigned lower=(1u<<lane)-1;
     int count=__popc(peers);
-    int end=first==lane?count:0;
+    // An expert occurs at most once in each Top-8. Count one bit per
+    // occurrence in the preceding groups instead of a five-step warp scan.
+    bool leader=lane==first;
+    unsigned before=(1u<<first)-1;
+    unsigned one=__ballot_sync(0xffffffff,leader);
+    unsigned two=__ballot_sync(0xffffffff,leader && count>=2);
+    unsigned three=__ballot_sync(0xffffffff,leader && count>=3);
+    unsigned four=__ballot_sync(0xffffffff,leader && count==4);
+    int slot=__popc(one&before);
+    int base=(slot+__popc(two&before))+(__popc(three&before)+__popc(four&before));
+    // Keep the full rank mask for Gate/Up. Down still needs sorted[]
+    // to scatter into the original Top-8 slots.
+    if(leader)tiles[1+slot]=make_int4(id,base,count,int(peers));
+    if(!lane)tiles[0]=make_int4(__popc(one),0,0,0);
+    sorted[base+__popc(peers&((1u<<lane)-1))]=lane;
+}
+
+// Each packed key includes the BF16 score and the tie-breaking expert ID.
+// Sort the eight keys of each lane once. Each warp maximum pops just one
+// queue, even when the winning lane supplies all eight experts.
+__device__ __forceinline__ float verify_top8(const float *low,int *ids,int lane) {
+    const auto *p=reinterpret_cast<const uint4*>(low);
+    uint4 a=p[lane],b=p[lane+32];
+    unsigned k[8]={a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w};
+    auto order=[](unsigned &x,unsigned &y) {
+        unsigned hi=max(x,y),lo=min(x,y);
+        x=hi;
+        y=lo;
+    };
+    order(k[0],k[2]); order(k[1],k[3]); order(k[4],k[6]); order(k[5],k[7]);
+    order(k[0],k[4]); order(k[1],k[5]); order(k[2],k[6]); order(k[3],k[7]);
+    order(k[0],k[1]); order(k[2],k[3]); order(k[4],k[5]); order(k[6],k[7]);
+    order(k[2],k[4]); order(k[3],k[5]);
+    order(k[1],k[4]); order(k[3],k[6]);
+    order(k[1],k[2]); order(k[3],k[4]); order(k[5],k[6]);
+
+    unsigned selected=0;
     #pragma unroll
-    for(int d=1;d<32;d*=2) {
-        int add=__shfl_up_sync(0xffffffff,end,d);
-        if(lane>=d) end+=add;
+    for(int r=0;r<8;r++) {
+        unsigned high=__reduce_max_sync(0xffffffff,k[0]);
+        if(lane==r) selected=high;
+        bool pop=k[0]==high;
+        #pragma unroll
+        for(int j=0;j<7;j++) if(pop) k[j]=k[j+1];
+        if(pop) k[7]=0;
     }
-    int base=__shfl_sync(0xffffffff,end,first)-count;
-    if(first==lane)tiles[1+__popc(leaders&lower)]=make_int4(id,base,count,0);
-    if(!lane)tiles[0]=make_int4(__popc(leaders),0,0,0);
-    sorted[base+__popc(peers&lower)]=lane;
+    if(lane<8) ids[lane]=0xffff-(selected&0xffff);
+    return lane<8?bf16_score(selected):0.f;
+}
+
+__device__ __forceinline__ void verify_scores(float v,float *scores,int lane) {
+    float high=__shfl_sync(0xffffffff,v,0);
+    float value=lane<8?__expf(v-high):0.f;
+    float sum=warp_sum(value);
+    if(lane<8) scores[lane]=value/sum;
 }
 
 struct VerifyRoute {
@@ -292,9 +335,58 @@ __device__ __forceinline__ void verify_finish(VerifyRoute plan,const float *low,
     }
     __syncthreads();
     if(ticket!=31) return;
-    if(warp<4) best_eight<true>(low+warp*256,ids,plan.scores,lane,warp);
+    float v=0.f;
+    if(warp<4) v=verify_top8(low+warp*256,ids+warp*8,lane);
     __syncthreads();
-    if(!warp) plan_warp(ids[lane],lane,plan.ws.sorted,plan.ws.tiles);
+    // The group plan only needs IDs. The four score warps can normalize now.
+    if(warp==4) plan_warp(ids[lane],lane,plan.ws.sorted,plan.ws.tiles);
+    if(warp<4) verify_scores(v,plan.scores+warp*8,lane);
+}
+
+// In four-row verification the M operand can hold eight Gate channels and
+// eight Up channels. The N operand contains the four tokens. Both halves
+// retain the original 16 K partitions, BF16 boundaries and reduction order.
+__device__ __forceinline__ void verify_projection(const BF *input,const BF *weights,
+                                                  float *low,BF *mid,VerifyRoute plan,
+                                                  int col,int k,bool route) {
+    constexpr int Early=2;
+    int t=threadIdx.x,lane=t%32,warp=t/32;
+    uint4 gate[4],up[4]={};
+    auto fetch=[&](int i) {
+        gate[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*512));
+        if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(weights+512*2048+i*512));
+    };
+    #pragma unroll
+    for(int i=0;i<Early;i++) fetch(i);
+    cudaGridDependencySynchronize();
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto x=hc80::fetch16(input+min(lane/4,3)*2048+k+i*512);
+        if(i>=Early) fetch(i);
+        hc80::mma(d,{gate[i].x,up[i].x,gate[i].y,up[i].y},x.x,x.y);
+        hc80::mma(d,{gate[i].z,up[i].z,gate[i].w,up[i].w},x.z,x.w);
+    }
+    __shared__ float4 partial[16][16];
+    if(lane%4<2) partial[warp][lane/4*2+lane%4]=d;
+    __syncthreads();
+    if(t<16) {
+        d=partial[0][t];
+        #pragma unroll
+        for(int i=1;i<16;i++) {
+            auto v=partial[i][t];
+            d.x+=v.x; d.y+=v.y; d.z+=v.z; d.w+=v.w;
+        }
+        int ch=col+t/2,row=2*(t%2);
+        if(route) {
+            low[row*256+ch]=__uint_as_float(bf16_key(float(BF(d.x)),ch));
+            low[(row+1)*256+ch]=__uint_as_float(bf16_key(float(BF(d.y)),ch));
+        } else {
+            mid[row*512+ch]=BF(swish(float(BF(d.x)))*float(BF(d.z)));
+            mid[(row+1)*512+ch]=BF(swish(float(BF(d.y)))*float(BF(d.w)));
+        }
+    }
+    if(route) verify_finish(plan,low,t);
 }
 
 // Gate and Up read identical packed activations. Use the preceding mix's
@@ -302,10 +394,8 @@ __device__ __forceinline__ void verify_finish(VerifyRoute plan,const float *low,
 template<bool Route>
 __global__ __launch_bounds__(512,2) void shared_verify(const BF *input,const BF *router,const BF *gu,
                                                         float *low,BF *mid,int m,VerifyRoute plan) {
-    constexpr int Early=2;
     int t=threadIdx.x,lane=t%32,warp=t/32,row=lane/4;
     if constexpr(Route) {
-        m=4;
         cudaTriggerProgrammaticLaunchCompletion();
         if(blockIdx.x>=96) {
             cudaGridDependencySynchronize();
@@ -316,52 +406,52 @@ __global__ __launch_bounds__(512,2) void shared_verify(const BF *input,const BF 
     int col=(route?blockIdx.x:blockIdx.x-32)*8;
     int k=warp*32+(lane%4)*8;
     auto *w=(route?router:gu)+(col+row)*2048+k;
-    uint4 gate[4],up[4];
-    #pragma unroll
-    for(int i=0;i<Early;i++) {
-        gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
-        if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
-    }
-    cudaGridDependencySynchronize();
-    float4 g{},u{};
-    #pragma unroll
-    for(int i=0;i<4;i++) {
-        auto v=hc80::fetch16(input+min(row,m-1)*2048+k+i*512);
-        if(i>=Early) {
+    if constexpr(Route) {
+        verify_projection(input,w,low,mid,plan,col,k,route);
+    } else {
+        constexpr int Early=2;
+        uint4 gate[4],up[4];
+        #pragma unroll
+        for(int i=0;i<Early;i++) {
             gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
             if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
         }
-        hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
-        hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
-        if(!route) {
-            hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
-            hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
-        }
-    }
-    __shared__ float4 sums[16][16];
-    if(row<m) sums[warp][lane]={g.x,g.y,u.x,u.y};
-    __syncthreads();
-    if(t<4*m) {
+        cudaGridDependencySynchronize();
+        float4 g{},u{};
         #pragma unroll
-        for(int i=1;i<16;i++) {
-            float4 v=sums[i][t];
-            g.x+=v.x; g.y+=v.y;
-            u.x+=v.z; u.y+=v.w;
-        }
-        col+=2*(lane%4);
-        if(route) {
-            float a=float(BF(g.x)),b=float(BF(g.y));
-            if constexpr(Route) {
-                a=__uint_as_float(bf16_key(a,col));
-                b=__uint_as_float(bf16_key(b,col+1));
+        for(int i=0;i<4;i++) {
+            auto v=hc80::fetch16(input+min(row,m-1)*2048+k+i*512);
+            if(i>=Early) {
+                gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
+                if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
             }
-            *reinterpret_cast<float2*>(low+row*256+col)={a,b};
-        } else {
-            mid[row*512+col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
-            mid[row*512+col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+            hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
+            hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
+            if(!route) {
+                hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
+                hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+            }
+        }
+        __shared__ float4 sums[16][16];
+        if(row<m) sums[warp][lane]={g.x,g.y,u.x,u.y};
+        __syncthreads();
+        if(t<4*m) {
+            #pragma unroll
+            for(int i=1;i<16;i++) {
+                float4 v=sums[i][t];
+                g.x+=v.x; g.y+=v.y;
+                u.x+=v.z; u.y+=v.w;
+            }
+            col+=2*(lane%4);
+            if(route) {
+                float a=float(BF(g.x)),b=float(BF(g.y));
+                *reinterpret_cast<float2*>(low+row*256+col)={a,b};
+            } else {
+                mid[row*512+col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
+                mid[row*512+col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+            }
         }
     }
-    if constexpr(Route) if(route) verify_finish(plan,low,t);
 }
 
 inline cudaError_t project_verify(cudaStream_t s,const BF *input,const BF *router,const BF *gu,

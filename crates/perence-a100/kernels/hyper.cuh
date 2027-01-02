@@ -192,7 +192,7 @@ inline void project_quant(cudaStream_t s,const float *raw,const BF *packed,const
     else side_quant<true><<<dim3(n/8+(m<16?m:16),(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
 }
 
-template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false,bool RoundAdd=false,bool BfAdd=false>
+template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false,bool RoundAdd=false,bool BfAdd=false,bool Linked=false>
 __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ out,
                      BF *__restrict__ rounded,const std::conditional_t<BfAdd,BF,float> *__restrict__ prev,
                      const float *__restrict__ inj,
@@ -205,12 +205,32 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
     if constexpr(Groups==4) b=gridDim.y-1-b;
     __shared__ float sums[count][16];
     float4 rows[count],previous{};
+    // Only the split projection is pending. Its input pack has already
+    // finished, so the residual, inject gate and norm weights are independent.
+    float4 early{},weight4{};
+    float multiplier=0;
+    if constexpr(Linked) {
+        static_assert(Add && SplitAdd && !Groups && !Stats && !BfAdd);
+        early=load4(x+(b*4+head)*2048+4*t);
+        weight4=unpack4(w+head*2048+4*t);
+        multiplier=2.f*sigmoid(.25f*inj[b*4+head]);
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+    auto read_part=[](const auto *p) {
+        if constexpr(Linked) {
+            // A plain const vector load can move above the PDL wait.
+            float4 v;
+            asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3},[%4];"
+                         :"=f"(v.x),"=f"(v.y),"=f"(v.z),"=f"(v.w):"l"(p):"memory");
+            return v;
+        } else return load4(p);
+    };
     if constexpr(Groups!=0) previous=reduced.sum_at<Packed>(b,t,gridDim.y);
     else if constexpr(Add) {
-        previous=load4(prev+b*2048+4*t);
+        previous=read_part(prev+b*2048+4*t);
         if constexpr(SplitAdd) {
             // Both K halves are FP32. Preserve the BF16 boundary before the residual.
-            auto hi=load4(prev+(gridDim.y+b)*2048+4*t);
+            auto hi=read_part(prev+(gridDim.y+b)*2048+4*t);
             previous={float(BF(previous.x+hi.x)),float(BF(previous.y+hi.y)),
                       float(BF(previous.z+hi.z)),float(BF(previous.w+hi.w))};
         } else if constexpr(RoundAdd) {
@@ -222,9 +242,9 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
     #pragma unroll
     for(int j=0;j<count;j++) {
         int k=head+j,base=b*8192+k*2048+4*t;
-        auto h=load4(x+base);
+        auto h=Linked?early:load4(x+base);
         if constexpr(Add) {
-            h=accum(h,previous,2.f*sigmoid(.25f*inj[b*4+k]));
+            h=accum(h,previous,Linked?multiplier:2.f*sigmoid(.25f*inj[b*4+k]));
             auto dst=reinterpret_cast<float4*>(x+base);
             if constexpr(Groups==4) __stcs(dst,h);
             else *dst=h;
@@ -237,7 +257,7 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
     #pragma unroll
     for(int j=0;j<count;j++) {
         int k=head+j,ch=k*2048+4*t,base=b*8192+ch;
-        auto h=rows[j],weight=unpack4(w+ch);
+        auto h=rows[j],weight=Linked?weight4:unpack4(w+ch);
         float v=sums[j][t%16];
         #pragma unroll
         for(int r=8;r>0;r/=2) v+=__shfl_xor_sync(0xffffffff,v,r);
@@ -254,6 +274,14 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
         else *dst=bits;
     }
 }
+
+#ifdef PERENCE_HOPPER
+inline cudaError_t linked_out_norm(cudaStream_t s,float *res,const BF *w,float *aux,
+                                   BF *packed,const float *parts,const float *inj) {
+    return hopper::dependent(s,dim3(4,4),512,0,norm<true,false,0,false,true,false,false,true>,
+                             res,w,aux,packed,parts,inj,q4::experts::Reduction{});
+}
+#endif
 
 inline void apply_experts(cudaStream_t s,float *res,const BF *w,float *aux,BF *packed,
                           const float *inj,q4::experts::Reduction r,int m) {

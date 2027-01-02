@@ -20,6 +20,21 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
     let panel = ["UTMALDG.2D"].as_slice();
     let quarters = ["UTMALDG.3D", "UTMALDG.4D"].as_slice();
     for (symbol, product, loads) in [
+        (
+            "hopper7experts7verify47gate_upE",
+            "QGMMA.64x8x32.F32.E4M3.E4M3",
+            ["LDGSTS"].as_slice(),
+        ),
+        (
+            "hopper7experts7verify412quant_sharedE",
+            "F2FP.SATFINITE.E4M3.F32",
+            ["PREEXIT", "ACQBULK", "HMMA.16816.F32.BF16"].as_slice(),
+        ),
+        (
+            "hopper7experts7verify44downE",
+            "QGMMA.64x8x32.F32.E4M3.E4M3",
+            ["LDGSTS"].as_slice(),
+        ),
         ("hopper7experts7groupedILb1ELi8E", "PREEXIT", &[][..]),
         ("hopper7experts7groupedILb1ELi16E", "PREEXIT", &[][..]),
         ("hopper7experts7groupedILb0ELi8E", "ACQBULK", &[][..]),
@@ -31,8 +46,39 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         ("hc8010side_quantILb1ELi1E", "PREEXIT", &[][..]),
         ("hc8010side_quantILb1ELi2E", "PREEXIT", &[][..]),
         ("hc804normILb0ELb0ELi0E", "PREEXIT", &[][..]),
-        ("hc804normILb1ELb0ELi0E", "PREEXIT", &[][..]),
+        (
+            "hc804normILb1ELb0ELi0ELb0ELb0ELb0ELb0ELb0E",
+            "PREEXIT",
+            &[][..],
+        ),
         ("hc804normILb1ELb0ELi1E", "PREEXIT", &[][..]),
+        (
+            "hopper15verify_four_qkvILi3EE",
+            "HMMA.16816.F32.BF16",
+            ["PREEXIT", "ACQBULK"].as_slice(),
+        ),
+        (
+            "hopper15verify_four_qkvILi4EE",
+            "HMMA.16816.F32.BF16",
+            ["PREEXIT", "ACQBULK"].as_slice(),
+        ),
+        (
+            "hopper11verify_out4E",
+            "HGMMA.64x8x16.F32.BF16",
+            ["UTMALDG.3D", "SYNCS.PHASECHK"].as_slice(),
+        ),
+        (
+            "hc8012verify_pair4E",
+            "HMMA.16816.F32.BF16",
+            ["PREEXIT", "ACQBULK"].as_slice(),
+        ),
+        (
+            "hc8010verify_up4E",
+            "HMMA.16816.F32.BF16",
+            ["PREEXIT", "ACQBULK"].as_slice(),
+        ),
+        ("sparse809verify_qkILb1E", "PREEXIT", &[][..]),
+        ("hopper12verify_head4E", "HMMA.16816.F32.BF16", &[][..]),
         ("hc804downILb1E", "PREEXIT", &[][..]),
         ("hc802upILb0ELb0ELb1E", "ACQBULK", &[][..]),
         ("hc802upILb1ELb0ELb1E", "ACQBULK", &[][..]),
@@ -77,7 +123,13 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             return Err(format!("missing {loads:?} and {product} in {symbol}"));
         }
     }
-    for symbol in ["hc804downILb0E", "hc804joinE", "hopper9quant_vecILi1ELb1E"] {
+    for symbol in [
+        "hc804downILb0E",
+        "hc804joinE",
+        "hopper9quant_vecILi1ELb1E",
+        "hopper7experts7verify47gate_upE",
+        "hopper11verify_out4E",
+    ] {
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(symbol))
                 && f.split_once("ACQBULK").is_some_and(|(head, tail)| {
@@ -89,21 +141,147 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             ));
         }
     }
-    for w in [8, 16, 32, 48, 64] {
-        let symbol = format!("hopper13slice_productILi{w}E");
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|n| n.contains("hc8012verify_pair4E"))
+            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                before.contains("LDG.E.EF.128")
+                    && !before.contains("PREEXIT")
+                    && after.contains("PREEXIT")
+                    && after.contains("LDG.E.128.STRONG.SM")
+                    && after.matches("SHFL.").count() <= 3
+            })
+    }) {
+        return Err("expected ordered HC pair loads and at most three shuffles".into());
+    }
+    // HC Up may prefetch all weight pairs. Low channels and normalized
+    // strands are not valid until the preceding pair reduction is complete.
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|n| n.contains("hc8010verify_up4E"))
+            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                before.contains("PREEXIT")
+                    && before.matches("LDG.E.EF.128").count() == 8
+                    && !before.contains(".STRONG.SM")
+                    && after.contains("LDG.E.128.STRONG.SM")
+                    && after.contains("LDG.E.STRONG.SM")
+            })
+    }) {
+        return Err("expected streaming HC Up weights before the dependency".into());
+    }
+    // Only immutable BF16 weights can be staged before the HC dependency.
+    for (symbol, early) in [
+        ("hopper15verify_four_qkvILi3EE", 6),
+        ("hopper15verify_four_qkvILi4EE", 8),
+    ] {
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    before.matches("LDG.E.NA.LTC128B.128").count() == early
+                        && !before.contains("LDG.E.128.STRONG.SM")
+                        && after.contains("LDG.E.128.STRONG.SM")
+                        && after.contains("LDG.E.NA.LTC128B.128")
+                })
+        }) {
+            return Err(format!(
+                "expected streaming BF16 weights and ordered HC loads in {symbol}"
+            ));
+        }
+    }
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|n| n.contains("hopper12verify_head4E"))
+            && f.matches("LDG.E.NA.LTC128B.128").count() == 16
+            && f.contains("LDG.E.128.STRONG.SM")
+    }) {
+        return Err("expected streaming BF16 LM head and coherent input reads".into());
+    }
+    // QSA may stage V or read the gate in parallel with its predecessor,
+    // but scores and partition outputs are not valid until the PDL wait.
+    for (symbol, pv) in [
+        ("sparse809verify_pvILb1E", true),
+        ("sparse8013verify_merge4E", false),
+    ] {
+        let data = if pv {
+            "LDG.E.128.STRONG.SM"
+        } else {
+            "LDG.E.STRONG.SM"
+        };
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    before.contains("PREEXIT")
+                        && (!pv || before.contains("LDGSTS.E"))
+                        && !before.contains(".STRONG.SM")
+                        && after.contains(data)
+                        && after.contains("LDG.E.64.STRONG.SM")
+                })
+        }) {
+            return Err(format!("missing QSA projection dependency in {symbol}"));
+        }
+    }
+    // The linked four-row GDN kernel consumes both QKV projections.
+    // The pack can read z while waiting for the recurrent result.
+    for (symbol, state) in [
+        ("verification6singleILi30ELb1E", true),
+        ("hopper13overlap_deltaE", false),
+    ] {
+        if !code.split("Function :").skip(1).any(|f| {
+            f.lines().next().is_some_and(|n| n.contains(symbol))
+                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                    if state {
+                        before.contains("LDG.E.EF.128")
+                            && !before.contains("PREEXIT")
+                            && after.contains("PREEXIT")
+                    } else {
+                        before.contains("PREEXIT")
+                            && before.contains("LDG.E.128")
+                            && after.contains("LDG.E.128")
+                    }
+                })
+        }) {
+            return Err(format!("missing GDN projection dependency in {symbol}"));
+        }
+    }
+    // The compiler can hoist ordinary const loads across a PDL wait.
+    // Both FP32 halves must use ordered reads in the linked HC consumer.
+    let consumer = "hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1E";
+    if !code.split("Function :").skip(1).any(|f| {
+        f.lines().next().is_some_and(|n| n.contains(consumer))
+            && f.split_once("ACQBULK").is_some_and(|(before, after)| {
+                before.contains("PREEXIT")
+                    && !before.contains("LDG.E.128.CONSTANT")
+                    && after.matches("LDG.E.128.STRONG.SM").count() == 2
+            })
+    }) {
+        return Err("expected both output partials after the HC dependency".into());
+    }
+    let slices = [8, 16, 32, 48, 64]
+        .into_iter()
+        .map(|w| format!("hopper13slice_productILi{w}E"));
+    for symbol in slices.chain([
+        "hopper7experts7verify44downE".to_owned(),
+        "hopper11verify_out4E".to_owned(),
+    ]) {
+        let load = if symbol == "hopper11verify_out4E" {
+            "UTMALDG.3D"
+        } else {
+            "LDGSTS"
+        };
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(&symbol))
-                && f.split_once("ACQBULK").is_some_and(|(before, after)| {
-                    before.contains("LDGSTS") && after.contains("LDGSTS")
-                })
+                && f.split_once("ACQBULK")
+                    .is_some_and(|(before, after)| before.contains(load) && after.contains(load))
         }) {
             return Err(format!(
                 "expected separate weight and input loads in {symbol}"
             ));
         }
-        if w > 32 {
-            continue;
-        }
+    }
+    for w in [8, 16, 32] {
         let symbol = format!("hopper15quarter_productILi{w}E");
         if !code.split("Function :").skip(1).any(|f| {
             f.lines().next().is_some_and(|n| n.contains(&symbol))

@@ -90,11 +90,331 @@ Function : _ZN6hopper7experts7groupedILb0ELi16EEE
 /*01b5*/ ACQBULK ;
 Function : _ZN4hc804normILb0ELb0ELi0ELb0EEEv
 /*01f0*/ PREEXIT ;
-Function : _ZN4hc804normILb1ELb0ELi0ELb0EEEv
+Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb0ELb0ELb0ELb0EEEv
 /*01f1*/ PREEXIT ;
 Function : _ZN4hc804normILb1ELb0ELi1ELb0EEEv
-/*01f2*/ PREEXIT ;";
+/*01f2*/ PREEXIT ;
+Function : _ZN6hopper12verify_head4E
+/*0230*/ HMMA.16816.F32.BF16 ;
+/*0300*/ LDG.E.NA.LTC128B.128 ;
+/*0301*/ LDG.E.NA.LTC128B.128 ;
+/*0302*/ LDG.E.NA.LTC128B.128 ;
+/*0303*/ LDG.E.NA.LTC128B.128 ;
+/*0304*/ LDG.E.NA.LTC128B.128 ;
+/*0305*/ LDG.E.NA.LTC128B.128 ;
+/*0306*/ LDG.E.NA.LTC128B.128 ;
+/*0307*/ LDG.E.NA.LTC128B.128 ;
+/*0308*/ LDG.E.NA.LTC128B.128 ;
+/*0309*/ LDG.E.NA.LTC128B.128 ;
+/*030a*/ LDG.E.NA.LTC128B.128 ;
+/*030b*/ LDG.E.NA.LTC128B.128 ;
+/*030c*/ LDG.E.NA.LTC128B.128 ;
+/*030d*/ LDG.E.NA.LTC128B.128 ;
+/*030e*/ LDG.E.NA.LTC128B.128 ;
+/*030f*/ LDG.E.NA.LTC128B.128 ;
+/*0310*/ LDG.E.128.STRONG.SM ;
+Function : _ZN6hopper15verify_four_qkvILi3EE
+/*0240*/ PREEXIT ;
+/*0243*/ LDG.E.NA.LTC128B.128 ;
+/*0244*/ LDG.E.NA.LTC128B.128 ;
+/*0245*/ LDG.E.NA.LTC128B.128 ;
+/*0246*/ LDG.E.NA.LTC128B.128 ;
+/*0247*/ LDG.E.NA.LTC128B.128 ;
+/*0248*/ LDG.E.NA.LTC128B.128 ;
+/*0241*/ ACQBULK ;
+/*0249*/ LDG.E.128.STRONG.SM ;
+/*024a*/ LDG.E.NA.LTC128B.128 ;
+/*0242*/ HMMA.16816.F32.BF16 ;
+Function : _ZN6hopper15verify_four_qkvILi4EE
+/*0250*/ PREEXIT ;
+/*0320*/ LDG.E.NA.LTC128B.128 ;
+/*0321*/ LDG.E.NA.LTC128B.128 ;
+/*0322*/ LDG.E.NA.LTC128B.128 ;
+/*0323*/ LDG.E.NA.LTC128B.128 ;
+/*0324*/ LDG.E.NA.LTC128B.128 ;
+/*0325*/ LDG.E.NA.LTC128B.128 ;
+/*0326*/ LDG.E.NA.LTC128B.128 ;
+/*0327*/ LDG.E.NA.LTC128B.128 ;
+/*0251*/ ACQBULK ;
+/*0328*/ LDG.E.128.STRONG.SM ;
+/*0329*/ LDG.E.NA.LTC128B.128 ;
+/*0252*/ HMMA.16816.F32.BF16 ;
+Function : _ZN12verification6singleILi30ELb1EEEv
+/*0253*/ LDG.E.EF.128 R16 ;
+/*0254*/ ACQBULK ;
+/*0255*/ PREEXIT ;
+Function : _ZN6hopper13overlap_deltaE
+/*0256*/ PREEXIT ;
+/*0257*/ LDG.E.128 R12 ;
+/*0258*/ ACQBULK ;
+/*0259*/ LDG.E.128 R4 ;
+Function : _ZN6hopper11verify_out4E
+/*0260*/ UTMALDG.3D [UR24], [UR4] ;
+/*0261*/ ACQBULK ;
+/*0262*/ UTMALDG.3D [UR16], [UR6] ;
+/*0265*/ SYNCS.PHASECHK.TRANS64.TRYWAIT P0, [UR25], R4 ;
+/*0263*/ HGMMA.64x8x16.F32.BF16 ;
+/*0264*/ PREEXIT ;
+Function : _ZN4hc804normILb1ELb0ELi0ELb0ELb1ELb0ELb0ELb1EEEv
+/*0270*/ PREEXIT ;
+/*0271*/ LDG.E.128 R4 ;
+/*0272*/ ACQBULK ;
+/*0273*/ LDG.E.128.STRONG.SM R8 ;
+/*0274*/ LDG.E.128.STRONG.SM R12 ;
+Function : _ZN8sparse809verify_qkILb1EEEv
+/*02d0*/ PREEXIT ;
+Function : _ZN8sparse809verify_pvILb1EEEv
+/*02d1*/ LDGSTS.E.BYPASS.128 ;
+/*02d2*/ PREEXIT ;
+/*02d3*/ ACQBULK ;
+/*02d4*/ LDG.E.128.STRONG.SM ;
+/*02d5*/ LDG.E.64.STRONG.SM ;
+Function : _ZN8sparse8013verify_merge4E
+/*02e1*/ PREEXIT ;
+/*02e2*/ ACQBULK ;
+/*02e3*/ LDG.E.STRONG.SM ;
+/*02e4*/ LDG.E.64.STRONG.SM ;
+Function : _ZN4hc8012verify_pair4E
+/*0290*/ LDG.E.EF.128 ;
+/*0291*/ ACQBULK ;
+/*0292*/ PREEXIT ;
+/*0293*/ LDG.E.128.STRONG.SM ;
+/*0294*/ HMMA.16816.F32.BF16 ;
+/*0295*/ SHFL.IDX ;
+/*0296*/ SHFL.IDX ;
+/*0297*/ SHFL.IDX ;
+Function : _ZN4hc8010verify_up4E
+/*0280*/ PREEXIT ;
+/*0340*/ LDG.E.EF.128 ;
+/*0341*/ LDG.E.EF.128 ;
+/*0342*/ LDG.E.EF.128 ;
+/*0343*/ LDG.E.EF.128 ;
+/*0344*/ LDG.E.EF.128 ;
+/*0345*/ LDG.E.EF.128 ;
+/*0346*/ LDG.E.EF.128 ;
+/*0347*/ LDG.E.EF.128 ;
+/*0281*/ ACQBULK ;
+/*0348*/ LDG.E.128.STRONG.SM ;
+/*0349*/ LDG.E.STRONG.SM ;
+/*0282*/ HMMA.16816.F32.BF16 ;
+Function : _ZN6hopper7experts7verify47gate_upE
+/*02a0*/ ACQBULK ;
+/*02a1*/ PREEXIT ;
+/*02a2*/ LDGSTS.E.BYPASS.128 ;
+/*02a3*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;
+Function : _ZN6hopper7experts7verify412quant_sharedE
+/*02b0*/ PREEXIT ;
+/*02b1*/ ACQBULK ;
+/*02b2*/ F2FP.SATFINITE.E4M3.F32.PACK_AB ;
+/*02b3*/ HMMA.16816.F32.BF16 ;
+Function : _ZN6hopper7experts7verify44downE
+/*02c0*/ LDGSTS.E.BYPASS.128 ;
+/*02c1*/ ACQBULK ;
+/*02c2*/ LDGSTS.E.BYPASS.128 ;
+/*02c3*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;";
 const REPORT: &str = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads";
+
+#[test]
+fn four_row_head_keeps_bf16_weights_and_fp32_accumulation() {
+    let no_head = CODE.replace("/*0230*/ HMMA.16816.F32.BF16", "/*0230*/ FFMA");
+    assert!(sm90::verify(&no_head, REPORT).is_err());
+}
+
+#[test]
+fn state_loads_overlap_qkv_and_the_output_pack_waits_for_recurrence() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in ["0253", "0254", "0255", "0256", "0257", "0258", "0259"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    let early = CODE.replace("ACQBULK ;\n/*0255*/ PREEXIT", "PREEXIT ;\n/*0255*/ ACQBULK");
+    assert!(sm90::verify(&early, REPORT).is_err());
+    let late = CODE.replace(
+        "LDG.E.EF.128 R16 ;\n/*0254*/ ACQBULK",
+        "ACQBULK ;\n/*0254*/ LDG.E.EF.128 R16",
+    );
+    assert!(sm90::verify(&late, REPORT).is_err());
+}
+
+#[test]
+fn output_chain_reads_both_fp32_parts_only_after_the_wait() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in ["0264", "0270", "0272", "0273", "0274"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    // A plain const vector read used to move above the dependency.
+    let early = CODE.replace(
+        "ACQBULK ;\n/*0273*/ LDG.E.128.STRONG.SM R8 ;",
+        "LDG.E.128.CONSTANT R8 ;\n/*0273*/ ACQBULK ;",
+    );
+    assert!(sm90::verify(&early, REPORT).is_err());
+    let stale = CODE.replace("LDG.E.128.STRONG.SM R12", "LDG.E.128.CONSTANT R12");
+    assert!(sm90::verify(&stale, REPORT).is_err());
+    let signal = CODE.replace("/*0264*/ PREEXIT ;", "").replace(
+        "/*0261*/ ACQBULK ;",
+        "/*0264*/ PREEXIT ;\n/*0261*/ ACQBULK ;",
+    );
+    assert!(sm90::verify(&signal, REPORT).is_err());
+}
+
+#[test]
+fn four_row_output_loads_bf16_weights_before_waiting_for_activations() {
+    sm90::verify(CODE, REPORT).unwrap();
+    let swapped = CODE.replace("/*0260*/ UTMALDG.3D", "/*0260*/ LDGSTS.E.BYPASS.128");
+    assert!(sm90::verify(&swapped, REPORT).is_err());
+    for label in ["0260", "0261", "0262", "0263", "0265"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+}
+
+#[test]
+fn gdn_streams_three_weight_pairs_before_consuming_hc() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in [
+        "0243", "0244", "0245", "0246", "0247", "0248", "0249", "024a",
+    ] {
+        let changed = CODE
+            .lines()
+            .filter(|s| !s.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    let early = CODE.replace(
+        "/*0241*/ ACQBULK",
+        "LDG.E.128.STRONG.SM ;\n/*0241*/ ACQBULK",
+    );
+    assert!(sm90::verify(&early, REPORT).is_err());
+    for key in ["ILi3EE", "ILi4EE"] {
+        let bad = CODE.replace(&format!("verify_four_qkv{key}"), "verify_four_qkvILi2EE");
+        assert!(sm90::verify(&bad, REPORT).is_err());
+    }
+}
+
+#[test]
+fn qsa_and_lm_head_stream_weight_lines_and_keep_coherent_activation_reads() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for offset in (0x300..=0x310).chain(0x320..=0x329) {
+        let marker = format!("/*{offset:04x}*/");
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(&marker))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{marker}");
+    }
+    let early = CODE.replace(
+        "/*0251*/ ACQBULK",
+        "LDG.E.128.STRONG.SM ;\n/*0251*/ ACQBULK",
+    );
+    assert!(sm90::verify(&early, REPORT).is_err());
+}
+
+#[test]
+fn qsa_reads_scores_and_partial_outputs_only_after_their_producers() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in [
+        "02d0", "02d1", "02d2", "02d3", "02d4", "02d5", "02e1", "02e2", "02e3", "02e4",
+    ] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    for (wait, read) in [("02d3", "02d4"), ("02e2", "02e3")] {
+        let changed = CODE
+            .replace(&format!("/*{wait}*/ ACQBULK ;\n"), "")
+            .replace(
+                &format!("/*{read}*/"),
+                "/*early*/ LDG.E.64.STRONG.SM ;\nACQBULK ;",
+            );
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{read}");
+    }
+}
+
+#[test]
+fn paired_hc_down_prefetches_weights_then_waits_for_activations() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for label in ["0290", "0291", "0292", "0293", "0294"] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+    let redundant = CODE.replace("/*0297*/", "SHFL.IDX ;\n/*0297*/");
+    assert!(sm90::verify(&redundant, REPORT).is_err());
+    let early = CODE.replace("ACQBULK ;\n/*0292*/ PREEXIT", "PREEXIT ;\n/*0292*/ ACQBULK");
+    assert!(sm90::verify(&early, REPORT).is_err());
+}
+
+#[test]
+fn four_row_hc_up_prefetches_weight_pairs_before_consuming_the_low_channels() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for i in 0..10 {
+        let mark = format!("/*034{i}*/");
+        let changed = CODE
+            .lines()
+            .filter(|s| !s.contains(&mark))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{mark}");
+    }
+    for op in ["LDG.E.128.STRONG.SM", "LDG.E.STRONG.SM"] {
+        let early = CODE.replace("/*0281*/ ACQBULK", &format!("{op} ;\n/*0281*/ ACQBULK"));
+        assert!(sm90::verify(&early, REPORT).is_err());
+    }
+}
+
+#[test]
+fn four_row_links_and_qkv_keep_bf16_products_and_programmatic_launch() {
+    for label in [
+        "0240", "0241", "0242", "0250", "0251", "0252", "0280", "0281", "0282",
+    ] {
+        let changed = CODE
+            .lines()
+            .filter(|line| !line.contains(label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&changed, REPORT).is_err(), "{label}");
+    }
+}
+
+#[test]
+fn verifier_keeps_native_fp8_and_orders_the_weight_and_activation_loads() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for op in [
+        "02a0", "02a1", "02a2", "02a3", "02b0", "02b1", "02b2", "02b3", "02c0", "02c1", "02c2",
+        "02c3",
+    ] {
+        let tag = format!("/*{op}*/");
+        let code = CODE
+            .lines()
+            .filter(|line| !line.contains(&tag))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&code, REPORT).is_err(), "{op}");
+    }
+    let early = CODE.replace("ACQBULK ;\n/*02a1*/ PREEXIT", "PREEXIT ;\n/*02a1*/ ACQBULK");
+    assert!(sm90::verify(&early, REPORT).is_err());
+}
 
 #[test]
 fn requires_native_fp8_for_both_large_and_small_expert_tiles() {

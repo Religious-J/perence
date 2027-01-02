@@ -140,8 +140,134 @@ __global__ void verify_join(const float *partial,BF *low,float *inj) {
     finish_row(partial,low,inj);
 }
 
+// Half a warp reads 128 contiguous BF16 values of the same channel.
+__host__ __device__ constexpr int pair_weight(int t) {
+    return t%32/16*8192+t/32*512+t%16*8;
+}
+
+// One CTA produces two complete low channels for all four rows. Its 16
+// warps handle the original K=512 sections. In an m16n8 MMA, split the
+// rows into 4 tokens x 4 stripes and the columns into 2 weights x 4
+// stripes. Only matching stripes contribute to each dot product.
+__global__ __launch_bounds__(512)
+void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
+    int t=threadIdx.x,lane=t%32,warp=t/32,group=lane/4;
+    int col=blockIdx.x*2,k=warp*512+lane%4*8;
+    int row=group/2,stripe=group%2;
+    auto weights=col<256?w+col*8192:inject+(col-256)*8192;
+    uint4 v[4];
+    #pragma unroll
+    for(int i=0;i<4;i++)
+        v[i]=__ldcs(reinterpret_cast<const uint4*>(weights+pair_weight(t)+i*128));
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto p=x+row*8192+k+stripe*32+i*128;
+        auto a=fetch16(p),b=fetch16(p+64);
+        mma(d,{a.x,b.x,a.y,b.y},v[i].x,v[i].y);
+        mma(d,{a.z,b.z,a.w,b.w},v[i].z,v[i].w);
+    }
+    // Gather the diagonal without reassociating either FP32 reduction.
+    auto take=[](float f,int src){return __shfl_sync(0xffffffff,f,src);};
+    // Lanes 0 and 2 of every eight now hold the first term of each
+    // channel. Gather the other three terms in K order.
+    int base=lane&~5;
+    float p=d.x+take(d.y,base+4);
+    p+=take(d.z,base+1);
+    p+=take(d.w,base+5);
+    __shared__ float part[16][8];
+    if(!(lane&5)) part[warp][row*2+lane/2%2]=p;
+    __syncthreads();
+    if(t<8) {
+        float sum=0.f;
+        #pragma unroll
+        for(int i=0;i<16;i++) sum+=part[i][t];
+        int c=col+t%2;
+        if(c<256) low[t/2*256+c]=gate(sum);
+        else inj[t/2*4+c-256]=sum;
+    }
+}
+
+// One warp owns two neighboring channels across all four residual strands.
+// Pack the two independent K stripes into opposite quadrants of m16n8.
+// A diagonal pair then reproduces the original two FP32 partial sums.
+// No cross-warp reduction or intermediate global buffer is required.
+constexpr int up_warps=20;
+__global__ __launch_bounds__(up_warps*32)
+void verify_up4(const float *normalized,const BF *low,const BF *w,
+                float *out,BF *packed,BF *tap,int *ready) {
+    int t=threadIdx.x,warp=t/32,lane=t%32,group=lane/4;
+    int strand=group/2,channel=group%2;
+    int first=(blockIdx.x*up_warps+warp)*2,col=first+channel;
+    int k=(lane%4)*8,row=2*(lane%2);
+    // Successors may prefetch weights. This grid and its successors must
+    // each wait for the respective producer before accessing live data.
+    cudaTriggerProgrammaticLaunchCompletion();
+    if(first>=2048) return;  // Warp-uniform tail in the last block.
+    // Eight lanes load both K stripes in a single aligned 128-byte line.
+    const BF *weights=w+(strand*2048+first)*256+lane%8*8;
+    uint4 lo[4],hi[4];
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        lo[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*64));
+        hi[i]=__ldcs(reinterpret_cast<const uint4*>(weights+i*64+256));
+    }
+    cudaGridDependencySynchronize();
+    if(ready && !t && !blockIdx.x) *ready=0;
+    const BF *activ=low+(group%4)*256+(group/4)*32+k;
+    auto *norm=normalized+row*8192+strand*2048+col;
+    float gx=fetch1(norm),gy=fetch1(norm+8192);
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto a=fetch16(activ+i*64);
+        mma(d,{lo[i].x,hi[i].x,lo[i].y,hi[i].y},a.x,a.y);
+        mma(d,{lo[i].z,hi[i].z,lo[i].w,hi[i].w},a.z,a.w);
+    }
+    auto take=[](float v,int src){return __shfl_sync(0xffffffff,v,src);};
+    // In each octet, lanes 0/1 own the first channel and 6/7 the second.
+    // Exchange their diagonal terms with all lanes active. For both
+    // channels add the low stripe first, then round the gated product.
+    float ax=d.x+take(d.x,lane^6),ay=d.y+take(d.y,lane^6);
+    float bx=take(d.z,lane^6)+d.z,by=take(d.w,lane^6)+d.w;
+    float x=__fmul_rn(gx,sigmoid(channel?bx:ax));
+    float y=__fmul_rn(gy,sigmoid(channel?by:ay));
+    float a=x,b=y;
+    int home=6*channel+lane%2;
+    #pragma unroll
+    for(int i=1;i<4;i++) {
+        a+=take(x,home+8*i);
+        b+=take(y,home+8*i);
+    }
+    a*=.25f;b*=.25f;
+    float c=take(a,lane|6),e=take(b,lane|6);
+    if(lane>=2) return;
+    auto send=[&](int r,float f,float g) {
+        int i=r*2048+first;
+        *reinterpret_cast<float2*>(out+i)={f,g};
+        auto bits=pair(f,g);
+        *reinterpret_cast<unsigned*>(packed+i)=bits;
+        if(tap) *reinterpret_cast<unsigned*>(tap+r*10240+first)=bits;
+    };
+    send(row,a,c);
+    send(row+1,b,e);
+}
+
 inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inject,
                          float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap,int *ready=nullptr) {
+    // The paired kernel reads the full packed input until the last CTA.
+    // Store its 1024 BF16 results in the dead projection scratch instead.
+    if(m==4 && inject) {
+        auto *low=reinterpret_cast<BF*>(buf);
+        auto st=hopper::dependent(s,130,512,0,verify_pair4,scratch,down_w,inject,low,inj);
+        if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+        st=hopper::dependent(s,(1024+up_warps-1)/up_warps,up_warps*32,0,
+                             verify_up4,aux,low,up_w,out,scratch+1024,tap,ready);
+        if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+        return;
+    }
     auto grid=dim3(inject?33:32,16);
     auto st=hopper::dependent(s,grid,128,0,verify_down,scratch,down_w,inject,buf,m);
     if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));

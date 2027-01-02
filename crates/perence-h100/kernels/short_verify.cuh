@@ -1,4 +1,5 @@
 #pragma once
+#include "fp8.cuh"
 // Hopper, BF16 KV, dense short window. Keep the same four interleaved
 // 16-token streams and the same FP32 accumulation order as grouped<true>.
 namespace sparse80 {
@@ -11,6 +12,7 @@ inline constexpr uint64_t window_key(uint64_t shape,bool window) {
     return (shape<<1)|uint64_t(window);
 }
 constexpr int score_tiles=129; // 512 complete groups of four, plus up to three tokens.
+template<bool Project=false>
 __global__ void verify_qk(const Row *rows,const int *pages,const float *query,const BF *cache,
                           float4 *tiles,float2 *peak) {
     int b=blockIdx.x/2,h=blockIdx.x%2,i=blockIdx.y*16;
@@ -19,13 +21,20 @@ __global__ void verify_qk(const Row *rows,const int *pages,const float *query,co
     if(i>=n)return;
     __shared__ __align__(128) BF key[4096];
     stage16<true>(key,cache+256*h,physical(pages,r.slot,i),n-i);
+    // V and the page map are stable. The next grid can stage V before QK ends.
+    if constexpr(Project)cudaTriggerProgrammaticLaunchCompletion();
     int lane=threadIdx.x,g=lane/4,x=lane%4;
     auto *q=query+b*4096+(h*8+g)*256+2*x;
     uint4 data[16];
     #pragma unroll
     for(int j=0;j<16;++j) {
-        uint2 a=parts(q+j*16),v=parts(q+j*16+8);
-        data[j]={a.x,v.x,a.y,v.y};
+        if constexpr(Project) {
+            auto &v=data[j];
+            asm volatile("ld.global.ca.v4.b32 {%0,%1,%2,%3},[%4];":"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(q+j*16+2*x):"memory");
+        } else {
+            uint2 a=parts(q+j*16),v=parts(q+j*16+8);
+            data[j]={a.x,v.x,a.y,v.y};
+        }
     }
     __pipeline_wait_prior(0);
     __syncwarp();
@@ -73,6 +82,7 @@ __device__ __forceinline__ uint4 verify_v_read(const BF *tile) {
                  :"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"r"(unsigned(__cvta_generic_to_shared(p))));
     return v;
 }
+template<bool Project=false>
 __global__ void verify_pv(const Row *rows,const int *pages,const BF *cache,const float4 *tiles,
                           const float2 *peak,float *output,float2 *stats) {
     constexpr int Cols=1,Depth=4;
@@ -85,18 +95,35 @@ __global__ void verify_pv(const Row *rows,const int *pages,const BF *cache,const
     __shared__ __align__(128) BF slot[Depth][Cols*256];
     #pragma unroll
     for(int j=0;j<Depth;j++)verify_v_stage<Cols>(slot[j],v,pages,r.slot,start+64*j,n,begin);
+    if constexpr(Project) {
+        cudaTriggerProgrammaticLaunchCompletion();
+        asm volatile("griddepcontrol.wait;":::"memory");
+    }
+    // The projected path must not let the compiler hoist score reads above the wait.
+    auto ld4=[&](int i){
+        if constexpr(!Project)return tiles[i];
+        float4 v;
+        asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3},[%4];":"=f"(v.x),"=f"(v.y),"=f"(v.z),"=f"(v.w):"l"(tiles+i):"memory");
+        return v;
+    };
+    auto ld2=[&](int i){
+        if constexpr(!Project)return peak[i];
+        float2 v;
+        asm volatile("ld.global.ca.v2.f32 {%0,%1},[%2];":"=f"(v.x),"=f"(v.y):"l"(peak+i):"memory");
+        return v;
+    };
     float z0=0,z1=0,p0=-CUDART_INF_F,p1=-CUDART_INF_F;
     float4 out[Cols]={};
     int ring=0;
     int base=blockIdx.x*score_tiles+start/16;
     // Fetch scores for the following tile before consuming this one.
-    auto next=tiles[base*32+lane];
-    auto hi=peak[base*4+x];
+    auto next=ld4(base*32+lane);
+    auto hi=ld2(base*4+x);
     #pragma unroll 2
     for(int i=start;i<n;i+=64) {
         int id=blockIdx.x*score_tiles+i/16;
         auto score=next;auto best=hi;
-        if(i+64<n){next=tiles[(id+4)*32+lane];hi=peak[(id+4)*4+x];}
+        if(i+64<n){next=ld4((id+4)*32+lane);hi=ld2((id+4)*4+x);}
         float m0=fmaxf(p0,best.x),m1=fmaxf(p1,best.y);
         float f0=__expf(p0-m0),f1=__expf(p1-m1);
         float a=__expf(score.x-m0),b0=__expf(score.y-m1);
@@ -135,6 +162,48 @@ __global__ void verify_pv(const Row *rows,const int *pages,const BF *cache,const
         output[first*256+k+8]=o.z;output[second*256+k+8]=o.w;
     }
 }
+
+// Every row in the four-row window has four live partitions. Prefetch the
+// gate from QKV, then consume the partition results in the original order.
+__global__ void verify_merge4(const float *qkv,const float *partial,const float2 *stats,BF *out) {
+    int t=threadIdx.x,r=blockIdx.x;
+    cudaTriggerProgrammaticLaunchCompletion();
+    auto z=logistic(qkv[(r/16)*9216+(r%16)*512+256+t]);
+    asm volatile("griddepcontrol.wait;":::"memory");
+    float a[4];
+    #pragma unroll
+    for(int j=0;j<4;j++) asm volatile("ld.global.ca.f32 %0,[%1];":"=f"(a[j]):"l"(partial+(r*4+j)*256+t):"memory");
+    __shared__ float scales[4];
+    if(t<32) {
+        float2 v={-CUDART_INF_F,0.f};
+        if(t<4)asm volatile("ld.global.ca.v2.f32 {%0,%1},[%2];":"=f"(v.x),"=f"(v.y):"l"(stats+r*4+t):"memory");
+        float best=v.x;
+        #pragma unroll
+        for(int j=16;j>0;j>>=1) best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,j));
+        float s=__expf(v.x-best);
+        float d=warp_sum(s*v.y);
+        if(t<4) scales[t]=s/d;
+    }
+    __syncthreads();
+    float x=0;
+    #pragma unroll
+    for(int j=0;j<4;j++)x=fmaf(scales[j],a[j],x);
+    out[r*256+t]=x*z;
+}
+
+inline cudaError_t project_short4(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
+        const BF *qn,const BF *kn,float *query,BF *cache,const float *ix,const BF *ikn,
+        BF *raw,BF *blocks,BF *out,float *scratch) {
+    auto *stats=reinterpret_cast<float2*>(scratch+4*16*4*256);
+    auto *tiles=reinterpret_cast<float4*>(stats+4*16*4);
+    auto *peak=reinterpret_cast<float2*>(tiles+8*score_tiles*32);
+    save_heads<true><<<dim3(19,4),128,0,s>>>(rows,pages,qkv,qn,kn,query,cache,ix,ikn,raw,blocks,4);
+    verify_qk<true><<<dim3(8,score_tiles),32,0,s>>>(rows,pages,query,cache,tiles,peak);
+    auto rc=hopper::dependent(s,dim3(8,4,16),32,0,verify_pv<true>,rows,pages,cache,tiles,peak,scratch,stats);
+    if(rc!=cudaSuccess)return rc;
+    return hopper::dependent(s,64,256,0,verify_merge4,qkv,scratch,stats,out);
+}
+
 inline cudaError_t short_verify(cudaStream_t s,const Row *rows,const int *pages,const float *qkv,
                          const float *query,const BF *cache,BF *out,int m,float *scratch) {
     auto *stats=reinterpret_cast<float2*>(scratch+m*16*4*256);

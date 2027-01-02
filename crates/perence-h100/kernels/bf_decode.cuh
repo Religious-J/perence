@@ -145,6 +145,8 @@ __global__ void delta_pack_rows(const float *raw,const Raw *x,const BF *norm,BF 
 // The linked GDN grid signals only once QKV (including z) is complete.
 // Compute its independent sigmoid term before waiting for the recurrent output.
 __global__ void overlap_delta(const float *raw,const float *x,const BF *norm,BF *packed) {
+    // Only the output projection's read-only weights are independent.
+    cudaTriggerProgrammaticLaunchCompletion();
     int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x,offset=t*4;
     auto z=load4(x+row*12288+8192+offset),w=unpack4(norm+offset%128);
     z={logistic(z.x),logistic(z.y),logistic(z.z),logistic(z.w)};
@@ -224,8 +226,114 @@ __global__ __launch_bounds__(256,4) void verify_pipeline_qkv(const BF *x,const B
     reinterpret_cast<float2*>(out+row*n+col)[lane%4]={float(BF(d.x)),float(BF(d.y))};
 }
 
+// Every eight neighboring lanes read a complete 128-byte line. One
+// eight-lane group covers two adjacent K stripes of the same BF16 row.
+// QKV pairs neighboring output channels. For the large LM head, read
+// the first four channels together, then the other four.
+template<bool Head>
+__host__ __device__ constexpr int four_weight(int t,int half) {
+    int group=t%32/8,col=Head?group+4*half:group*2+half;
+    return col*2048+t/32*64+t%8*8;
+}
+
+template<int Early,bool Head>
+__device__ __forceinline__
+void four_product(const BF *x,const BF *main_w,const BF *side_w,
+                  float *out,float *aux,int n,int width) {
+    if constexpr(!Head) cudaTriggerProgrammaticLaunchCompletion();
+    int t=threadIdx.x,warp=t/32,lane=t%32,col=blockIdx.x*8;
+    bool side=!Head && col<width;
+    if(!side) col-=width;
+    auto *w=(side?side_w:main_w)+col*2048;
+    auto *b=x+(lane/4%4)*2048+warp*64+lane%4*8+lane/16*32;
+    uint4 lo[8],hi[8];
+    // Stream weights once. Leave L1 available to the four HC input rows.
+    auto weight=[](const BF *p) {
+        uint4 v;
+        asm volatile("ld.global.L1::no_allocate.L2::128B.v4.b32 {%0,%1,%2,%3},[%4];"
+                     :"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(p):"memory");
+        return v;
+    };
+    // The second stream has the same lane mapping. Keep one base address
+    // live and encode the channel distance as a constant displacement.
+    auto *line=w+four_weight<Head>(t,0);
+    constexpr int distance=four_weight<Head>(0,1)-four_weight<Head>(0,0);
+    auto load=[&](int i) {
+        lo[i]=weight(line+i*256);
+        hi[i]=weight(line+distance+i*256);
+    };
+    #pragma unroll
+    for(int i=0;i<Early;i++) load(i);
+    if constexpr(!Head) cudaGridDependencySynchronize();
+    float4 d[2]{};
+    auto dot=[&](int j,int p) {
+        auto v=read_activation(b+j*256);
+        if(j>=Early) load(j);
+        auto l=lo[j],h=hi[j];
+        hc80::mma(d[p],{l.x,h.x,l.y,h.y},v.x,v.y);
+        hc80::mma(d[p],{l.z,h.z,l.w,h.w},v.z,v.w);
+    };
+    if(side) {
+        #pragma unroll
+        for(int j=0;j<8;j++) dot(j,j%2);
+    } else {
+        #pragma unroll
+        for(int j=0;j<8;j++) dot(j,0);
+    }
+
+    // The two halves of the MMA now correspond to two channels. Only
+    // publish entries where the activation and weight stripes match.
+    __shared__ float partial[Head?8:16][32];
+    int stripe=lane/4%2,group=lane/8;
+    auto put=[&](int j) {
+        int p=2*warp+stripe+8*j;
+        int idx=(Head?group:group*2)*4+2*(lane%2);
+        constexpr int delta=Head?16:4;
+        partial[p][idx]=d[j].x;
+        partial[p][idx+1]=d[j].y;
+        partial[p][idx+delta]=d[j].z;
+        partial[p][idx+delta+1]=d[j].w;
+    };
+    if(stripe==lane%4/2) {
+        put(0);
+        if(side) put(1);
+    }
+    __syncthreads();
+    if(t>=32) return;
+    float v=partial[0][t];
+    #pragma unroll
+    for(int i=1;i<8;i++) v+=partial[i][t];
+    if(side) {
+        #pragma unroll 2
+        for(int i=8;i<16;i++) v+=partial[i][t];
+    }
+    int stride=side?width:n;
+    (side?aux:out)[col+(t%4)*stride+t/4]=Head?v:float(BF(v));
+}
+
+template<int Early>
+__global__ __launch_bounds__(128)
+void verify_four_qkv(const BF *x,const BF *main_w,const BF *side_w,
+                     float *out,float *aux,int n,int width) {
+    four_product<Early,false>(x,main_w,side_w,out,aux,n,width);
+}
+
+// Final HC has already finished. Stream all eight fragments and leave
+// rounding, ties and non-finite handling to the existing greedy selector.
+// A 40-register budget keeps at least 12 independent blocks in flight
+// per SM on Hopper while the full-vocabulary reads miss in L2.
+__global__ __launch_bounds__(128,12)
+void verify_head4(const BF *x,const BF *w,float *logits,int vocab) {
+    four_product<8,true>(x,w,nullptr,logits,nullptr,vocab,0);
+}
+
 inline cudaError_t verify_pipeline(cudaStream_t s,const BF *x,const BF *w,const BF *side,float *out,
                                    float *aux,int m,int n,int width) {
+    // Limit the shorter grid to the H20 verifier's known GDN and QSA shapes.
+    if(m==4 && n==12288 && width==64)
+        return dependent(s,(n+width)/8,128,0,verify_four_qkv<3>,x,w,side,out,aux,n,width);
+    if(m==4 && n==9216 && (width==128 || width==640))
+        return dependent(s,(n+width)/8,128,0,verify_four_qkv<4>,x,w,side,out,aux,n,width);
     return dependent(s,(n+width)/8,256,0,verify_pipeline_qkv,x,w,side,out,aux,m,n,width);
 }
 }
