@@ -229,12 +229,32 @@ async def prepare(session, proc):
     raise TimeoutError("readiness")
 
 
-async def snapshot(session, path):
-    async with session.get("/metrics") as res:
-        if res.status == 200:
-            path.write_text(await res.text())
-        elif res.status != 404:
-            raise RuntimeError(f"metrics returned {res.status}")
+async def snapshot(session, path, *, settle=False):
+    if settle:
+        import audit_prom as ap
+
+    async def collect():
+        idle = 0
+        while True:
+            async with session.get("/metrics") as res:
+                if res.status == 404 and not settle:
+                    return
+                if res.status != 200:
+                    raise RuntimeError(f"metrics returned {res.status}")
+                text = await res.text()
+            if settle:
+                ready, _ = ap.recovery_state(ap.parse(text))
+                idle = idle + 1 if ready else 0
+                if idle < 2:
+                    await asyncio.sleep(0.01)
+                    continue
+            path.write_text(text)
+            return
+
+    if settle:
+        await asyncio.wait_for(collect(), 10)
+    else:
+        await collect()
 
 
 async def run_case(a, session, c, count, texts, folder, log):
@@ -242,7 +262,8 @@ async def run_case(a, session, c, count, texts, folder, log):
     if a.timings:
         await asyncio.sleep(0.1)
     offset = log.stat().st_size
-    await snapshot(session, folder / "before.prom")
+    settle = getattr(a, "settle_metrics", False)
+    await snapshot(session, folder / "before.prom", settle=settle)
     tasks = iter(enumerate(texts[:count]))
     rows = [None] * count
 
@@ -255,7 +276,7 @@ async def run_case(a, session, c, count, texts, folder, log):
     start = time.perf_counter()
     await asyncio.gather(*(client(i) for i in range(c)))
     elapsed = time.perf_counter() - start
-    await snapshot(session, folder / "after.prom")
+    await snapshot(session, folder / "after.prom", settle=settle)
     if a.timings:
         await asyncio.sleep(0.1)
         with log.open("rb") as f:
@@ -326,6 +347,7 @@ def configuration(a):
         "output_len": a.output_len,
         "start": a.start,
         "skip_warm_batch": a.skip_warm_batch,
+        "settle_metrics": getattr(a, "settle_metrics", False),
     }
 
 
@@ -380,6 +402,11 @@ if __name__ == "__main__":
     cli.add_argument("--rounds", type=int, default=1)
     cli.add_argument("--timings", action="store_true")
     cli.add_argument("--skip-warm-batch", action="store_true")
+    cli.add_argument(
+        "--settle-metrics",
+        action="store_true",
+        help="Require two idle Prometheus scrapes outside the timed interval (10 s timeout)",
+    )
     cli.add_argument("--depth", type=int, default=3)
     cli.add_argument("--kv", choices=["bf16", "fp8"], default="bf16")
     cli.add_argument("--extra", nargs=argparse.REMAINDER, default=[])

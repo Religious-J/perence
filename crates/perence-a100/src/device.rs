@@ -8,8 +8,10 @@ use anyhow::{Context, Result, bail, ensure};
 use qwen4_core::{KvCacheDType, VOCAB_SIZE};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
+use std::sync::Arc;
 use zeroize::Zeroize;
 
+use crate::cache::ple_workers::{PleWorkers, team_size};
 use crate::cache::{NgramTable, Ngrams, PAGE, Pool, Row, Update, WORDS, fp8_ngram_lut};
 use crate::policy::Ranked;
 use crate::rules::{Filter, Rules};
@@ -43,6 +45,8 @@ unsafe extern "C" {
         restore: i32,
     ) -> i32;
     fn q4_native_error() -> *const c_char;
+    fn q4_native_h20_large_batch(dev: *const c_void) -> i32;
+    fn q4_native_keep_busy(dev: *mut c_void, busy: i32) -> i32;
     fn q4_native_create(
         out: *mut *mut c_void,
         fd: i32,
@@ -277,7 +281,10 @@ pub struct Device {
     ngrams: Ngrams,
     pub(crate) last_ple: Option<std::time::Duration>,
     ngram_lut: Option<[u16; 256]>,
-    hint_ple: Option<crate::cache::PleHints>,
+    hint_ple: Option<Arc<crate::cache::PleHints>>,
+    #[cfg(target_os = "linux")]
+    ple_ahead: Option<crate::cache::ple_ahead::Ahead>,
+    ple_workers: PleWorkers,
     features: Features,
     pub picks: Vec<i32>,
     pub logits: Vec<f32>,
@@ -551,6 +558,11 @@ impl Device {
         #[cfg(not(target_os = "linux"))]
         create()?;
         let (image, stamp) = image.finish();
+        let size = team_size(
+            device_sms(),
+            ngram_lut.is_some(),
+            std::env::var("PERENCE_PLE_WORKERS").ok().as_deref(),
+        );
         let device = Self {
             dev,
             drafting,
@@ -566,7 +578,14 @@ impl Device {
             ngrams,
             ngram_lut,
             last_ple: None,
-            hint_ple,
+            #[cfg(target_os = "linux")]
+            ple_ahead: crate::cache::ple_ahead::Ahead::select(
+                hint_ple.is_some(),
+                size,
+                std::env::var("PERENCE_PLE_AHEAD").ok().as_deref(),
+            ),
+            hint_ple: hint_ple.map(Arc::new),
+            ple_workers: PleWorkers::new(size),
             features: Features::new(format, chunk),
             picks: vec![],
             logits: vec![],
@@ -583,6 +602,17 @@ impl Device {
             direct::check_snapshot(path, draft, stamp)?;
         }
         Ok(device)
+    }
+
+    pub(crate) fn h20_large_batch(&self) -> bool {
+        // SAFETY: the live engine owns immutable device dispatch flags.
+        unsafe { q4_native_h20_large_batch(self.dev) != 0 }
+    }
+
+    pub(crate) fn keep_busy(&mut self, busy: bool) -> Result<()> {
+        self.idle()?;
+        // SAFETY: called by the only owner, between steps and after scrub.
+        check(unsafe { q4_native_keep_busy(self.dev, i32::from(busy)) })
     }
 
     pub fn position(&self, slot: usize) -> usize {
@@ -691,6 +721,12 @@ impl Device {
             p.probs.clear();
             (std::ptr::null(), std::ptr::null())
         };
+        #[cfg(target_os = "linux")]
+        if let (Some(ahead), Host::Split(maps), Some(hints)) =
+            (&mut self.ple_ahead, &self.image, &self.hint_ple)
+        {
+            ahead.anchors(&self.ple_workers, maps, hints, &self.ngrams, anchors);
+        }
         check(unsafe {
             q4_native_propose(
                 self.dev,
@@ -880,6 +916,18 @@ impl Device {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stage_ple<'a>(&mut self, candidates: impl Iterator<Item = (usize, &'a [i32])>) {
+        if let Some(ahead) = &mut self.ple_ahead {
+            ahead.stage(
+                &self.ngrams,
+                candidates
+                    .take_while(|&(slot, _)| self.pool.len(slot) == 0)
+                    .map(|(_, tokens)| tokens),
+            );
+        }
+    }
+
     fn execute(
         &mut self,
         rows: &[Row],
@@ -950,14 +998,16 @@ impl Device {
         };
         ensure!(outputs <= 64.max(self.slots * 8), "too many logit rows");
         #[cfg(target_os = "linux")]
-        if let Some(hints) = self.hint_ple.as_mut() {
+        // Skip expiry during background advice. Only the redundant page
+        // hints are affected. Every lookup still reads the real table.
+        if let Some(hints) = self.hint_ple.as_mut().and_then(Arc::get_mut) {
             hints.refresh(std::time::Instant::now());
         }
         let table = match &self.image {
             Host::Split(maps) => NgramTable::Split(
                 maps,
                 self.ngram_lut.as_ref().context("missing FP8 LUT")?,
-                self.hint_ple.as_ref(),
+                self.hint_ple.as_deref(),
             ),
             Host::Packed(image) => {
                 let src = &image.data()[self.table_offset..];
@@ -973,7 +1023,8 @@ impl Device {
         };
         let ple_start = std::time::Instant::now();
         self.last_ple = None;
-        if !self.ngrams.gather_table(
+        if !self.ple_workers.gather(
+            &self.ngrams,
             rows,
             table,
             &mut self.features.slice()[..rows.len() * WORDS],
@@ -988,6 +1039,14 @@ impl Device {
             Self::apply(self.dev, slot, changes)?;
             self.saved[slot] = matches!(pass, Pass::Prefill(true, _))
                 || (prompt.save && rows[n..].iter().any(|r| r.slot as usize == slot));
+        }
+        // Give the current demand reads priority. Overlap only subsequent
+        // file-page advice with the forward pass, never the actual gather.
+        #[cfg(target_os = "linux")]
+        if let (Some(ahead), Host::Split(maps), Some(hints)) =
+            (&mut self.ple_ahead, &self.image, &self.hint_ple)
+        {
+            ahead.issue(&self.ple_workers, maps, hints);
         }
         self.submit(rows, len, outputs, output, pass, feed)
             .inspect_err(|_| {

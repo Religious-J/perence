@@ -1,7 +1,125 @@
+use perence_a100::policy::PromptWindow;
 use perence_a100::policy::{Prefixes, Proposal, decide, prefill_end, vision_positions};
 use qwen4_server::qwen4_sampler::TokenDistribution;
 use qwen4_server::qwen4_tokenizer::IMAGE_PAD_ID;
 use std::time::{Duration, Instant};
+
+#[test]
+fn h20_only_hints_queued_prompts_behind_busy_prefill() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    for active in [0, 1, 8, 16, 23, 24, 32, 64] {
+        for work in [0, 1, 512, 1023, 1024, 2048, 4096] {
+            assert_eq!(H20.prefetch_ple(active, work), active >= 24 && work >= 1024);
+            assert!(!Legacy.prefetch_ple(active, work));
+        }
+    }
+}
+
+#[test]
+fn h20_keeps_the_pair_window_for_target_only_unless_explicitly_enabled() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    use std::ffi::OsStr;
+
+    for draft in [None, Some(0), Some(1), Some(3), Some(7)] {
+        let enabled = Some(OsStr::new("1"));
+        assert_eq!(
+            H20.prompt_window(true, draft, None),
+            if draft == Some(0) {
+                PromptWindow::Disabled
+            } else {
+                PromptWindow::Bounded
+            }
+        );
+        assert_eq!(
+            H20.prompt_window(true, draft, enabled),
+            PromptWindow::Expanded
+        );
+        for flag in ["", "0", "invalid", "01"] {
+            assert_eq!(
+                H20.prompt_window(true, draft, Some(OsStr::new(flag))),
+                PromptWindow::Disabled
+            );
+        }
+        for flag in [None, enabled] {
+            assert_eq!(
+                Legacy.prompt_window(true, draft, flag),
+                PromptWindow::Disabled
+            );
+            assert_eq!(
+                H20.prompt_window(false, draft, flag),
+                PromptWindow::Disabled
+            );
+        }
+    }
+}
+
+#[test]
+fn h20_serves_a_full_window_promptly_without_changing_its_shape() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    use perence_a100::policy::PromptWindow::{Bounded, Disabled};
+    let age = Duration::from_millis;
+    for c in [24, 32, 64] {
+        for w in (528..=1024).step_by(16) {
+            for n in 1..6 {
+                let limit = 2048 / w;
+                for remaining in [None, Some(1), Some(12), Some(13), Some(2048)] {
+                    let group = H20.burst(Bounded, c, 2048, vec![w; n], remaining).unwrap();
+                    assert_eq!(group.rows(), n.min(limit) * w);
+                    assert_eq!(group.defer(0, age(0)), n < limit);
+                    assert_eq!(group.defer(23, age(39)), n < limit);
+                    assert!(!group.defer(24, age(0)));
+                    assert!(!group.defer(0, age(40)));
+                }
+            }
+        }
+    }
+    for a in [
+        [1024, 768],
+        [0, 1024],
+        [528, 0],
+        [512, 512],
+        [1023, 1023],
+        [1040, 1040],
+    ] {
+        assert!(H20.burst(Bounded, 32, 8192, a, [10]).is_none());
+    }
+    for (sch, window, c, room) in [
+        (H20, Disabled, 64, 8192),
+        (H20, Bounded, 23, 8192),
+        (H20, Bounded, 32, 2047),
+        (Legacy, Bounded, 32, 8192),
+    ] {
+        assert!(sch.burst(window, c, room, [1024; 4], [12]).is_none());
+    }
+}
+
+#[test]
+fn h20_reuses_backing_only_for_a_busy_wave() {
+    use perence_a100::policy::MappingReuse;
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+
+    for (policy, supported) in [(Legacy, true), (H20, false), (Legacy, false)] {
+        let mut state = MappingReuse::new(policy, supported, None);
+        assert_eq!(state.update(64, true), None);
+        assert_eq!(state.update(0, false), None);
+    }
+    for flag in ["0", "", "invalid"] {
+        let mut state = MappingReuse::new(H20, true, Some(flag));
+        assert_eq!(state.update(64, true), None);
+    }
+    for flag in [None, Some("1")] {
+        let mut state = MappingReuse::new(H20, true, flag);
+        for _ in 0..2 {
+            assert_eq!(state.update(23, true), None);
+            assert_eq!(state.update(24, false), Some(true));
+            assert_eq!(state.update(64, true), None);
+            assert_eq!(state.update(1, false), None);
+            assert_eq!(state.update(0, true), None);
+            assert_eq!(state.update(0, false), Some(false));
+            assert_eq!(state.update(0, false), None);
+        }
+    }
+}
 
 #[test]
 fn h20_limits_kv_bypass_without_losing_prefix_or_image_order() {
@@ -397,6 +515,94 @@ fn h20_packs_complete_prompts_in_space_left_by_verification() {
     assert_eq!(H20.piece(1024, 2050, 128, None, 0), Some(1152));
     assert_eq!(H20.piece(0, 8192, 4096, None, 0), Some(4096));
     assert_eq!(H20.piece(1024, 1024, 48, None, 0), Some(1024));
+}
+
+#[test]
+fn h20_burst_is_bounded_by_slots_space_and_complete_uniform_prompts() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    let initial = |live, space, widths: &[usize]| {
+        H20.burst(
+            PromptWindow::Expanded,
+            live,
+            space,
+            widths.iter().copied(),
+            [],
+        )
+    };
+    for c in [24, 32, 64] {
+        for (room, count, rows) in [
+            (8192, 16, 4096),
+            (8192 - 512, 16, 4096),
+            (4095, 16, 3072),
+            (3072, 3, 3072),
+            (8192, 1, 1024),
+            (8192, 2, 2048),
+        ] {
+            assert_eq!(initial(c, room, &vec![1024; count]).unwrap().rows(), rows);
+        }
+        assert_eq!(initial(c, 8192, &[768; 5]).unwrap().rows(), 3072);
+        assert_eq!(initial(c, 8192, &[528; 8]).unwrap().rows(), 2112);
+        for (remaining, count) in [([99, 13], 3), ([12, 128], 2), ([50, 1], 2)] {
+            let group = H20
+                .burst(
+                    PromptWindow::Expanded,
+                    c,
+                    8192 - c * 4,
+                    [1024; 8],
+                    remaining,
+                )
+                .unwrap();
+            assert_eq!(group.rows(), count * 1024);
+        }
+    }
+    for c in [0, 8, 16, 23] {
+        assert!(initial(c, 8192, &[1024; 4]).is_none());
+    }
+    for w in [0, 512, 529, 1023, 1040, 2048, usize::MAX] {
+        assert!(initial(32, 8192, &[w; 6]).is_none());
+    }
+    for w in [
+        &[][..],
+        &[1024, 1024, 0, 1024],
+        &[1024, 1024, 1024, 1024, 768],
+    ] {
+        assert!(initial(64, 8192, w).is_none());
+    }
+    assert!(initial(64, 3071, &[1024; 4]).is_none());
+    assert!(
+        Legacy
+            .burst(PromptWindow::Expanded, 64, 8192, [1024; 4], [1])
+            .is_none()
+    );
+}
+
+#[test]
+fn h20_releases_full_packs_and_bounds_extra_decode_steps_at_the_tail() {
+    use perence_a100::policy::PrefillSchedule::H20;
+    use std::time::Duration;
+    let us = Duration::from_micros;
+    let refill = |n, left| {
+        H20.burst(PromptWindow::Expanded, 64, 8192, vec![1024; n], [123, left])
+            .unwrap()
+    };
+    assert!(!refill(4, 13).defer(0, us(0)));
+    assert!(!refill(3, 13).defer(0, us(0)));
+    assert!(refill(2, 13).defer(0, us(39_999)));
+    assert!(!refill(2, 13).defer(0, us(40_000)));
+    assert!(!refill(1, 13).defer(24, us(0)));
+    for n in [1, 2, 4, 24, 48] {
+        let batch = refill(n, 12);
+        assert_eq!(batch.rows(), n.min(2) * 1024);
+        assert!(batch.defer(23, us(159_999)));
+        assert!(!batch.defer(24, us(1)));
+        assert!(!batch.defer(5, us(160_000)));
+    }
+    assert_eq!(
+        H20.burst(PromptWindow::Expanded, 32, 8192, [1024; 32], [])
+            .unwrap()
+            .rows(),
+        4096
+    );
 }
 
 #[test]

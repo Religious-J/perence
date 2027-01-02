@@ -268,7 +268,92 @@ pub enum PrefillSchedule {
     H20,
 }
 
+const H20_BUSY: usize = 24;
+
+/// A transition only changes how long scrubbed backing may stay mapped.
+/// The last active request and the admission queue must both drain to trim.
+pub struct MappingReuse {
+    enabled: bool,
+    holding: bool,
+}
+
+impl MappingReuse {
+    pub fn new(policy: PrefillSchedule, supported: bool, flag: Option<&str>) -> Self {
+        Self {
+            enabled: supported && policy == PrefillSchedule::H20 && flag.is_none_or(|s| s == "1"),
+            holding: false,
+        }
+    }
+
+    pub fn update(&mut self, active: usize, queued: bool) -> Option<bool> {
+        let hold = self.enabled && (active >= H20_BUSY || self.holding && (active > 0 || queued));
+        if hold == self.holding {
+            return None;
+        }
+        self.holding = hold;
+        Some(hold)
+    }
+}
+
+/// Shorten the delay without increasing the maximum prompt rows by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptWindow {
+    Disabled,
+    Bounded,
+    Expanded,
+}
+
+/// A whole, uniform group admitted after reserving the verifier rows.
+/// The same decision controls both the decode-only wait and the row limit.
+#[derive(Clone, Copy, Debug)]
+pub struct PromptBurst {
+    width: usize,
+    count: usize,
+    capacity: usize,
+    finishing: bool,
+}
+
+impl PromptBurst {
+    pub fn rows(self) -> usize {
+        self.width * self.count.min(self.capacity)
+    }
+
+    /// Never sleep the GPU to coalesce. Only defer while it has decode work.
+    pub fn defer(self, ticks: usize, age: std::time::Duration) -> bool {
+        let ms = if self.finishing {
+            160
+        } else if self.count < self.capacity {
+            40
+        } else {
+            0
+        };
+        ticks < 24 && age < std::time::Duration::from_millis(ms)
+    }
+}
+
 impl PrefillSchedule {
+    pub fn prefetch_ple(self, active: usize, rows: usize) -> bool {
+        self == Self::H20 && active >= H20_BUSY && rows >= 1024
+    }
+
+    /// With no draft, decode and prefill run in separate passes. A larger
+    /// refill can bunch up completions and delay the next wave of prompts.
+    pub fn prompt_window(
+        self,
+        supported: bool,
+        draft: Option<usize>,
+        flag: Option<&std::ffi::OsStr>,
+    ) -> PromptWindow {
+        if self != Self::H20 || !supported {
+            return PromptWindow::Disabled;
+        }
+        match flag {
+            Some(s) if s == "1" => PromptWindow::Expanded,
+            None if draft != Some(0) => PromptWindow::Bounded,
+            _ => PromptWindow::Disabled,
+        }
+    }
+
     pub fn select(automatic: bool, fp8: bool, sms: i32, fixed: Option<usize>) -> Self {
         if automatic && fp8 && sms == 78 && fixed.is_none() {
             Self::H20
@@ -321,6 +406,64 @@ impl PrefillSchedule {
             Self::H20 => available.min(2048),
             Self::Legacy => hopper_window(available, verifying),
         }
+    }
+
+    /// Keep the original policy for heterogeneous queues and partial
+    /// prompts. The caller reports an ineligible sequence as a zero width.
+    pub fn burst(
+        self,
+        window: PromptWindow,
+        active: usize,
+        available: usize,
+        widths: impl IntoIterator<Item = usize>,
+        remaining: impl IntoIterator<Item = usize>,
+    ) -> Option<PromptBurst> {
+        if self != Self::H20
+            || active < H20_BUSY
+            || available < 2048
+            || window == PromptWindow::Disabled
+        {
+            return None;
+        }
+        let mut widths = widths.into_iter();
+        let width = widths.next()?;
+        if !(513..=1024).contains(&width) || !width.is_multiple_of(16) {
+            return None;
+        }
+        let mut count = 1;
+        for w in widths {
+            if w != width {
+                return None;
+            }
+            count += 1;
+        }
+        // Keep the previous packing limit. Wait briefly for an incomplete
+        // group, but never hold up a full group behind finishing decoders.
+        if window == PromptWindow::Bounded {
+            return Some(PromptBurst {
+                width,
+                count,
+                capacity: self.window(available, 0) / width,
+                finishing: false,
+            });
+        }
+        if available < 3 * width {
+            return None;
+        }
+        // Only the first dispatch has no streamed tokens to delay. Reduce
+        // the window again while any decoder is close to its token limit.
+        let (limit, finishing) = match remaining.into_iter().min() {
+            None => (4, false),
+            Some(0..=12) => (2, true),
+            Some(_) => (3, false),
+        };
+        let capacity = (available / width).min(limit);
+        Some(PromptBurst {
+            width,
+            count,
+            capacity,
+            finishing,
+        })
     }
 
     pub fn piece(

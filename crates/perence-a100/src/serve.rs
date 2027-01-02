@@ -15,7 +15,10 @@ use crate::{
     cache::PAGE,
     device::{Device, Output, Prompt},
     http::{Action, Event, Job},
-    policy::{PrefillSchedule, Prefixes, active_budget, intermediate},
+    policy::{
+        MappingReuse, PrefillSchedule, Prefixes, PromptBurst, PromptWindow, active_budget,
+        intermediate,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -39,9 +42,44 @@ struct Piece {
 
 #[derive(Default)]
 struct Work {
+    deferred: bool,
     pieces: Vec<Piece>,
     prompt: Prompt,
     output: Option<Output>,
+}
+
+#[cfg(target_os = "linux")]
+impl Work {
+    fn remaining<T>(&self, pending: Vec<(usize, T)>) -> impl Iterator<Item = T> {
+        pending.into_iter().filter_map(|(index, item)| {
+            (!self.pieces.iter().any(|p| p.index == index)).then_some(item)
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn next_ple_candidates_keep_the_skipped_prompts_in_priority_order() {
+    // At startup the available space may exceed the current window. Scanning
+    // to its end need not mean that every pending request was selected.
+    let mut work = Work::default();
+    let pending = vec![(4, "A"), (1, "B"), (7, "C"), (3, "D")];
+    for index in [4, 1] {
+        work.pieces.push(Piece {
+            index,
+            start: 0,
+            end: 1024,
+            save: false,
+            output: Output::Greedy,
+        });
+    }
+    assert_eq!(
+        work.remaining(pending.clone()).collect::<Vec<_>>(),
+        ["C", "D"]
+    );
+    work.pieces[1].index = 7;
+    assert_eq!(work.remaining(pending).collect::<Vec<_>>(), ["B", "D"]);
+    assert!(work.remaining(vec![(4, "A"), (7, "C")]).next().is_none());
 }
 
 pub struct Worker {
@@ -56,6 +94,7 @@ pub struct Worker {
     cache: Prefixes,
     clock: usize,
     schedule: PrefillSchedule,
+    prompt_window: PromptWindow,
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
@@ -86,6 +125,7 @@ impl Worker {
             waiting: VecDeque::new(),
             clock: 0,
             schedule: PrefillSchedule::Legacy,
+            prompt_window: PromptWindow::Disabled,
             cfg,
         }
     }
@@ -97,6 +137,11 @@ impl Worker {
             self.cfg.format == crate::weights::Format::Fp8,
             crate::device::device_sms(),
             self.cfg.active_chunk,
+        );
+        self.prompt_window = self.schedule.prompt_window(
+            self.dev.h20_large_batch(),
+            self.cfg.steps,
+            std::env::var_os("PERENCE_H20_BURST").as_deref(),
         );
         self.schedule
     }
@@ -327,7 +372,7 @@ impl Worker {
         Ok(true)
     }
 
-    fn prompts(&self, space: usize, active: bool, mixed: bool) -> Work {
+    fn prompts(&mut self, space: usize, active: bool, mixed: Option<(usize, Instant)>) -> Work {
         let mut work = Work::default();
         if space == 0 {
             return work;
@@ -338,9 +383,37 @@ impl Worker {
             .enumerate()
             .filter(|(_, s)| !s.decoding() && !s.done && !s.cancelled())
             .collect();
+        if pending.is_empty() {
+            return work;
+        }
         let schedule = pending.iter().fold(self.schedule, |schedule, (_, s)| {
             schedule.with_prompt(s.prompt, s.job.visual.is_some() || !s.job.images.is_empty())
         });
+        let burst = schedule.burst(
+            self.prompt_window,
+            self.active.len(),
+            space,
+            pending.iter().map(|(_, s)| {
+                if s.job.action == Action::Generate
+                    && self.dev.position(s.slot) == 0
+                    && !s.cuts.iter().any(|&c| c > 0 && c < s.prompt)
+                {
+                    s.prompt
+                } else {
+                    0
+                }
+            }),
+            self.active
+                .iter()
+                .filter(|s| s.decoding() && !s.done && !s.cancelled())
+                .map(Session::left),
+        );
+        if let Some((decoding, at)) = mixed
+            && self.defer_prefill(decoding, at, &pending, burst)
+        {
+            work.deferred = true;
+            return work;
+        }
         let hopper = active
             && self.cfg.format == crate::weights::Format::Fp8
             && self.cfg.active_chunk.is_none();
@@ -356,7 +429,9 @@ impl Worker {
         } else {
             None
         };
-        let budget = if let Some(limit) = vision_budget {
+        let budget = if let Some(group) = burst {
+            group.rows()
+        } else if let Some(limit) = vision_budget {
             limit
         } else if hopper {
             schedule.window(space, self.dev.chunk - space)
@@ -373,7 +448,7 @@ impl Worker {
         pending.sort_by_key(|(_, s)| {
             schedule.priority(s.due, self.dev.position(s.slot), s.prompt, budget)
         });
-        for (index, s) in pending {
+        for &(index, s) in &pending {
             let start = self.dev.position(s.slot);
             let room = budget - work.prompt.rows;
             let limit = if hopper && vision_budget.is_none() {
@@ -381,20 +456,26 @@ impl Worker {
             } else {
                 room
             };
-            let Some(end) = schedule.piece(
-                start,
-                s.prompt,
-                limit,
-                s.cuts.iter().copied().find(|&cut| cut > start),
-                work.prompt.rows,
-            ) else {
+            let end = if burst.is_some() {
+                // Every candidate is a complete prompt of the same width.
+                Some(s.prompt)
+            } else {
+                schedule.piece(
+                    start,
+                    s.prompt,
+                    limit,
+                    s.cuts.iter().copied().find(|&cut| cut > start),
+                    work.prompt.rows,
+                )
+            };
+            let Some(end) = end else {
                 continue;
             };
             let solo = start == end || !s.job.images.is_empty() || end > 2048;
             if solo && !work.pieces.is_empty() {
                 continue;
             }
-            if mixed && (start == end || (start == 0 && !s.job.images.is_empty())) {
+            if mixed.is_some() && (start == end || (start == 0 && !s.job.images.is_empty())) {
                 break;
             }
             let output = if end == s.prompt {
@@ -419,6 +500,17 @@ impl Worker {
             if solo || work.prompt.rows == budget {
                 break;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if schedule.prefetch_ple(self.active.len(), work.prompt.rows) {
+            self.dev.stage_ple(work.remaining(pending).map_while(|s| {
+                (s.job.action == Action::Generate
+                    && !s.cancelled()
+                    && s.cached == 0
+                    && s.prompt <= 1024
+                    && s.cuts.iter().all(|&c| c == 0 || c >= s.prompt))
+                .then_some((s.slot, &s.job.tokens[..s.prompt]))
+            }));
         }
         work
     }
@@ -502,7 +594,7 @@ impl Worker {
 
     fn prefill(&mut self) -> Result<()> {
         let decoding = self.active.iter().any(|s| s.decoding() && !s.done);
-        let work = self.prompts(self.dev.chunk, decoding, false);
+        let work = self.prompts(self.dev.chunk, decoding, None);
         let Some(first) = work.pieces.first() else {
             return Ok(());
         };
@@ -605,18 +697,19 @@ impl Worker {
         Ok(snap)
     }
 
-    fn defer_prefill(&self, decoding: usize, at: Instant) -> bool {
-        if self.schedule == PrefillSchedule::Legacy || decoding == self.active.len() {
+    fn defer_prefill(
+        &self,
+        decoding: usize,
+        at: Instant,
+        pending: &[(usize, &Session)],
+        burst: Option<PromptBurst>,
+    ) -> bool {
+        if self.schedule == PrefillSchedule::Legacy {
             return false;
         }
         let mut due = self.clock;
         let mut oldest = at;
-        let mut pending = 0;
-        for s in self
-            .active
-            .iter()
-            .filter(|s| !s.decoding() && !s.done && !s.cancelled())
-        {
+        for &(_, s) in pending {
             if s.job.action != Action::Generate
                 || !self.schedule.can_wait(
                     self.dev.position(s.slot),
@@ -626,16 +719,16 @@ impl Worker {
             {
                 return false;
             }
-            pending += 1;
             due = due.min(s.due);
             oldest = oldest.min(s.runnable_at);
         }
-        self.schedule.defer(
-            decoding,
-            pending,
-            self.clock - due,
-            at.duration_since(oldest),
-        )
+        let ticks = self.clock - due;
+        let age = at.duration_since(oldest);
+        if let Some(group) = burst {
+            group.defer(ticks, age)
+        } else {
+            self.schedule.defer(decoding, pending.len(), ticks, age)
+        }
     }
 
     fn decode(&mut self) -> Result<bool> {
@@ -706,15 +799,18 @@ impl Worker {
         let mut propose_us = 0;
         let mut mask_us = 0;
         let deferred_rows;
-        let deferred = steps > 0 && self.defer_prefill(batch, at);
-        let work = if deferred {
-            self.metrics.engine.deferred();
-            Work::default()
-        } else if steps > 0 {
-            self.prompts(self.dev.chunk - batch * (steps + 1), true, true)
+        let work = if steps > 0 {
+            self.prompts(
+                self.dev.chunk - batch * (steps + 1),
+                true,
+                Some((batch, at)),
+            )
         } else {
             Work::default()
         };
+        if work.deferred {
+            self.metrics.engine.deferred();
+        }
         let prompt = work.prompt;
         self.observe_dispatch(&work, at);
         if let Some(o) = work.output {
@@ -824,7 +920,7 @@ impl Worker {
         }
         // A deliberate decode-only step must not trigger a second prefill
         // in run(). Non-speculative and ineligible requests keep that path.
-        Ok(deferred || prompt.count > 0)
+        Ok(work.deferred || prompt.count > 0)
     }
 
     pub(crate) fn restore(&mut self, v: &mut crate::resume::Vault) -> Result<usize> {
@@ -835,10 +931,18 @@ impl Worker {
     }
 
     pub async fn run(&mut self, mut rx: mpsc::Receiver<Job>) -> Result<()> {
+        let mut reuse = MappingReuse::new(
+            self.schedule,
+            self.dev.h20_large_batch(),
+            std::env::var("PERENCE_H20_REUSE").ok().as_deref(),
+        );
         loop {
             self.metrics.progress.busy_at(Instant::now());
             self.reap()?;
             if self.active.is_empty() && self.waiting.is_empty() {
+                if let Some(hold) = reuse.update(0, !rx.is_empty()) {
+                    self.dev.keep_busy(hold)?;
+                }
                 self.observe_state();
                 self.metrics.progress.idle();
                 let job = if let Some(t) = self.cache.next_expiry() {
@@ -870,6 +974,10 @@ impl Worker {
                 }
             }
             self.admit()?;
+            // Reclamation only runs at the empty-queue boundary above.
+            if let Some(hold) = reuse.update(self.active.len(), true) {
+                self.dev.keep_busy(hold)?;
+            }
             self.observe_state();
             if !self.decode()? {
                 self.prefill()?;

@@ -5,7 +5,7 @@
 #include "../kernels/packed_prefill.cuh"
 
 namespace {
-constexpr int Max=2560,Slots=6,Layers=2;
+constexpr int Max=6656,Slots=6,Layers=2;
 constexpr int State=Slots*Layers*32*128*128,History=Slots*3*8192;
 
 __global__ void fill(BF *b,float *x,int n,unsigned seed) {
@@ -34,7 +34,8 @@ int main() {
     Buffer<int> err(1);
     struct Case {int verify,groups,width;};
     for(Case c : {Case{0,2,1024},Case{7,1,1024},Case{64,2,512},
-                  Case{188,3,608},Case{256,4,512},Case{512,2,1024}}) {
+                  Case{188,3,608},Case{256,4,512},Case{512,2,1024},
+                  Case{0,3,1024},Case{96,4,1024},Case{256,5,768},Case{512,6,1024}}) {
         const int n=c.verify,len=c.width,total=len*c.groups,m=total+n;
         for(int j=0;j<c.groups;j++){
             spans[j]={j*len,len};

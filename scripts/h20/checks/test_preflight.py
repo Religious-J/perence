@@ -1,5 +1,7 @@
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -225,6 +227,30 @@ class Replica(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await p.probe(self.a)
         self.assertEqual(self.requests, [])
+
+    async def test_matrix_saves_only_settled_counters(self):
+        busy = telemetry(1, running_requests=1, kv_free_tokens=3840)
+        self.snapshots = [busy, telemetry(1), busy, telemetry(1), telemetry(2)]
+        async with p.ClientSession(f"http://127.0.0.1:{self.a.admin_port}") as admin:
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "after.prom"
+                await p.matrix.snapshot(admin, path, settle=True)
+                self.assertEqual(path.read_text(), telemetry(2))
+                self.assertEqual(self.snapshots, [])
+                self.snapshots = [busy, telemetry(1)]
+                await p.matrix.snapshot(admin, path)
+                self.assertEqual(path.read_text(), busy)
+                self.assertEqual(self.snapshots, [telemetry(1)])
+
+    async def test_matrix_requires_a_metrics_endpoint_for_settled_scrapes(self):
+        async with p.ClientSession(f"http://127.0.0.1:{self.a.port}") as client:
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "after.prom"
+                await p.matrix.snapshot(client, path)
+                self.assertFalse(path.exists())
+                with self.assertRaises(RuntimeError):
+                    await p.matrix.snapshot(client, path, settle=True)
+                self.assertFalse(path.exists())
 
     async def test_wait_for_two_settled_snapshots_after_worker_lag(self):
         self.a.generate = self.a.verify_recovery = True

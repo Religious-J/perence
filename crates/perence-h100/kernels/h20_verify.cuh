@@ -49,7 +49,8 @@ struct H20Verify {
     int prompt_span(int n,int tail,int groups,int width) const {
         // n is the verifier prefix. Its expanded QKV uses the 4096*m
         // float gate workspace. Prompt tiles never cross a slot boundary.
-        if(!split || tail<=0 || n>512 || tail>2048 || n+tail<=1024 || 2*n>tail) return 0;
+        if(!split || tail<=0 || n>512 || tail>4096 || n+tail<=1024 || 2*n>tail) return 0;
+        if(tail>2048 && (groups<3 || groups>4 || width<=512 || width>1024))return 0;
         if(!groups) return n && !(tail%16) ? tail : 0;
         return groups>=2 && groups*width==tail && !(width%16) ? width : 0;
     }

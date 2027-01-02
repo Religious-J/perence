@@ -109,6 +109,16 @@ def get(samples, name, **labels):
     return samples[key]
 
 
+def recovery_state(samples):
+    """Worker gauges can lag HTTP completion until commit and reap have finished."""
+    capacity = get(samples, "kv_capacity_tokens")
+    free = get(samples, "kv_free_tokens")
+    cached = get(samples, "prefix_slots") > 0
+    check(0 <= free <= capacity and capacity > 0, "invalid KV accounting")
+    busy = [key for key in ACTIVE if get(samples, key) != 0]
+    return not busy and (cached or free == capacity), free == capacity
+
+
 def expected_steps(trace):
     result = {
         "prefill_step_seconds_count": 0,

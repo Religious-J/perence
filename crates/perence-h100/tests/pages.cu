@@ -5,8 +5,73 @@
 #include "../kernels/history.cuh"
 #include "../../perence-a100/kernels/pages.cuh"
 
+static int test_busy_pages() {
+    for(bool fp8:{false,true}) {
+        PageMemory pages;
+        pages.init(384,fp8);
+        IndexMemory index;
+        index.init(384);
+        const size_t unit=(fp8?160ull:320ull)<<20;
+        const size_t scales=fp8?16ull<<20:0;
+        const size_t ix=10ull<<20;
+        int ids[]={0,64,192,256,320};
+        pages.keep_busy(true);
+        index.keep_busy(true);
+        if(pages.mapped() || index.mapped())return 11;
+        pages.acquire(ids,nullptr,5);
+        index.acquire(ids,nullptr,5);
+        pages.release(ids,5);
+        index.release(ids,5);
+        if(pages.mapped()!=unit*4+scales || index.mapped()!=ix*4)return 12;
+        int pinned[]={192,201};
+        pages.acquire(pinned,nullptr,2);
+        index.acquire(pinned,nullptr,2);
+        pages.release(pinned,1);
+        index.release(pinned,1);
+        pages.keep_busy(false);
+        index.keep_busy(false);
+        if(pages.mapped()!=unit*2+scales || index.mapped()!=ix*2)return 13;
+        pages.release(pinned+1,1);
+        index.release(pinned+1,1);
+        if(pages.mapped()!=unit+scales || index.mapped()!=ix)return 14;
+        bool refused=false;
+        try {pages.release(pinned,1);}
+        catch(const std::runtime_error &) {refused=true;}
+        if(!refused)return 15;
+    }
+    for(int n:{21,22,63,64,70}) {
+        SlotMemory<unsigned char,2ull<<20> pool;
+        pool.init(n);
+        for(int i=0;i<20;i++) {
+            pool.acquire(i);
+            pool.release(i);
+        }
+        const size_t unit=2ull<<20;
+        if(pool.mapped()!=20*unit)return 16;
+        pool.keep_busy(true);
+        if(!pool.acquire(20))return 17;
+        pool.release(20);
+        if(pool.active(20) || pool.mapped()!=unit*std::min(n,24))return 18;
+        if(n>64) {
+            pool.acquire(64);
+            pool.release(64);
+            if(pool.mapped()!=unit*24)return 19;
+        }
+        if(n>21) {
+            if(!pool.acquire(21) || pool.acquire(21))return 20;
+            pool.keep_busy(false);
+            if(!pool.active(21) || pool.mapped()!=unit*std::min(n,24))return 21;
+            pool.release(21);
+        }
+        pool.keep_busy(false);
+        if(pool.mapped()!=20*unit)return 22;
+    }
+    return 0;
+}
+
 int main() {
     check_cuda(cudaSetDevice(0));
+    if(int result=test_busy_pages())return result;
     for(bool fp8:{true,false}) {
         PageMemory headroom;
         auto tail=static_cast<int8_t*>(headroom.init(4160,fp8));

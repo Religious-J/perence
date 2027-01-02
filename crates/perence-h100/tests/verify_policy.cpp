@@ -51,6 +51,14 @@ int main() {
             }
             for(auto model:{cfg,row}) {
                 bool on=want && v==130101;
+                for(int prefix:{0,7,96,128,256,512}) for(int pack:{3,4}) {
+                    if(model.prompt_span(prefix,pack*1024,pack,1024)!=(on?1024:0) ||
+                       model.prompt_span(prefix,pack*768,pack,768)!=(on?768:0) ||
+                       model.prompt_span(prefix,pack*1024-1,pack,1024) ||
+                       model.prompt_span(prefix,pack*1023,pack,1023))return 22;
+                }
+                if(model.prompt_span(0,5120,5,1024) || model.prompt_span(0,3840,5,768) ||
+                   model.prompt_span(4,3072,0,0) || model.prompt_span(513,4096,4,1024))return 23;
                 if(model.prompt_span(0,2048,2,1024)!=(on?1024:0) ||
                    model.prompt_span(7,1024,0,0)!=(on?1024:0) ||
                    model.prompt_span(512,2048,4,512)!=(on?512:0))return 8;
