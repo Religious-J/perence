@@ -1,9 +1,14 @@
 # Qwen4 on one H100 SXM or H20-3e
 
+[H20 branch guide and revision map](../../docs/H20.md)
+
 For H20 rollout, telemetry, limits and shutdown, see the
 [serving guide](../../deploy/h20/README.md). For isolated HTTP load tests,
 latency analysis, Prometheus reconciliation and soak tests, see the
 [validation guide](../../scripts/h20/README.md).
+The [H20-3e FP8 comparison](../../scripts/h20/results/official-fp8-high-concurrency/README.md)
+covers throughput, first-token and completion latency, numerical checks
+and the commands for reproducing the four paired runs.
 
 ## Official Qwen4-35B-A3B-FP8 on H20-3e
 

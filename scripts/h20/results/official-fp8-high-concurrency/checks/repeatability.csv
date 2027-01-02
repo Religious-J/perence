@@ -1,0 +1,17 @@
+comparison,left_round,right_round,exact,initial_exact,refill_exact,count,initial_count,refill_count
+base_vs_final,1,1,19,11,8,192,64,128
+base_vs_final,2,2,23,10,13,192,64,128
+base_vs_final,3,3,15,11,4,192,64,128
+base_vs_final,4,4,15,10,5,192,64,128
+base_repeat,1,2,32,9,23,192,64,128
+base_repeat,1,3,40,18,22,192,64,128
+base_repeat,1,4,30,12,18,192,64,128
+base_repeat,2,3,38,11,27,192,64,128
+base_repeat,2,4,34,14,20,192,64,128
+base_repeat,3,4,38,16,22,192,64,128
+final_repeat,1,2,18,13,5,192,64,128
+final_repeat,1,3,24,18,6,192,64,128
+final_repeat,1,4,18,14,4,192,64,128
+final_repeat,2,3,22,18,4,192,64,128
+final_repeat,2,4,19,14,5,192,64,128
+final_repeat,3,4,16,12,4,192,64,128

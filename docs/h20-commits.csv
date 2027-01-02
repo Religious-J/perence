@@ -1,0 +1,167 @@
+lineage,original_sha,change_groups,unified_commits,exact_tree_in_unified_history,subject
+high-concurrency,239775b3b54dbfde882fdbced3886fcb2d84f231,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,Enable H20-3e and run routed MoE with 128x128 FP8 scales
+high-concurrency,91c9cc3ee9b9f7cd4791cfbce5a874cb56b6a688,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,Preserve Qwen4 mixed precision and pack indexed FP8 checkpoints
+high-concurrency,6a3fe3e7ff850ededa31792098357b1830e055a4,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,Reduce single-request decode latency on Hopper
+high-concurrency,911da18775c67add8dd31e68c0ffa0e86e1c8181,loader,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,,Load indexed safetensors directly into the final GPU layout
+high-concurrency,55f84787697be7228ba761d2986b76901071bf2c,loader,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,Prefetch cold PLE pages and deduplicate hints across requests
+high-concurrency,7b6d1eeeb0321e8d15339af4ce82c9a31ae11f90,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Load a separate DFlash2 draft with the official FP8 safetensors target
+high-concurrency,f8cdb493e348c884417b6d2932f5b4dd06d8faf0,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Reuse packed verification activations and round the BF16 readouts during selection
+high-concurrency,7605607131a72c67bd21363475b81790963f4557,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Pipeline H20 verification and parallelize short BF16 attention
+high-concurrency,33d88da56a002d83afbd90b4c4cf845fe5ac9216,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Prepare four rows of FP8 routing beside the BF16 shared expert
+high-concurrency,d6674da2b12187f475a592bfd2c1f08f77921425,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Stage the four-row recurrent state before waiting for QKV
+high-concurrency,67ded03fa687cd41ce06e8bb5cce663edd623015,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Commit a contiguous verified prefix with a reusable graph
+high-concurrency,840f2f95d0031f909260ede43b5163278fbdcc25,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Map resident official PLE pages during the H20 direct upload
+high-concurrency,4e80a1231a24e32113ac3a61c6b978b5edfa5608,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Evaluate only the causal draft rows used by short H20 proposals
+high-concurrency,a310cc6bd0b23d5820a89eac88c565a256620594,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Give greedy single-request graphs stable host staging addresses
+high-concurrency,b3367b117b7e1306f5b693171e0cbc6a4d5d50ff,dflash,9d3146376badbc892a747fc2539909bd2906b395,,"Keep official prompt projections packed across GDN, QSA and the residual"
+high-concurrency,ff5b2ad6d0003fd4954815676a3bb0833bc35a55,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Run the official FP8 and DFlash2 cases in the Hopper CUDA suite
+high-concurrency,58aabfc06ea8c44367bdcecef66a07426b8a9d1e,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Compile WGMMA tests with the same sm_90a target as the Hopper backend
+high-concurrency,c3bc422f6bb0279f29714559870c21050f2897d1,dflash,9d3146376badbc892a747fc2539909bd2906b395,,"Document direct DFlash2 serving, H20 dispatch and resident PLE memory use"
+high-concurrency,93a39f423db5988975bb50ddbcb66d7bedab28b5,dflash,9d3146376badbc892a747fc2539909bd2906b395,,Preserve per-image MLP down reductions in batched H20 vision requests
+high-concurrency,b3131daf0ee6eeea084d5812fa1f371f07dc1155,dflash,9d3146376badbc892a747fc2539909bd2906b395,9d3146376badbc892a747fc2539909bd2906b395,Keep sparse QSA output packed for long H20 verifier requests
+high-concurrency,c97a1680154f74ccdf4d1714ac249ad8aa9e4715,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Shorten the four-row BF16 router and shared Gate/Up on H20
+high-concurrency,3730e419a36ebd42c730bf6755ba90f4818a3bda,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Stream pairs of FP8 blocks for H20 four-row MoE verification
+high-concurrency,ea92f728b2bd2a7dda8196fb3ed2e81f1b17119c,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,"Guard SM90 FP8, BF16 and dependent loads in the verifier"
+high-concurrency,a8c0c795daf4327416e2006954295b13f9cf50aa,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Reuse routing masks and pipeline paired Gate/Up panels on H20
+high-concurrency,bc1da912659e4250e87bc12a5114fd1ae34b83a2,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Compute four-row HC up projections and strand reduction within each warp
+high-concurrency,8e009d6b9d011a55e84c9e52dc5a63c0e776a30c,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Pipeline BF16 four-row GDN and QSA output projections with two ordered FP32 halves
+high-concurrency,03cf65b71fa93e60b9b594564b57267cb6adcb12,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Pair adjacent K stripes in four-row GDN and QSA input projections
+high-concurrency,173ff5cdf64a31f20242066e9730cad3e1d946f2,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Reuse paired BF16 stripes for the full four-row target LM head
+high-concurrency,d107355279665509a2f73eb61190a4b2bd6bde94,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Overlap HC inputs with the final BF16 output panels and verify ordered FP32 reads
+high-concurrency,c6cebc0c8250b90421dea76aad8c41fd324e60a5,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Overlap the four-row BF16 QKV tail with 64 half-head GDN state tiles
+high-concurrency,34a85ef68c6801361dc66138b58d253ff0dc18d4,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Stage four BF16 output panels with TMA and preserve the ordered split accumulation
+high-concurrency,15bda0bd117e4e0cb540a68a86ff2d78afe15602,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Fold four-row HC down and join into paired warp reductions before the router
+high-concurrency,96d09f16fd4e34cf941a0037dbf815f157b0973a,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,"Hopper: pack four BF16 QSA queries once and pipeline score, value and output projections"
+high-concurrency,712c7161d4443a8a67b3c9dee0299cbd397d54fb,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Hopper: prefetch GDN verification weight pairs without allocating in L1
+high-concurrency,5df561febfd90f2efd48f411e3e6a70ce2707a58,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Use paired four-row HC Down for attention as well as routing
+high-concurrency,6877a6606105e46953dad3a5ce35069e460900bb,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Coalesce four-row BF16 QKV and full-vocabulary head weight reads into 128-byte lines
+high-concurrency,997d2da01f9f6d1e86802078f233547f8ae65fee,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,Read contiguous 128-element HC Down stripes and gather the diagonal with three shuffles
+high-concurrency,77d9ada823bb979aff08c15dbbe0ec835d840a26,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,,h20: coalesce four-row HC up weights and trim the last wave
+high-concurrency,ecad9e161c806f9ef44fd2d01e44940fb1da8e2b,verify4,c79cbee4c544fe419cc15034246987a6a3814fe2,c79cbee4c544fe419cc15034246987a6a3814fe2,Hopper: share BF16 projection base addresses to sustain 12 resident four-row LM head blocks
+high-concurrency,d32392e87a19bde29ac8a9e09074a905c8dbe575,admission,dd2de23c1e14cfe9b9ba70b76ae9b0e0287a94e2,,serve: expose bounded request and stream metrics on the native HTTP API
+high-concurrency,1c1f24891ab6543108258683eecea6a7ed245677,admission,dd2de23c1e14cfe9b9ba70b76ae9b0e0287a94e2,,"serve: sample scheduler queues, KV reservations, completed steps and slow readers"
+high-concurrency,0ecf69049f2c20bac153b03acdb97c5a704b9062,admission,dd2de23c1e14cfe9b9ba70b76ae9b0e0287a94e2,,serve: reject overlong prompt and output combinations before GPU dispatch
+high-concurrency,9d54b3ae09cdc0f9504094d10ee5c6c84aa9e9ca,admission,dd2de23c1e14cfe9b9ba70b76ae9b0e0287a94e2,,"serve: bound admission across upload, preparation, GPU queueing and streaming"
+high-concurrency,50ef6db4bbcb63243cb0bf1f1abd0e356e71fdb0,admission,dd2de23c1e14cfe9b9ba70b76ae9b0e0287a94e2,dd2de23c1e14cfe9b9ba70b76ae9b0e0287a94e2,serve: distinguish busy worker liveness from readiness and drain on termination
+high-concurrency,e04c2071d943db44879872adf24dd201a432f2bb,bench,98cf933606540f2b2d917742f68ba466811eb168,,"bench: add H20 workload, Prometheus audit and isolated service fault tests"
+high-concurrency,c45ec2d3361f19f1ee46ef5785a1bb9661f767f9,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Hopper: keep QSA partition results in FP32 for short H20 row-quantized decode
+high-concurrency,cddfefdfd67bacafc20976d5b0558f96dba3fe51,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Hopper: reuse paired and single HC projections ahead of row-scaled FP8
+high-concurrency,f026f9c697676a9020eb86b31c896d9e85bcc18a,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Hopper: overlap QSA projections for one through four short-window rows
+high-concurrency,2aeab907e2d5c8357e53ce31c8a8cdaabaac6d3a,sampler bench,5450af1361231d78b3ca11d41836d3e7c6863660 98cf933606540f2b2d917742f68ba466811eb168,,monitor: distinguish first prefill dispatch from time blocked between fragments
+high-concurrency,aa6e430a6f39ba9dd4f98c97bce9e9aef4da1783,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: reuse KV tiles within uniform packed prompts without crossing slot boundaries
+high-concurrency,8b33f9338d9f3ddda902d2f6b6bfeb8758880c2c,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: stream BF16 GDN projections through fused convolution on uniform prefill tiles
+high-concurrency,e79b74343413bf0dfdae5df0404a987b3a723726,bench,98cf933606540f2b2d917742f68ba466811eb168,,bench: exercise request isolation with unique IDs and varied context lengths
+high-concurrency,5de77b7e85d0ec504c81a1b4366d71341b6993be,sampler,5450af1361231d78b3ca11d41836d3e7c6863660,,scheduler: pack H20 prompts after verifier reservation and bound decode head starts
+high-concurrency,5556c8df6d3d23248f073fec9c9bb71e9467ded6,sampler bench,5450af1361231d78b3ca11d41836d3e7c6863660 98cf933606540f2b2d917742f68ba466811eb168,,"server: bound realtime connections, buffered state and stalled websocket writes"
+high-concurrency,1f053b104cf34c3929baa78095d36d49791c952a,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: keep uniform batch QSA and mixed output projections in BF16
+high-concurrency,2ba2c8dcb4042ad18b82db565600e11ebd52bdb3,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: bypass grouping for one and two native row FP8 tokens
+high-concurrency,56c2392eed6c6c92da9e66fa3e184794284f015f,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: reuse the mapped greedy exchange for native FP8 decode
+high-concurrency,65b21cca4479d9098343c1da4cf5a56b405d0e68,sampler,5450af1361231d78b3ca11d41836d3e7c6863660,,Scheduling: retain the small prefill window for short and visual requests
+high-concurrency,173e887e5de80a771208080253f6dbe278b23a7e,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: overlap row FP8 side weights and GDN state with four-row verification
+high-concurrency,93a20b784419c8e0f541cd47d6fc9656bd24659c,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: combine FP32 router selection with native row input packing
+high-concurrency,a6cb08320646eddd038d8b998855badc2dcbe92e,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: reuse paired BF16 weights for short QKV and full-vocabulary projections
+high-concurrency,df29a91a59cc597ba1140a26ab0c1fc504cafcc0,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: overlap BF16 output projection and residual norm for one to four rows
+high-concurrency,9e2326a84c2645bbd842463628ddd86c4dd9bcbe,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: overlap one-token GDN history and state loads with BF16 projection
+high-concurrency,ded092bac915899a0effd0420a545d4806022d4f,sampler,5450af1361231d78b3ca11d41836d3e7c6863660,,"Expose native prompt preparation, vision encoding and oldest queue ages"
+high-concurrency,e82b892dedd9d707b71cddd8b4e875742a3576dd,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,H20: schedule single-row hyper-connections in two paired kernels
+high-concurrency,61953ac9d58d2571a77db766a055825a4484309e,sampler,5450af1361231d78b3ca11d41836d3e7c6863660,,"Bound CPU preparation, HTTP uploads and aggregate source pixels before resizing"
+high-concurrency,f113e158ed5a688d8dad31c9bf995c1abf204c8a,bench,98cf933606540f2b2d917742f68ba466811eb168,,Probe input budgets and image metrics with locally generated PNGs
+high-concurrency,e462768516910c7c122635dca1acca47b06402ed,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,"Guard H20 single-row HC, GDN and FP8 warp dependencies in generated SASS"
+high-concurrency,db2aca9bfc527c46baee7db2e4df93b904cfe162,sampler,5450af1361231d78b3ca11d41836d3e7c6863660,,"Report actual greedy, ranked and full-logit rows plus host decode sampling latency"
+high-concurrency,1c0f523c26b0cdcc5911aaf869d578571366c13b,sampler,5450af1361231d78b3ca11d41836d3e7c6863660,,Rank bounded repetition penalties on GPU with separate grammar and per-prefix history bitmaps
+high-concurrency,717deb0f02876738d27593eccde9615cae82d009,sampler,5450af1361231d78b3ca11d41836d3e7c6863660,,"Track live token delivery, KV headroom and blocked GPU admission by cause"
+high-concurrency,c1a48c5891f94df1265e57766a688e1658e75422,monitoring,1c6dab06b30fa5b62614596d91c9fcd8578b2766,,"Ship tested per-instance serving, saturation and worker alerts for Prometheus"
+high-concurrency,fd408d8cd602f96d3a3ff8d5705ad7bf506efce3,bench,98cf933606540f2b2d917742f68ba466811eb168,,Reconcile sampler and preparation metrics with greedy client and worker traces
+high-concurrency,6fb12c5dbab636ff30c50fa966a85d3925075da3,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Stage E4M3 K and V separately in H20 short attention and validate both PDL chains
+high-concurrency,db260a95b6f725bdcd24a97fd5be50ed2fd075a8,service,bccdf93eff310db94e91b970018dda2623575096,,Enforce the request byte budget across combined realtime history before tokenization
+high-concurrency,79104b011ab14e04eb6e8ca23d36555028ff1166,bench,98cf933606540f2b2d917742f68ba466811eb168,,"Exercise SSE recovery, cancellations, live Prometheus rules and post-wave memory on H20"
+high-concurrency,9ec990f155912c6f98a6524aec06b8fd67124997,service,bccdf93eff310db94e91b970018dda2623575096,,Bound HTTP sockets and deadline partial headers and blocked writes outside inference admission
+high-concurrency,f8cf4f1695f935a9a2f75e3358f7feec789df359,bench,98cf933606540f2b2d917742f68ba466811eb168,,Probe partial-header saturation and successful request recovery on the live HTTP listener
+high-concurrency,549981f5d0593774d9a23332bc558ac95e368d73,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Split QK and PV for short H20 batches without crossing per-sequence index boundaries
+high-concurrency,88eef67f3b4ff01a3eaaa8bdf747570be739c2fd,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Split selected sparse attention on H20 and preserve all 32 accumulation partitions
+high-concurrency,7f792e9e86b1ed5105b6c30f6ae55ed8b4666b81,service bench,bccdf93eff310db94e91b970018dda2623575096 98cf933606540f2b2d917742f68ba466811eb168,,Bound aggregate HTTP input bytes through detached CPU work and expose pressure
+high-concurrency,18010215c56f1b3c4c64df922468df3f5b78dccb,service,bccdf93eff310db94e91b970018dda2623575096,,Keep the connection permit with the live TCP socket after a realtime upgrade
+high-concurrency,b5852cd5863fe45f1cb40ea1afa53864f70efc28,service,bccdf93eff310db94e91b970018dda2623575096,,"Sample Linux process CPU, RSS, threads and open descriptor headroom off the HTTP path"
+high-concurrency,2f00f1331eb9932fb7efddbab7a15a3c3bdadde5,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,"Alert on transport, upload, preparation, slow reader and process sampling failures"
+high-concurrency,5e315764a6f19b2106df22fe9050112e6530624a,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Provide a per-instance H20 Grafana dashboard and smoke-test every query against Prometheus
+high-concurrency,19eecc34964ec793b2036d9f65b95ad018b10a43,service bench,bccdf93eff310db94e91b970018dda2623575096 98cf933606540f2b2d917742f68ba466811eb168,,Keep health probes and Prometheus available on a separate bounded management listener
+high-concurrency,cc2ac896e2fc00856f856c49c544ecca171cfcd9,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Overlap row FP8 single-token GDN and E4M3 packing without changing four-row verification
+high-concurrency,2047bfb3271670e807b64f665bd97e14e6a0edd5,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Stage 64 tokens per warpgroup for wide H20 Hyper-Connection mixes
+high-concurrency,f0653768685b8f05e4c4cc4144777572cb872e08,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Cap individual request context and generation independently of global KV capacity
+high-concurrency,7c85c96367f071ad5d0141e0298b3b22d4d24aed,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Expose bounded inference settings and refine latency buckets for H20 serving
+high-concurrency,d967b2cfd85eec067887938f743f4cf8670e315a,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Select FP32 row router winners using warp ballots and stable local sorting
+high-concurrency,1eb0946a1c2c61cf71eca0abc32e877165917823,service,bccdf93eff310db94e91b970018dda2623575096,,Reduce image queue delays with bounded H20 visual prompt chunks
+high-concurrency,0707a1719e1204447779d8b9d309bdb8d2d391e0,monitoring,1c6dab06b30fa5b62614596d91c9fcd8578b2766,,Add isolated physical H20 telemetry with optional NVML sidecar and GPU alerts
+high-concurrency,ea809730a1c9bd5649dcf4d9128fb2922b2474b9,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Pair single-row BF16 shared projections and reuse packed Top-8 on H20
+high-concurrency,15b115b1c8d46cc0620c5bed346ae11270a24bdf,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Use 32-row expert tiles and two-stage Down for H20 native row FP8 prompts
+high-concurrency,d3ed52eb692244770431af53e3acfd9902eee047,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,"Bound post-admission inference time and report HTTP, SSE and WebSocket expiry"
+high-concurrency,9872b87d863d6b72e487a732d69eb74cdce00e5a,service,bccdf93eff310db94e91b970018dda2623575096,,Start page-residency tests with cold anonymous mappings under THP
+high-concurrency,32c9894bb27c1a4216f10fadd449f750b012ab57,service,bccdf93eff310db94e91b970018dda2623575096,,Split anonymous and file-backed RSS and sample local cgroup memory and CPU pressure
+high-concurrency,d2499cb2c61514621945dbd6e7da264b9c532f76,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Expose quota pressure in Grafana and audit memory composition through load tests
+high-concurrency,8a017b1c4ec517a63863bb3c97132bc1dad3371d,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Include all H20 kernel regressions in the Hopper CUDA suite
+high-concurrency,d3a0183bb1b5a1ef58a0459006bf85dad9cbded2,bench,98cf933606540f2b2d917742f68ba466811eb168,,Validate matched inputs and compare per-round H20 performance without pooling runs
+high-concurrency,5ac53b98a90bce045d4f024887c7c3c95a33760b,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Hold later H20 admissions for older KV reservations and restore skipped work in order
+high-concurrency,fb0079931fe2cb1c4b842dcb3399d7f7538a2cfd,bench,98cf933606540f2b2d917742f68ba466811eb168,,"Add fixed-rate H20 pressure tests with explicit client drops, server accounting and latency budgets"
+high-concurrency,688030d26cb9e49c8db5fbf54c231ad720ba22e9,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Limit queued RGB allocations across clients and account for image backpressure through release
+high-concurrency,ef804b011827476d515e2d7788fb925ec26141ee,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Expose sampled Linux process page faults and storage traffic for H20 stall diagnosis
+high-concurrency,a2cdcf534125c7aeb26aad3e2eb8cc458f40eb40,bench,98cf933606540f2b2d917742f68ba466811eb168,,Add single-client H20 Nsight graph capture and non-overlapping target stage accounting
+high-concurrency,224c3481d3eb1c3d0c7255080f366033512519ff,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Record host PLE gather latency per target step and expose its share of prefill and decode
+high-concurrency,aecd7be223b7eeb0881996026c2c798538b031f7,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,"Document H20 deployment, rollback and benchmark procedures in Chinese"
+high-concurrency,5c6fe8d1fb02074ed181779bb02c26eaa32ab162,row,ccaebcae521a4d59575181970a1a7fa306f4c624,,Match H20 routed expert tile height to the active verification batch
+high-concurrency,1f98cb4de44de06b3843e82f7d1b3c87b8686f1d,service,bccdf93eff310db94e91b970018dda2623575096,,Expand official FP8 PLE rows with AVX-512 VBMI and keep scalar fallback
+high-concurrency,1573f4b336898574b33f0261bf21147e965d2f64,service,bccdf93eff310db94e91b970018dda2623575096,,Measure joint per-request latency attainment and goodput with opt-in service thresholds
+high-concurrency,104947dd606e161beca4ec10bb16018036ff2ffd,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,"Exercise goodput thresholds, alerting and dashboard queries in the H20 soak"
+high-concurrency,9c68620eb8acb0cf024230212153ee88399cac23,bench,98cf933606540f2b2d917742f68ba466811eb168,,Validate the fixed objective and result labels in native Prometheus audits
+high-concurrency,67c0b665c4a46da13f3595ad854cbbe03cd97218,bench,98cf933606540f2b2d917742f68ba466811eb168,,Check completed H20 soak and arrival results against optional release budgets
+high-concurrency,ac22061548a9c4788d59c277deb0693439b8d498,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Check live H20 replica settings and run the documented rollout profile before traffic
+high-concurrency,622176c9e4ef984adc89a66fa8e3c9f0cf63b32f,service monitoring bench,bccdf93eff310db94e91b970018dda2623575096 1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Read optional cgroup v1 OOM kills without mistaking hard limit hits for kills
+high-concurrency,82b9605e6728784d283ebabbcb92a096977eb136,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,"Cover H20 probe limits, admission, vision and host telemetry in the admin soak"
+high-concurrency,42f97b78cdf7c7b4c5fc8ee7994c9328ca46d9a1,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Define the Python 3.10 H20 check format and align imports and fixtures
+high-concurrency,b940182af76f9783e9e3bd1c98aa9d66a30bf48b,monitoring bench,1c6dab06b30fa5b62614596d91c9fcd8578b2766 98cf933606540f2b2d917742f68ba466811eb168,,Verify SSE accounting and worker recovery on an isolated H20 replica before rollout
+high-concurrency,0352ee3b8ae82c3bd7a0a03dd2ba268c202131fa,service,bccdf93eff310db94e91b970018dda2623575096,98cf933606540f2b2d917742f68ba466811eb168,Apply rustfmt to the shared and Hopper serving crates in a separate formatting pass
+high-concurrency,b15352f287a86564c2b3da5ee96ba9c4463c5334,projections,0cfb68df7588518572f9b89dfa055e80d2854c0f,,h20: reuse BF16 weight tiles across 17–32 target and draft rows
+high-concurrency,e248e6594c63ed038a2d1cceab630bebd88dee1a,projections,0cfb68df7588518572f9b89dfa055e80d2854c0f,,h20: select exact BF16 cuBLASLt tiles for packed Qwen4 prompts
+high-concurrency,c51272c77e50c810e6b91140fd8ca2bf05aec636,projections,0cfb68df7588518572f9b89dfa055e80d2854c0f,,h20: reuse BF16 activations and round scores at selection for 33–256 rows
+high-concurrency,2391f5187a77045e7da3bf379e7b660781c8862e,projections,0cfb68df7588518572f9b89dfa055e80d2854c0f,0cfb68df7588518572f9b89dfa055e80d2854c0f,h20: specialize BF16 projection for 5–8 and 9–16 live rows
+high-concurrency,1a55075a5d87655f1165d61d1bf3856cdb78fd90,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: reuse bounded PLE workers and split small cold gathers
+high-concurrency,42a266ffb12bfa90284065cabacb9e135929639b,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: overlap the BF16 shared expert with block FP8 routing
+high-concurrency,1efa71149e95a623d496e8de8af123e377a80b82,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: reuse QSA KV tiles and tune packed BF16 prompt projections
+high-concurrency,fec4ff9fe1bf3d040c919cc5a7a37a7903cfa2ca,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: bound prompt packs and reuse scrubbed GPU mappings under load
+high-concurrency,c3d1f095ca54a4abc3bebdda7519ff01108562a9,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: advise cold PLE pages for upcoming prompts and draft anchors
+high-concurrency,11d35fe6c63a5a97392f7bf2f9a3f07dc1dab7c0,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: dispatch full prompt packs and cap partial waits
+high-concurrency,0ca9ab08d207b94c4379314ab0f46f428826f5b6,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: pack BF16 expert intermediates and elide unused HC stores
+high-concurrency,e0085ef5a7a9eb16a80b931e7fce723c129f9697,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,bench(h20): allow the final GPU step to settle before auditing counters
+high-concurrency,050613deed2de15003c629f7df57a3cd189c2ea2,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,da3d144479ee714cbb4042ff08a5e851a843a221,"docs(h20): document prefill scheduling, PLE hints and MoE controls"
+high-concurrency,a04115963beef7641d89608e9d2221c2ab7cb52f,report,report,,"docs(h20): publish paired FP8 latency, throughput and correctness checks"
+original-loader,8bcd176255b6fca50d74df025e450a3e96786abc,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,Enable H20-3e and implement 128x128 block-scaled FP8 MoE
+original-loader,c7b13f83578da84e4f90f662970d3726e3b3d52a,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,"Tune warp decode, grouped expert tiles and prefill for H20"
+original-loader,4a92c3282c9b9802cb5593deb78765c3fc4395e2,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,Keep the BF16 shared expert independent of top-8 routing and add Down CTA scheduling
+original-loader,3d7c5503de2f76003c411302d0457b1b927f7a01,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,"Preserve official Qwen4 projections, LM head and FP8 PLE and support indexed HF directories"
+original-loader,32e654c398a042767527d927e621e6e18c56727f,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,"Optimize BF16 decode, hyper-connections, LM head and MoE Gate/Up loads"
+original-loader,4f68d5ef3084b702250fb37c47835aa1bd002256,fp8,22cb82ac38d1bb224a00ce9e285ce23e6446a12d,,Overlap HTTP token delivery and PLE preparation for single-request decode
+original-loader,0c7dff5b912ee4e8314ff9502dceac6c69bf8bfc,loader,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,,Load safetensors directly into GPU weight offsets and map split PLE on demand
+original-loader,3584d75b055c665633a004cf17677c547b7ef698,loader,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,,Document H20 direct loading and require Hopper for the fixed-batch example
+original-loader,bc93926a86e8aeb09abe48300d82f64675559d7b,loader,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,,Experiment with targeted PLE page hints on cold indexed checkpoints
+original-loader,310f923061eaec303663e58c72e9f39b3b0c3339,loader,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,075802c432bcc84b3d48fbf795a8b82ce7e2b5c0,Deduplicate cold PLE page hints across tiles and requests
+prefill-development,87290a30b19e235ffc02631b3e158cb1b5046849,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: reuse scoped workers for large official FP8 PLE gathers
+prefill-development,8250bc82e911615f87455174ed819bfdb1bca9c2,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: overlap BF16 shared experts with block FP8 routing on large batches
+prefill-development,f0eb667a06b0b85048200579e87015c62c9cfa70,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: reuse dequantized KV tiles during packed QSA prefill
+prefill-development,6b5c00d0c705a68b40e5a9bce7f707ce8cb9f038,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: select validated BF16 input projection tiles for larger prompt packs
+prefill-development,7b160c844051127035c50c854a905353c7d6ceca,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: batch complete prompts within a bounded decode window
+prefill-development,18e23d09a6b34f57080880fe4f0cabd410fc2104,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,"docs(h20): describe prompt scheduling, PLE and shared expert controls"
+prefill-development,5d801f706ad30fcf9be1e046b09641dd5c1c961a,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,bench(h20): allow the final GPU step to settle before auditing counters
+prefill-development,fe814fc3663c149cd35700f7251da72ada970c3b,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: defer unmapping scrubbed KV and recurrent state during busy waves
+prefill-development,8c39b46e2d8e4d755808c28be1c47e844fdceb58,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: limit target-only refill to the two-prompt window by default
+prefill-development,19e6d5cfccd0d4f5b0039eb05343f182c491fe38,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: overlap cold PLE hints for the next bounded group with the current forward pass
+prefill-development,1c9e17e70e461ba59d8da25ccd240ee48990ac2a,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: dispatch full prompt windows promptly and bound the wait for partial packs
+prefill-development,2292de79c290ba2cf96f0c931ea3280b4b7ed330,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: reuse packed BF16 inputs for the shared gate and block FP8 router
+prefill-development,a1d24179892dbeb391d9a800a0d3070eb630e375,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: advise known cold PLE anchor pages while the GPU proposes draft tokens
+prefill-development,ebbbc82372c788ee4efd920c19c91831cd2ac9d7,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: pack the existing BF16-rounded routed Down terms before ordered reduction
+prefill-development,a207aed0c334882a612e4b17bd9eb0db28188f17,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: skip the unused FP32 HC output when all MLP readers share BF16
+prefill-development,28d54709fabddd32803b1ae345ed5776af4c4dff,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,h20: distribute cold 24–256 row PLE gathers in four-row jobs
+prefill-development,7f1d5db6fd1344ef8d9ae791e618aa791d58da84,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: launch the shared expert after Top-8 for 40–256 rows
+prefill-development,71645796c48526b0ea48311cb06c7546b59bb1c5,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: write shared projections at their existing BF16 rounding boundaries
+prefill-development,b6c3a553bed1769ce9214072cbe9e1dea91f43d9,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,,h20: keep routed SwiGLU in paired BF16 until block FP8 quantization for large prompts
+prefill-development,882cc594e8b4eb75f1cf30308787a5e7fce1aa09,scheduler,da3d144479ee714cbb4042ff08a5e851a843a221,,"docs(h20): explain dispatch limits, cold page hints and BF16 storage boundaries"
+prefill-development,e2f3adbf031e6e33be06b7e09a46b9f24131c979,experts,e5235034ce855c11a7e4cd1028a53bc07d09a9cb,da3d144479ee714cbb4042ff08a5e851a843a221,h20: verify both HC stores and packed FP8 expert instructions in SM90a builds
+legacy,94d5df5926e12fcd1a2f2d4cdf1781b913a46f0c,archive,65a172f173e823f7a90090d95e82f0a8658057d8,94d5df5926e12fcd1a2f2d4cdf1781b913a46f0c,"Preserve H20 row-scaled FP8 latency, vision scheduling and sampler experiments"

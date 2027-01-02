@@ -1,5 +1,7 @@
 # H20 单卡服务上线手册
 
+[H20 功能索引与版本对照](../../docs/H20.md) · [高并发结果与回退依据](../../scripts/h20/results/official-fp8-high-concurrency/README.md)
+
 适用于 Linux 上的 `perence-h100` 和 78 SM 的 H20-3e。请求处理和调度代码在 [perence-a100](../../crates/perence-a100/src/runtime.rs)，GPU 实现在 [perence-h100](../../crates/perence-h100/README.md)。这里的参数以单副本、单卡、前置网关为例。压测、调度回归和稳定性测试见 [验证手册](../../scripts/h20/README.md)。
 
 ## 1. 固定构建产物和模型

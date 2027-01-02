@@ -1,0 +1,6 @@
+sha256,v,kv,first_text_agree,group,requests,cached,tokens,dispatches,rejoined,max_packed_rows
+b41bac6466442fdefd8ca56c908cf0528d45fbff5e512e1a241d1a3bc9117f18,base,bf16,,cold,32,0,32768,18,32,2048
+b41bac6466442fdefd8ca56c908cf0528d45fbff5e512e1a241d1a3bc9117f18,base,bf16,32,hit,32,32768,0,32,0,0
+b41bac6466442fdefd8ca56c908cf0528d45fbff5e512e1a241d1a3bc9117f18,base,bf16,31,other,32,0,32768,17,32,2048
+b41bac6466442fdefd8ca56c908cf0528d45fbff5e512e1a241d1a3bc9117f18,base,bf16,,ragged,32,0,24832,14,0,2032
+b41bac6466442fdefd8ca56c908cf0528d45fbff5e512e1a241d1a3bc9117f18,base,bf16,,long,32,0,73728,64,32,0

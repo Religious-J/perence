@@ -27,6 +27,8 @@
 
 ---
 
+**[Qwen4 on H20-3e](docs/H20.md)** · [Build and serve](deploy/h20/README.md) · [Paired FP8 results](scripts/h20/results/official-fp8-high-concurrency/README.md) · [Output agreement](scripts/h20/results/official-fp8-high-concurrency/checks/output-agreement.md)
+
 ## Why Perence
 
 Perence runs language models on NVIDIA graphics cards and Google TPUs (Tensor Processing Units, Google’s chips for machine learning). Each engine targets a specific model and chip. For example, the Trillium engine keeps recent conversation history on the chip and moves older history to the host computer so a single chip can handle longer documents.
