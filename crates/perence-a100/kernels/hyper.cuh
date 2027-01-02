@@ -333,6 +333,8 @@ inline void apply_experts(cudaStream_t s,float *res,const BF *w,float *aux,BF *p
     else if(m<=48) norm<true,true,2><<<dim3(2,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
 #ifndef PERENCE_HOPPER
     else if(r.packed.ids) norm<true,true,4,true><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
+#else
+    else if(r.packed_down) norm<true,true,4,true><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
 #endif
     else norm<true,true,4><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
 }
@@ -847,7 +849,8 @@ template<bool BfAdd=false,class D>
 inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const BF *up,const BF *inject,
                             float *aux,float *,float *buf,float *inj,float *out,int m,
                             const std::conditional_t<BfAdd,BF,float> *previous,
-                            q4::experts::Reduction reduced={},[[maybe_unused]] bool wide=false) {
+                            q4::experts::Reduction reduced={},[[maybe_unused]] bool wide=false,
+                            [[maybe_unused]] bool packed_only=false) {
     int parts=hc80::contiguous(down,inject,up)?hc80::compression_parts(m):0;
     auto normalized=d.bf_input+(parts?m*256:0);
     if(reduced.terms) hc80::apply_experts(d.stream,res,norm,aux,normalized,inj,reduced,m);
@@ -874,7 +877,8 @@ inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const 
     else if(m<=1024) hc80::prompt_up<256,true>(d.stream,res,d.bf_input,up,out,m,norm,aux);
 #ifdef PERENCE_HOPPER
     else if(wide && m<=8192) {
-        auto status=hopper::prompt_links(d.stream,res,d.bf_input,up,out,m,norm,aux);
+        auto status=packed_only?hopper::prompt_links<true>(d.stream,res,d.bf_input,up,nullptr,m,norm,aux)
+                               :hopper::prompt_links(d.stream,res,d.bf_input,up,out,m,norm,aux);
         if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
 #endif

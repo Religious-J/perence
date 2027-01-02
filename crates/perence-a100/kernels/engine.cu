@@ -8,6 +8,7 @@
 #include "delta.cuh"
 #ifdef PERENCE_HOPPER
 #include "../../perence-h100/kernels/shared_bf16.cuh"
+#include "../../perence-h100/kernels/h20_shared_batch.cuh"
 #include "../../perence-h100/kernels/bf_decode.cuh"
 #include "../../perence-h100/kernels/verify_out.cuh"
 #include "../../perence-h100/kernels/short_verify.cuh"
@@ -184,6 +185,7 @@ struct Prefill {
 struct Engine:Device {
 #ifdef PERENCE_HOPPER
     hopper::SharedSchedule shared_schedule;
+    hopper::SharedBatch shared_batch;
     bool verify_projection{};
     bool verify_output{};
     hopper::H20Verify h20;
@@ -337,6 +339,8 @@ struct Engine:Device {
         verify_output=!out_flag || std::strcmp(out_flag,"0")!=0;
         const char *schedule=std::getenv("PERENCE_MOE_SCHEDULE");
         shared_schedule.configure(schedule ? schedule : (head.bf16 ? "down" : "serial"));
+        shared_batch.init(*this,h20.split && shared_schedule.mode==hopper::Schedule::Down,
+                          std::getenv("PERENCE_H20_SHARED_BATCH"));
 #endif
         scratch.init(temp_bytes(chunk));
         arrange(1);
@@ -418,18 +422,16 @@ struct Engine:Device {
                 qkv_store<<<dim3(18,m),128,0,stream>>>(rows,pages,raw,l.qn,l.kn,aux,cache);
                 auto *index_raw=raw_keys+first*raw_width;
                 auto *index_blocks=keys+first*32;
-                if constexpr(std::is_pointer_v<decltype(cache)>) {
-                    if(tail) {
-                        int n=batch*len;
-                        if(n) launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,
-                                           n,len,stride,scores,top,width);
-                        // A packed tail has several spans. Preserve len=0 in
-                        // the indexer to keep the previous-page filter local.
-                        launch_index(stream,rows+n,pages,ix+n*width,l.iqn,l.ikn,index_raw,index_blocks,
-                                     tail,span==tail?tail:0,stride,scores,top+n*512,width);
-                        return hopper::packed_qsa(stream,rows,pages,raw,aux,cache,top,bf_input,n,tail,
-                                                   span,bytes,gated,scores);
-                    }
+                if(tail) {
+                    int n=batch*len;
+                    if(n) launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,
+                                       n,len,stride,scores,top,width);
+                    // Keep len=0 for the indexer. Only attention can reuse KV
+                    // across four queries in the same uniform prompt span.
+                    launch_index(stream,rows+n,pages,ix+n*width,l.iqn,l.ikn,index_raw,index_blocks,
+                                 tail,span==tail?tail:0,stride,scores,top+n*512,width);
+                    return hopper::packed_qsa(stream,rows,pages,raw,aux,cache,top,bf_input,n,tail,
+                                               span,bytes,gated,scores);
                 }
                 launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,m,m,stride,scores,top,width);
                 sparse80::grouped<true,4><<<m*2,128,bytes,stream>>>(rows,pages,raw,aux,cache,top,bf_input,nullptr);
@@ -452,11 +454,18 @@ struct Engine:Device {
         packed_residual(l,m);
     }
 
+    bool parallel_experts(const Layer &l,int m) const {
+        return l.gu.block128 && l.shared_gu.bf16 && l.shared_down.bf16 && shared_batch.use(m);
+    }
+
     void packed_residual(const Layer &l,int m) {
         auto *out=reinterpret_cast<BF*>(y);
         check(prompt_gemm.run(handle,stream,workspace,bf_input,l.out.bf16,out,m,2048,4096));
         const auto &h=l.mlp;
-        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},h20.enabled || h20.row);
+        // On this path the router, shared expert and input quantizer
+        // all read the BF16 copy. The FP32 copy would have no consumer.
+        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},
+                              h20.enabled || h20.row,parallel_experts(l,m));
     }
 
     // Above the small-kernel cutoff the mix and side projection already
@@ -666,6 +675,8 @@ struct Engine:Device {
                     dispatch.extra={nullptr,nullptr,l.shared_down.bf16,activation};
                 } else hopper::schedule_decode(shared_schedule,stream,dispatch,x,l.router,
                     l.shared_gu.bf16,l.shared_down.bf16,low,bf_input,out,m);
+            } else if(parallel_experts(l,m)) {
+                shared_batch.launch(*this,dispatch,ws,l,x,low,buf,out,routing,ab,ids);
             } else {
                 // mix supplied packed BF16 input at offset m*256. Consume it
                 // before reusing the same allocation for the SwiGLU output.
@@ -683,10 +694,11 @@ struct Engine:Device {
             a100_project(*this,x,l.router,low,m,256);
         }
         dispatch.h20_row=native_row && hopper::experts::warp_rows(m);
-        if(!dispatch.prepared) dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
+        if(!dispatch.input_ready && !dispatch.prepared)
+            dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
                                                 ws,l.gu.block128,dispatch.h20_row);
         if(l.gu.block128) dispatch.block_input=x;
-        if(!dispatch.prepared)
+        if(!dispatch.input_ready && !dispatch.prepared)
 #else
         a100_project(*this,x,l.router,low,m,256);
 #endif
@@ -703,7 +715,7 @@ struct Engine:Device {
         const bool prompt=h20.pack_prompt(batch,len,tail,pack.count,verify) && workspace;
         const bool wide=verify_output && h20.wide_projection(batch,len,tail,pack.count,verify);
         const int packed_width=workspace && (!n || verify) ? h20.prompt_span(n,tail,pack.count,pack.width) : 0;
-        const bool dense=prompt || (packed_width && !arena.scales());
+        const bool dense=prompt || packed_width;
         const int bytes=dense && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
                                                   : sparse80::short_bytes<BF*,BF>()) : 0;
         if(exchange.use(m,tail,outputs,mode,batch)) {

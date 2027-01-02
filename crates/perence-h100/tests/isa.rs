@@ -32,15 +32,33 @@ Function : _ZN6hopper12batch_linearILb1ELi16E
 /*0493*/ HGMMA.64x16x16.F32.BF16 R0 ;
 Function : _ZN6hopper11batch_eightILb1E
 /*0494*/ HMMA.16816.F32.BF16 R0 ;
-Function : _ZN6hopper7experts6expand
+Function : _ZN6hopper7experts7groupedILb0ELi96ELb0ELb0ELb0ELb0ELb0EEEv
 /*013b*/ QGMMA.64x96x32.F32.E4M3.E4M3 R0, gdesc[UR4], gdesc[UR6], R0 ;
 /*013c*/ UTMALDG.2D [UR8], [UR12] ;
 /*0140*/ LDGSTS.E.BYPASS.128 [R5], desc[UR6][R20.64] ;
-Function : _ZN6hopper10mix_promptE
+Function : _ZN6hopper10mix_promptILb0EEEv
 /*0141*/ HGMMA.64x64x16.F32.BF16 R0 ;
 /*0142*/ LDGSTS.E.BYPASS.128 [R5], desc[UR6][R20.64] ;
 /*0143*/ STG.E.EF.128 desc[UR6][R26.64], R4 ;
 /*0144*/ STG.E.64 desc[UR6][R22.64], R8 ;
+Function : _ZN6hopper10mix_promptILb1EEEv
+/*0145*/ HGMMA.64x64x16.F32.BF16 R0 ;
+/*0146*/ LDGSTS.E.BYPASS.128 [R5], desc[UR6][R20.64] ;
+/*0147*/ STG.E.64 desc[UR6][R22.64], R8 ;
+Function : _ZN6hopper7experts7groupedILb1ELi32ELb1ELb0ELb0ELb0ELb1EEEv
+/*a101*/ QGMMA.64x32x32.F32.E4M3.E4M3 R0 ;
+/*a102*/ SHFL.BFLY R8 ;
+/*a103*/ LDGSTS.E.BYPASS.128 [R5], desc[UR6][R20.64] ;
+Function : _ZN6hopper7experts7groupedILb0ELi32ELb1ELb0ELb0ELb0ELb1EEEv
+/*a104*/ QGMMA.64x32x32.F32.E4M3.E4M3 R0 ;
+/*a105*/ SHFL.BFLY R8 ;
+/*a106*/ UTMALDG.2D [UR8], [UR12] ;
+Function : _ZN6hopper7experts14quant_mid_bf16E
+/*a107*/ LDG.E.64 R0 ;
+/*a108*/ F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R8, R9, R8, RZ ;
+Function : _ZN6hopper12route_packedE
+/*a109*/ SHFL.BFLY R8 ;
+/*a110*/ F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R8, R9, R8, RZ ;
 Function : _ZN4hc808mix_rowsILi256ELb0EEE
 /*0148*/ STG.E.EF.128 desc[UR6][R26.64], R4 ;
 /*0150*/ STG.E.64 desc[UR6][R22.64], R8 ;
@@ -675,7 +693,41 @@ fn requires_both_tensor_loads_in_each_four_part_product() {
 #[test]
 fn wide_h20_mixer_needs_async_loads_and_both_outputs_in_one_gmma_kernel() {
     sm90::verify(CODE, REPORT).unwrap();
-    for marker in ["0141", "0142", "0143", "0144", "hopper10mix_promptE"] {
+    for marker in [
+        "0141",
+        "0142",
+        "0143",
+        "0144",
+        "hopper10mix_promptILb0E",
+        "0145",
+        "0146",
+        "0147",
+        "hopper10mix_promptILb1E",
+    ] {
+        let missing = CODE
+            .lines()
+            .filter(|line| !line.contains(marker))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sm90::verify(&missing, REPORT).is_err(), "{marker}");
+    }
+}
+
+#[test]
+fn packed_only_prompt_mixer_omits_float_output() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for op in ["STG.E.128", "STG.E.EF.128"] {
+        let extra = CODE.replace("/*0147*/", &format!("{op} R2 ;\n/*0147*/"));
+        assert!(sm90::verify(&extra, REPORT).is_err());
+    }
+}
+
+#[test]
+fn packed_experts_keep_bf16_transfers_and_block_fp8_math() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for marker in [
+        "a101", "a102", "a103", "a104", "a105", "a106", "a107", "a108", "a109", "a110",
+    ] {
         let missing = CODE
             .lines()
             .filter(|line| !line.contains(marker))

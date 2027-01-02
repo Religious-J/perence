@@ -47,9 +47,13 @@ int main(int argc,char**) {
         check_cuda(cudaMemcpyAsync(got.p,ref.p,ref.n*sizeof(float),cudaMemcpyDeviceToDevice,s));
         auto dispatch=[&](int id) {
             if(!id)return hc80::prompt_up<256,false>(s,x.p,a.p,up.p,ref.p,m,norm.p,stats.p);
+            if(id==2) {
+                check_cuda(hopper::prompt_links<true>(s,x.p,b.p,up.p,nullptr,m,norm.p,stats.p));
+                return;
+            }
             check_cuda(hopper::prompt_links(s,x.p,b.p,up.p,got.p,m,norm.p,stats.p));
         };
-        constexpr int Variants=2;
+        constexpr int Variants=3;
         cudaGraphExec_t graph[Variants];
         for(int v=0;v<Variants;v++) {
             if(v) {
@@ -64,12 +68,12 @@ int main(int argc,char**) {
             check_cuda(cudaStreamEndCapture(s,&g));
             check_cuda(cudaGraphInstantiate(&graph[v],g,0));check_cuda(cudaGraphDestroy(g));
             if(v) {
-                same("float",ref.p,got.p,m*2048+Guard,m,v);
+                if(v==1)same("float",ref.p,got.p,m*2048+Guard,m,v);
                 same("packed",a.p,b.p,m*2304+Guard,m,v);
             }
             check_cuda(cudaGraphLaunch(graph[v],s));check_cuda(cudaStreamSynchronize(s));
             if(v) {
-                same("graph float",ref.p,got.p,m*2048+Guard,m,v);
+                if(v==1)same("graph float",ref.p,got.p,m*2048+Guard,m,v);
                 same("graph packed",a.p,b.p,m*2304+Guard,m,v);
             }
         }

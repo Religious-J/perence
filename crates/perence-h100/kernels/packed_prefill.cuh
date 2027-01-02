@@ -23,8 +23,9 @@ inline void packed_gdn(cudaStream_t s,const Row *rows,int groups,int width,const
 
 // Keep the verifier and prefill on their original reduction trees. Only
 // small verifier batches need FP32 QKV for the four-way split kernel.
+template<class Cache>
 inline void packed_qsa(cudaStream_t s,const Row *rows,const int *pages,const BF *raw,
-                       const float *query,BF *cache,const int *top,BF *dest,int n,int tail,
+                       const float *query,Cache cache,const int *top,BF *dest,int n,int tail,
                        int width,int bytes,float *expanded,float *scratch) {
     if(n>96)
         sparse80::grouped<true,4><<<2*n,128,bytes,s>>>(rows,pages,raw,query,cache,top,dest,nullptr);

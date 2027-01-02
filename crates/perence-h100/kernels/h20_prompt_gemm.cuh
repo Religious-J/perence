@@ -20,6 +20,16 @@ class H20PromptGemm {
         constexpr uint16_t wide=CUBLASLT_CLUSTER_SHAPE_2x1x1;
         // M = prompt rows + verifier rows. Values are cuBLASLt tile
         // dimensions in column-major order (features x token rows).
+        if(m>=3072) {
+            // Three or four full prompt spans with up to 256 verifier
+            // rows. Only QKV benefits here. Keep the default output GEMM.
+            if(n==12288) {
+                if(m<4096)return {CUBLASLT_MATMUL_TILE_152x64,one,2};
+                return {CUBLASLT_MATMUL_TILE_128x64,wide,2};
+            }
+            if(m<4096)return {CUBLASLT_MATMUL_TILE_128x80,wide,1};
+            return {CUBLASLT_MATMUL_TILE_144x64,one,0};
+        }
         if(n==12288) {
             if(m==1024)return {CUBLASLT_MATMUL_TILE_64x256,one,1};
             if(m<=1056)return {CUBLASLT_MATMUL_TILE_64x176,wide,3};
@@ -107,7 +117,9 @@ public:
     }
     bool plan(int m,int n,int k) {
 #if CUBLAS_VERSION >= 130101
-        if(!lt || !((m>=1024 && m<=1088) || (m>=2048 && m<=2304)))return false;
+        const bool burst=(n==12288 || n==9216) &&
+                         ((m>=3072 && m<=3328) || (m>=4096 && m<=4352));
+        if(!lt || !((m>=1024 && m<=1088) || (m>=2048 && m<=2304) || burst))return false;
         if(!((k==2048 && (n==12288 || n==9216)) || (k==4096 && n==2048)))return false;
         auto &p=plans[index(n)];
         if(p.rows!=m) {

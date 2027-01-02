@@ -112,16 +112,45 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         ("hc802upILb0ELb0ELb1E", "ACQBULK", &[][..]),
         ("hc802upILb1ELb0ELb1E", "ACQBULK", &[][..]),
         (
-            "hopper10mix_promptE",
+            "hopper10mix_promptILb0E",
             "HGMMA.64x64x16.F32.BF16",
             ["LDGSTS", "STG.E.EF.128", "STG.E.64"].as_slice(),
+        ),
+        (
+            "hopper10mix_promptILb1E",
+            "HGMMA.64x64x16.F32.BF16",
+            ["LDGSTS", "STG.E.64"].as_slice(),
+        ),
+        (
+            "hopper7experts7groupedILb1ELi32ELb1ELb0ELb0ELb0ELb1E",
+            "QGMMA.64x32x32.F32.E4M3.E4M3",
+            ["LDGSTS", "SHFL.BFLY"].as_slice(),
+        ),
+        (
+            "hopper7experts7groupedILb0ELi32ELb1ELb0ELb0ELb0ELb1E",
+            "QGMMA.64x32x32.F32.E4M3.E4M3",
+            ["UTMALDG.2D", "SHFL.BFLY"].as_slice(),
+        ),
+        (
+            "hopper7experts14quant_mid_bf16E",
+            "F2FP.SATFINITE.E4M3.F32",
+            ["LDG.E.64"].as_slice(),
+        ),
+        (
+            "hopper12route_packedE",
+            "F2FP.SATFINITE.E4M3.F32",
+            ["SHFL.BFLY"].as_slice(),
         ),
         (
             "hc808mix_rowsILi256ELb0E",
             "STG.E.EF.128",
             ["STG.E.64"].as_slice(),
         ),
-        ("hopper7experts", "QGMMA.64x", panel),
+        (
+            "hopper7experts7groupedILb0ELi96E",
+            "QGMMA.64x96x32.F32.E4M3.E4M3",
+            panel,
+        ),
         (
             "hopper15quarter_productILi32E",
             "QGMMA.64x128x32.F32.E4M3.E4M3",
@@ -167,6 +196,15 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
         }) {
             return Err(format!("missing {loads:?} and {product} in {symbol}"));
         }
+    }
+    // The packed-only mixer must not write the unused FP32 residual.
+    if code.split("Function :").skip(1).any(|f| {
+        f.lines()
+            .next()
+            .is_some_and(|s| s.contains("hopper10mix_promptILb1E"))
+            && (f.contains("STG.E.EF.128") || f.contains("STG.E.128"))
+    }) {
+        return Err("unexpected FP32 write from BF16-only mix_prompt".into());
     }
     for symbol in [
         "hc804downILb0E",
