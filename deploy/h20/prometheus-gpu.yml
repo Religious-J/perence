@@ -1,0 +1,13 @@
+# Optional NVML sidecar only. Merge the rule file and this job into
+# prometheus.yml if the exporter and Prometheus run on the same host.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+rule_files:
+  - gpu.rules.yml
+scrape_configs:
+  - job_name: perence-h20-gpu
+    sample_limit: 32
+    static_configs:
+      - targets: ["127.0.0.1:9401"]

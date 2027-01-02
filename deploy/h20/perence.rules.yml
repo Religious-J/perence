@@ -1,0 +1,157 @@
+# Copy with your scrape job named perence-h20. Keep cluster and instance
+# labels distinct. Tune the deadlines to the deployment's traffic contract.
+groups:
+  - name: perence-h20
+    interval: 15s
+    rules:
+      # Only model calls. A cancelled stream, a malformed request or a cache
+      # management failure must not dilute or inflate this denominator.
+      - record: instance:perence_serving:rate5m
+        expr: |
+          sum without(operation, outcome) (
+            rate(perence_requests_total{job="perence-h20",operation=~"chat|realtime",outcome=~"success|error|unavailable|inference_timeout|queue_timeout|overloaded"}[5m])
+          )
+      - record: instance:perence_emitted_tokens:rate5m
+        expr: rate(perence_emitted_tokens_total{job="perence-h20"}[5m])
+      - record: instance:perence_ttft_seconds:p95_5m
+        expr: histogram_quantile(0.95, rate(perence_time_to_first_token_seconds_bucket{job="perence-h20"}[5m]))
+      - record: instance:perence_tpot_seconds:p95_5m
+        expr: histogram_quantile(0.95, rate(perence_time_per_output_token_seconds_bucket{job="perence-h20"}[5m]))
+      - record: instance:perence_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, rate(perence_request_duration_seconds_bucket{job="perence-h20"}[5m]))
+      - record: instance:perence_queue_seconds:p95_5m
+        expr: histogram_quantile(0.95, rate(perence_queue_duration_seconds_bucket{job="perence-h20"}[5m]))
+      - alert: PerenceJobMissing
+        expr: absent(up{job="perence-h20"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "No perence-h20 targets in service discovery"
+      - alert: PerenceScrapeDown
+        expr: up{job="perence-h20"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "No successful scrape from {{ $labels.instance }} for two minutes"
+      - alert: PerenceMetricsMissing
+        expr: up{job="perence-h20"} == 1 unless perence_worker_live{job="perence-h20"}
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Scrape of {{ $labels.instance }} lacks Perence worker metrics"
+      - alert: PerenceWorkerUnavailable
+        expr: perence_worker_live{job="perence-h20"} == 0 and perence_draining{job="perence-h20"} == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "Worker {{ $labels.instance }} is unavailable outside drain"
+      - alert: PerenceDecodeStalled
+        expr: |
+          perence_decoding_requests{job="perence-h20"} > 0
+          and increase(perence_emitted_tokens_total{job="perence-h20"}[1m]) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Active decoders without token progress on {{ $labels.instance }}"
+      - alert: PerenceServerErrors
+        expr: |
+          sum without(operation, outcome) (
+            rate(perence_requests_total{job="perence-h20",operation=~"chat|realtime",outcome=~"error|unavailable|inference_timeout"}[5m])
+          ) / instance:perence_serving:rate5m{job="perence-h20"} > 0.02
+          and instance:perence_serving:rate5m{job="perence-h20"} * 300 >= 20
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Serving errors exceed 2% on {{ $labels.instance }}"
+      - alert: PerenceAdmissionPressure
+        expr: |
+          sum without(operation, outcome) (
+            rate(perence_requests_total{job="perence-h20",operation=~"chat|realtime",outcome=~"overloaded|queue_timeout"}[5m])
+          ) / instance:perence_serving:rate5m{job="perence-h20"} > 0.02
+          and instance:perence_serving:rate5m{job="perence-h20"} * 300 >= 20
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Overloads or queue timeouts exceed 2% on {{ $labels.instance }}"
+      - alert: PerenceKvPressure
+        expr: |
+          perence_kv_headroom_tokens{job="perence-h20"} / perence_kv_capacity_tokens{job="perence-h20"} < 0.05
+          and perence_blocked_kv_requests{job="perence-h20"} > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Waiting work blocked by low KV headroom on {{ $labels.instance }}"
+      - alert: PerenceBacklog
+        expr: |
+          perence_oldest_waiting_seconds{job="perence-h20"} > 20
+          or perence_oldest_prefill_seconds{job="perence-h20"} > 20
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Oldest waiting or prefilling request exceeds 20s on {{ $labels.instance }}"
+      - alert: PerenceHttpPressure
+        expr: |
+          increase(perence_http_rejections_total{job="perence-h20"}[5m]) >= 5
+          or increase(perence_websocket_rejections_total{job="perence-h20"}[5m]) >= 5
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Transport connections refused on {{ $labels.instance }}"
+      - alert: PerenceInputPressure
+        expr: |
+          increase(perence_http_body_rejections_total{job="perence-h20"}[5m]) >= 5
+          or increase(perence_image_buffer_rejections_total{job="perence-h20"}[5m]) >= 5
+          or (perence_waiting_preparation_requests{job="perence-h20"} > 0
+              and perence_preparing_requests{job="perence-h20"} >= perence_max_preparing{job="perence-h20"})
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Input buffers full or preparation backlog on {{ $labels.instance }}"
+      - alert: PerenceSlowConsumers
+        expr: |
+          increase(perence_stalled_responses_total{job="perence-h20"}[5m]) >= 3
+          or increase(perence_http_write_timeouts_total{job="perence-h20"}[5m]) >= 3
+          or increase(perence_websocket_write_timeouts_total{job="perence-h20"}[5m]) >= 3
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Blocked response consumers on {{ $labels.instance }}"
+      - alert: PerenceDescriptorPressure
+        expr: |
+          perence_process_open_fds{job="perence-h20"}
+          / perence_process_max_fds{job="perence-h20"} > 0.85
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Open descriptors exceed 85% of the soft limit on {{ $labels.instance }}"
+      - alert: PerenceProcessSamplerStale
+        expr: |
+          perence_process_sample_age_seconds{job="perence-h20"} > 30
+          or increase(perence_process_sample_errors_total{job="perence-h20"}[5m]) >= 3
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Process samples stale or unavailable on {{ $labels.instance }}"
+      # Mapped PLE pages and reclaimable file cache can fill memory.current.
+      # Page only on sustained anonymous pressure or an observed cgroup OOM kill.
+      - alert: PerenceCgroupAnonymousPressure
+        expr: |
+          perence_cgroup_memory_anonymous_bytes{job="perence-h20"}
+          / perence_cgroup_memory_limit_bytes{job="perence-h20"} > 0.85
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Anonymous memory exceeds 85% of the cgroup limit on {{ $labels.instance }}"
+      - alert: PerenceCgroupOomKilled
+        expr: increase(perence_cgroup_oom_kills_total{job="perence-h20"}[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "OOM kill in the serving cgroup on {{ $labels.instance }}"
+      - alert: PerenceCpuThrottling
+        expr: |
+          rate(perence_cgroup_cpu_throttled_periods_total{job="perence-h20"}[5m])
+          / rate(perence_cgroup_cpu_periods_total{job="perence-h20"}[5m]) > 0.25
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "CPU throttled in over 25% of bandwidth periods on {{ $labels.instance }}"

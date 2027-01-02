@@ -1,0 +1,33 @@
+# Enable only when using the optional NVML sidecar.
+groups:
+  - name: perence-h20-gpu
+    interval: 15s
+    rules:
+      - alert: PerenceGpuExporterUnavailable
+        expr: up{job="perence-h20-gpu"} == 0 or absent(up{job="perence-h20-gpu"})
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Perence GPU telemetry target is unreachable or missing"
+      - alert: PerenceGpuSampleFailed
+        expr: |
+          (up{job="perence-h20-gpu"} == 1)
+          unless (perence_gpu_sample_ok{job="perence-h20-gpu"} == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "No fresh GPU sample on {{ $labels.instance }}"
+      - alert: PerenceGpuUncorrectedEcc
+        expr: perence_gpu_uncorrected_ecc_errors_total{job="perence-h20-gpu"} > 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "Investigate uncorrected GPU ECC errors on {{ $labels.instance }}"
+      - alert: PerenceGpuFramebufferPressure
+        expr: |
+          perence_gpu_memory_used_bytes{job="perence-h20-gpu"}
+          / perence_gpu_memory_total_bytes{job="perence-h20-gpu"} > 0.96
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "GPU framebuffer use above 96% on {{ $labels.instance }}"
