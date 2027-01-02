@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
+use qwen4_core::VOCAB_SIZE;
 use qwen4_server::json_grammar::{
     GrammarVocab, JsonGrammarState, PendingGrammarMasks, submit_verify_grammar_masks_async,
 };
+use qwen4_server::qwen4_sampler::SamplingParams;
 use std::ops::Range;
 use std::sync::Arc;
 use zeroize::Zeroize;
@@ -11,6 +13,23 @@ use zeroize::Zeroize;
 pub struct Filter {
     pub scale: f32,
     pub offset: i32,
+    pub repetition: f32,
+    pub history: i32,
+}
+
+/// A binary history can implement pure repetition penalties. Counts, biases
+/// and unbounded sampling retain the full CPU distribution.
+pub fn ranked_repetition(p: &SamplingParams) -> Option<f32> {
+    let rep = p.repetition_penalty;
+    ((2..=32).contains(&p.top_k)
+        && p.temperature > 1e-6
+        && p.temperature.is_finite()
+        && (1.0 / 1024.0..=1024.0).contains(&rep)
+        && (rep - 1.).abs() > 1e-6
+        && p.presence_penalty == 0.
+        && p.frequency_penalty == 0.
+        && p.logit_bias.is_empty())
+    .then_some(rep)
 }
 
 #[derive(Default)]
@@ -30,8 +49,43 @@ impl Rules {
     }
 
     pub fn unmasked(&mut self, scale: f32, count: usize) {
-        self.filters
-            .resize(self.filters.len() + count, Filter { scale, offset: -1 });
+        self.filters.resize(
+            self.filters.len() + count,
+            Filter {
+                scale,
+                offset: -1,
+                repetition: 1.,
+                history: -1,
+            },
+        );
+    }
+
+    /// Each row sees just the already emitted tokens and its *earlier*
+    /// proposals. Never include a prompt, another slot or future proposals.
+    pub fn repetition(&mut self, penalty: f32, history: &[i32], drafts: &[i32]) {
+        const WIDTH: usize = VOCAB_SIZE / 32;
+        fn mark(mask: &mut [u32], token: i32) {
+            let id = token as usize;
+            if id < VOCAB_SIZE {
+                mask[id / 32] |= 1u32 << (id % 32);
+            }
+        }
+        let n = drafts.len() + 1;
+        let first = self.filters.len() - n;
+        let start = self.words.len();
+        self.words.resize(start + n * WIDTH, 0);
+        for &id in history {
+            mark(&mut self.words[start..start + WIDTH], id);
+        }
+        for (i, f) in self.filters[first..].iter_mut().enumerate() {
+            let at = start + i * WIDTH;
+            if i > 0 {
+                self.words.copy_within(at - WIDTH..at, at);
+                mark(&mut self.words[at..at + WIDTH], drafts[i - 1]);
+            }
+            f.repetition = penalty;
+            f.history = at as i32;
+        }
     }
 
     pub fn schedule(

@@ -15,7 +15,7 @@ use crate::{
     cache::PAGE,
     device::{Device, Output, Prompt},
     http::{Action, Event, Job},
-    policy::{Prefixes, active_budget, intermediate, next_piece},
+    policy::{PrefillSchedule, Prefixes, active_budget, intermediate},
 };
 
 #[derive(Clone, Copy)]
@@ -55,6 +55,7 @@ pub struct Worker {
     idle: BinaryHeap<Reverse<usize>>,
     cache: Prefixes,
     clock: usize,
+    schedule: PrefillSchedule,
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
@@ -84,12 +85,44 @@ impl Worker {
             active: Vec::new(),
             waiting: VecDeque::new(),
             clock: 0,
+            schedule: PrefillSchedule::Legacy,
             cfg,
         }
     }
 
+    pub(crate) fn configure_schedule(&mut self, automatic: bool) -> PrefillSchedule {
+        // Device initialization has already validated the full GPU name.
+        self.schedule = PrefillSchedule::select(
+            automatic,
+            self.cfg.format == crate::weights::Format::Fp8,
+            crate::device::device_sms(),
+            self.cfg.active_chunk,
+        );
+        self.schedule
+    }
+
     fn observe_state(&self) {
-        let decoding = self.active.iter().filter(|s| s.decoding()).count();
+        let now = Instant::now();
+        let mut oldest = now;
+        let mut images = 0;
+        for job in &self.waiting {
+            oldest = oldest.min(job.response.submitted);
+            images += usize::from(!job.images.is_empty());
+        }
+        let mut first = now;
+        let mut decoding = 0;
+        for s in &self.active {
+            if s.decoding() {
+                decoding += 1;
+            } else {
+                first = first.min(s.job.response.submitted);
+            }
+        }
+        self.metrics.engine.backlog(
+            images,
+            now.duration_since(oldest),
+            now.duration_since(first),
+        );
         self.metrics.engine.state(
             self.waiting.len(),
             self.active.len() - decoding,
@@ -168,6 +201,7 @@ impl Worker {
     fn admit(&mut self) -> Result<()> {
         let mut available = self.idle.len();
         let mut queued = self.waiting.len();
+        let (mut blocked_kv, mut blocked_vision) = (0, 0);
         while available > 0 && queued > 0 {
             queued -= 1;
             let job = self.waiting.pop_front().unwrap();
@@ -175,6 +209,7 @@ impl Worker {
                 continue;
             }
             if !job.images.is_empty() && self.active.iter().any(|s| !s.job.images.is_empty()) {
+                blocked_vision += 1;
                 self.waiting.push_back(job);
                 continue;
             }
@@ -199,6 +234,7 @@ impl Worker {
                 }
             };
             let Some(found) = found else {
+                blocked_kv += 1;
                 self.waiting.push_back(job);
                 continue;
             };
@@ -251,6 +287,7 @@ impl Worker {
             self.active.push(s);
             available -= 1;
         }
+        self.metrics.engine.blocked(blocked_kv, blocked_vision);
         Ok(())
     }
 
@@ -294,11 +331,14 @@ impl Worker {
             .enumerate()
             .filter(|(_, s)| !s.decoding() && !s.done && !s.cancelled())
             .collect();
+        let schedule = pending.iter().fold(self.schedule, |schedule, (_, s)| {
+            schedule.with_prompt(s.prompt, s.job.visual.is_some() || !s.job.images.is_empty())
+        });
         let hopper = active
             && self.cfg.format == crate::weights::Format::Fp8
             && self.cfg.active_chunk.is_none();
         let budget = if hopper {
-            crate::policy::hopper_window(space, self.dev.chunk - space)
+            schedule.window(space, self.dev.chunk - space)
         } else if active {
             let shortest = pending
                 .iter()
@@ -310,12 +350,7 @@ impl Worker {
             space
         };
         pending.sort_by_key(|(_, s)| {
-            s.due
-                .saturating_add(if s.prompt - self.dev.position(s.slot) > budget {
-                    2
-                } else {
-                    0
-                })
+            schedule.priority(s.due, self.dev.position(s.slot), s.prompt, budget)
         });
         for (index, s) in pending {
             let start = self.dev.position(s.slot);
@@ -325,7 +360,7 @@ impl Worker {
             } else {
                 room
             };
-            let Some(end) = next_piece(
+            let Some(end) = schedule.piece(
                 start,
                 s.prompt,
                 limit,
@@ -367,6 +402,16 @@ impl Worker {
         work
     }
 
+    fn observe_dispatch(&self, work: &Work, at: Instant) {
+        for p in &work.pieces {
+            let s = &self.active[p.index];
+            self.metrics.engine.dispatch(
+                p.start == s.cached,
+                at.saturating_duration_since(s.runnable_at),
+            );
+        }
+    }
+
     fn append_prompts(
         &mut self,
         work: &Work,
@@ -390,6 +435,21 @@ impl Worker {
     }
 
     fn finish_prompts(&mut self, work: &Work, out: Output, first: usize) -> Result<(usize, bool)> {
+        // The entire dispatch uses the most expressive requested readout.
+        // Count physical output rows, including unchecked proposals.
+        let rows = first
+            + if work.prompt.emit {
+                work.prompt.count
+            } else {
+                0
+            };
+        let engine = &self.metrics.engine;
+        match out {
+            Output::None => {}
+            Output::Greedy => engine.greedy(rows),
+            Output::Ranked => engine.ranked(rows),
+            Output::Logits => engine.logits(rows),
+        }
         let mut emitted = 0;
         let mut snapshot = false;
         let saves = crate::policy::snapshot_mask(
@@ -428,6 +488,7 @@ impl Worker {
         let s = &self.active[first.index];
         let at = Instant::now();
         let out = work.output.unwrap();
+        self.observe_dispatch(&work, at);
         if first.start == 0 {
             for frames in crate::resize::batches(
                 &s.job.images,
@@ -436,7 +497,11 @@ impl Worker {
                 if s.cancelled() {
                     return Ok(());
                 }
+                let encode_at = Instant::now();
                 self.dev.encode_images(frames)?;
+                self.metrics
+                    .engine
+                    .encoded(frames.len(), encode_at.elapsed());
             }
         }
         let mut rows = Vec::with_capacity(work.prompt.rows);
@@ -492,6 +557,9 @@ impl Worker {
         let snap = save && self.snapshot(i, end)?;
         let s = &mut self.active[i];
         s.due = self.clock + 1;
+        if end < s.prompt {
+            s.runnable_at = Instant::now();
+        }
         if end == s.prompt && !s.job.images.is_empty() {
             self.dev.clear_images()?;
             s.job.clear_images();
@@ -511,6 +579,39 @@ impl Worker {
             }
         }
         Ok(snap)
+    }
+
+    fn defer_prefill(&self, decoding: usize, at: Instant) -> bool {
+        if self.schedule == PrefillSchedule::Legacy || decoding == self.active.len() {
+            return false;
+        }
+        let mut due = self.clock;
+        let mut oldest = at;
+        let mut pending = 0;
+        for s in self
+            .active
+            .iter()
+            .filter(|s| !s.decoding() && !s.done && !s.cancelled())
+        {
+            if s.job.action != Action::Generate
+                || !self.schedule.can_wait(
+                    self.dev.position(s.slot),
+                    s.prompt,
+                    s.job.visual.is_some() || !s.job.images.is_empty(),
+                )
+            {
+                return false;
+            }
+            pending += 1;
+            due = due.min(s.due);
+            oldest = oldest.min(s.runnable_at);
+        }
+        self.schedule.defer(
+            decoding,
+            pending,
+            self.clock - due,
+            at.duration_since(oldest),
+        )
     }
 
     fn decode(&mut self) -> Result<bool> {
@@ -581,12 +682,17 @@ impl Worker {
         let mut propose_us = 0;
         let mut mask_us = 0;
         let deferred_rows;
-        let work = if steps > 0 {
+        let deferred = steps > 0 && self.defer_prefill(batch, at);
+        let work = if deferred {
+            self.metrics.engine.deferred();
+            Work::default()
+        } else if steps > 0 {
             self.prompts(self.dev.chunk - batch * (steps + 1), true, true)
         } else {
             Work::default()
         };
         let prompt = work.prompt;
+        self.observe_dispatch(&work, at);
         if let Some(o) = work.output {
             out = out.max(o);
         }
@@ -663,6 +769,7 @@ impl Worker {
             s.lookahead.observe(steps, s.accepted - prior);
         }
         let commit_at = Instant::now();
+        self.metrics.engine.sampled(commit_at - sample_at);
         if steps > 0 {
             self.dev.commit(&take)?;
         }
@@ -688,7 +795,9 @@ impl Worker {
                 })
             );
         }
-        Ok(prompt.count > 0)
+        // A deliberate decode-only step must not trigger a second prefill
+        // in run(). Non-speculative and ineligible requests keep that path.
+        Ok(deferred || prompt.count > 0)
     }
 
     pub(crate) fn restore(&mut self, v: &mut crate::resume::Vault) -> Result<usize> {

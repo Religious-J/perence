@@ -341,7 +341,7 @@ struct Engine:Device {
         arrange(1);
         hidden=alloc<float>(slots*2048);
         filters=alloc<Filter>(limit);
-        masks=alloc<unsigned>(limit*(vocab/32));
+        masks=alloc<unsigned>(2*limit*(vocab/32));
         ranked=alloc<Ranked>(limit);
         partial=alloc<float>(std::max((vocab+1023)/1024,limit*128));
         choice=alloc<int>(std::max((vocab+1023)/1024,limit*128));
@@ -973,7 +973,13 @@ extern "C" int q4_native_scrub(Engine *e,const int *pages,int count) {
 
 extern "C" int q4_native_rank(Engine *e,const Filter *filters,int count,const unsigned *masks,int words,Ranked *out){
     return guard([&]{
-        if(count>e->limit || words>count*(vocab/32)) throw std::runtime_error("invalid filter size");
+        constexpr int width=vocab/32;
+        if(count<1 || count>e->limit || words<0 || words>2*count*width)
+            throw std::runtime_error("invalid filter size");
+        for(int r=0;r<count;r++)
+            for(int offset : {filters[r].offset,filters[r].history})
+                if(offset!=-1 && (offset<0 || offset>words-width))
+                    throw std::runtime_error("invalid sampling bitmap");
         check(cudaMemcpyAsync(e->filters,filters,count*sizeof(Filter),cudaMemcpyHostToDevice,e->stream));
         if(words) check(cudaMemcpyAsync(e->masks,masks,words*4,cudaMemcpyHostToDevice,e->stream));
         rank_target(e->stream,e->logits,e->filters,e->masks,e->parts,e->ranked,count);

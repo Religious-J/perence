@@ -201,8 +201,13 @@ unsafe extern "C" {
     fn cudaGetLastError() -> i32;
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn device_sms() -> i32 {
+    0
+}
+
 #[cfg(target_os = "linux")]
-fn device_sms() -> i32 {
+pub(crate) fn device_sms() -> i32 {
     unsafe extern "C" {
         fn cudaDeviceGetAttribute(value: *mut i32, attr: i32, device: i32) -> i32;
     }

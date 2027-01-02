@@ -4,7 +4,11 @@
 struct Filter {
     float scale;
     int offset;
+    // Separate vocabulary bitmaps. Offsets are in 32-bit words, not bytes.
+    float repetition=1.f;
+    int history=-1;
 };
+static_assert(sizeof(Filter)==16);
 
 struct Ranked {
     int ids[32];
@@ -27,6 +31,10 @@ __global__ void rank(const float *scores,const Filter *filters,const unsigned *m
         if(id<draft80::vocabulary){
             float x=scores[r*draft80::vocabulary+id];
             bool allow=f.offset<0 || (masks[f.offset+id/32]&(1u<<(id%32)));
+            // Apply the reference penalty once per distinct generated ID.
+            // Keep division and temperature scaling as separate FP32 steps.
+            if(f.history>=0 && (masks[f.history+id/32]&(1u<<(id%32))))
+                x=x>0.f ? __fdiv_rn(x,f.repetition) : __fmul_rn(x,f.repetition);
             float value=allow && isfinite(x)?__fmul_rn(x,f.scale):-CUDART_INF_F;
             unsigned bits=__float_as_uint(value);
             bits^=(bits>>31)?0xffffffffu:0x80000000u;

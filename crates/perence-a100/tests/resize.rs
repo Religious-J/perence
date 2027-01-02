@@ -58,6 +58,24 @@ fn inputs_use_device_resize_only_within_scratch_limits() {
 }
 
 #[test]
+fn limit_decoded_pixels_before_loading_the_raster() {
+    use perence_a100::resize::prepare_with_budget;
+    for format in [ImageFormat::Png, ImageFormat::WebP, ImageFormat::Jpeg] {
+        let bytes = picture(77, 133, format);
+        let mut limit = 2 * 77 * 133 - 1;
+        let first = prepare_with_budget(&bytes, &mut limit).unwrap();
+        assert_eq!(first.rgb.as_raw(), prepare(&bytes).unwrap().rgb.as_raw());
+        assert_eq!(limit, 77 * 133 - 1);
+        let error = prepare_with_budget(&bytes, &mut limit)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("pixel"));
+        assert_eq!(limit, 77 * 133 - 1);
+    }
+}
+
+#[test]
 fn crop_cannot_exceed_the_device_patch_budget() {
     assert!(prepare(&[]).is_err());
     assert!(prepare(b"not an image").is_err());

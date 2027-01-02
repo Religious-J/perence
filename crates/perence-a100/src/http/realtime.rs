@@ -18,9 +18,26 @@ use super::{
     output::{Message, next_id},
     request::{Server, retention},
 };
-use crate::metrics::{Operation, Outcome};
+use crate::metrics::{Operation, Outcome, Sockets};
 
-type Writer = SplitSink<WebSocket, Frame>;
+struct Writer {
+    sink: SplitSink<WebSocket, Frame>,
+    timeout: Duration,
+    sockets: Arc<Sockets>,
+}
+
+impl Writer {
+    async fn frame(&mut self, message: Frame) -> Result<(), String> {
+        match tokio::time::timeout(self.timeout, self.sink.send(message)).await {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => {
+                self.sockets.blocked();
+                Err("realtime write timed out".into())
+            }
+        }
+    }
+}
+
 type Draft = BoxFuture<'static, Option<usize>>;
 
 pub(super) async fn upgrade(
@@ -31,16 +48,20 @@ pub(super) async fn upgrade(
     if !server.ready() {
         return super::unavailable();
     }
-    ws.max_message_size(64 << 20)
+    let Some(lease) = server.metrics.sockets.acquire(server.limits.max_websockets) else {
+        return super::admission::Rejection::Overloaded.response();
+    };
+    let limit = server.limits.ws_session_bytes;
+    ws.max_message_size(limit)
+        .max_frame_size(limit)
         .on_upgrade(move |socket| async move {
+            let _lease = lease;
             let _ = run(socket, server, headers).await;
         })
 }
 
 async fn send(sink: &mut Writer, data: Value) -> Result<(), String> {
-    sink.send(Frame::Text(data.to_string().into()))
-        .await
-        .map_err(|e| e.to_string())
+    sink.frame(Frame::Text(data.to_string().into())).await
 }
 
 fn merge(dst: &mut Value, change: &Value) {
@@ -59,9 +80,26 @@ struct Session {
     headers: HeaderMap,
     config: Value,
     history: Vec<Value>,
+    history_bytes: usize,
+    config_bytes: usize,
     input: String,
     draft: Option<Draft>,
     warmed: usize,
+}
+
+// Account for the payload and JSON values, including arrays of small items.
+// This is a session budget, not an estimate of allocator or TLS overhead.
+fn retained(value: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(retained).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, item)| std::mem::size_of::<String>() + key.len() + retained(item))
+                .sum(),
+            _ => 0,
+        }
 }
 
 fn clear_value(v: &mut Value) {
@@ -90,10 +128,22 @@ impl Session {
             headers,
             config: json!({}),
             history: vec![],
+            history_bytes: 0,
+            config_bytes: std::mem::size_of::<Value>(),
             input: String::new(),
             draft: None,
             warmed: 0,
         }
+    }
+
+    fn record(&mut self, item: Value) {
+        self.history_bytes += retained(&item);
+        self.history.push(item);
+    }
+
+    fn fits(&self, limit: usize) -> bool {
+        self.history.len() <= 4096
+            && self.history_bytes + self.config_bytes + self.input.len() <= limit
     }
 
     fn body(&self, change: &Value, partial: Option<&str>) -> Value {
@@ -186,7 +236,7 @@ impl Session {
                 if text.is_empty() {
                     return Err("cannot commit empty text".into());
                 }
-                self.history.push(json!({"role":"user","content":text}));
+                self.record(json!({"role":"user","content":text}));
                 self.reset_draft();
                 return Ok(json!({"type":format!("{name}.committed"),"revision":revision}));
             }
@@ -268,7 +318,12 @@ async fn respond(
 }
 
 async fn run(socket: WebSocket, s: Arc<Server>, headers: HeaderMap) -> Result<(), String> {
-    let (mut tx, mut rx) = socket.split();
+    let (sink, mut rx) = socket.split();
+    let mut tx = Writer {
+        sink,
+        timeout: s.limits.ws_idle.min(Duration::from_secs(10)),
+        sockets: s.metrics.sockets.clone(),
+    };
     let mut session = Session::new(headers);
     send(
         &mut tx,
@@ -279,7 +334,14 @@ async fn run(socket: WebSocket, s: Arc<Server>, headers: HeaderMap) -> Result<()
         let message = tokio::select! {
             biased;
             _=s.metrics.draining()=>break,
-            inbound=rx.next()=>inbound,
+            inbound=tokio::time::timeout(s.limits.ws_idle, rx.next())=>match inbound {
+                Ok(frame) => frame,
+                Err(_) => {
+                    s.metrics.sockets.expired();
+                    tx.frame(Frame::Close(None)).await?;
+                    break
+                }
+            },
             warmed=async{session.draft.as_mut().expect("pending").await},if session.draft.is_some()=>{
                 session.draft=None;
                 if let Some(count)=warmed{ session.warmed+=count; }
@@ -311,9 +373,11 @@ async fn run(socket: WebSocket, s: Arc<Server>, headers: HeaderMap) -> Result<()
                 {
                     session.history.iter_mut().for_each(clear_value);
                     session.history.clear();
+                    session.history_bytes = 0;
                     session.reset_draft();
                 }
                 merge(&mut session.config, config);
+                session.config_bytes = retained(&session.config);
                 Ok(json!({"type":"session.updated"}))
             }
             kind if kind.starts_with("input_buffer.") || kind.starts_with("input_text_buffer.") => {
@@ -327,7 +391,7 @@ async fn run(socket: WebSocket, s: Arc<Server>, headers: HeaderMap) -> Result<()
                 if item.get("role").is_none() {
                     Err("expected a message role".into())
                 } else {
-                    session.history.push(item);
+                    session.record(item);
                     Ok(json!({"type":"conversation.item.created"}))
                 }
             }
@@ -366,13 +430,27 @@ async fn run(socket: WebSocket, s: Arc<Server>, headers: HeaderMap) -> Result<()
                     ),
                     Some(Err(e)) => Err(e),
                     Some(Ok(message)) => {
-                        session.history.push(message);
-                        continue;
+                        session.record(message);
+                        if session.fits(s.limits.ws_session_bytes) {
+                            continue;
+                        }
+                        Err("session limit exceeded".into())
                     }
                 }
             }
             _ => Err("unsupported event".into()),
         };
+        if !session.fits(s.limits.ws_session_bytes) {
+            s.metrics.sockets.overflow();
+            send(
+                &mut tx,
+                json!({"type":"error","error":{"code":"session_limit",
+                "message":"realtime session capacity exhausted"}}),
+            )
+            .await?;
+            tx.frame(Frame::Close(None)).await?;
+            break;
+        }
         let frame = reply.unwrap_or_else(|msg| json!({"type":"error","error":{"message":msg}}));
         send(&mut tx, frame).await?;
     }

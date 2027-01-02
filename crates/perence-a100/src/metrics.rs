@@ -13,7 +13,9 @@ use std::{
 
 mod engine;
 mod progress;
+mod sockets;
 pub(crate) use progress::Progress;
+pub(crate) use sockets::Sockets;
 
 const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
 const OUTCOMES: [&str; 7] = [
@@ -126,8 +128,16 @@ fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
 #[derive(Default)]
 pub(crate) struct Metrics {
     pub(crate) engine: engine::Engine,
+    pub(crate) sockets: Arc<Sockets>,
     pub(crate) progress: Progress,
     stalled: AtomicU64,
+    emitted: AtomicU64,
+    preparing: AtomicU64,
+    preparation_wait: Histogram,
+    waiting_preparation: AtomicU64,
+    prepared_images: AtomicU64,
+    image_tokens: AtomicU64,
+    preparation: Histogram,
     outcomes: [[AtomicU64; OUTCOMES.len()]; OPERATIONS.len()],
     in_flight: AtomicU64,
     prompt: AtomicU64,
@@ -142,27 +152,61 @@ pub(crate) struct Metrics {
     interval: Histogram,
 }
 
+fn reserve(counter: &AtomicU64, limit: usize) -> bool {
+    let mut seen = counter.load(Relaxed);
+    while seen < limit as u64 {
+        match counter.compare_exchange_weak(
+            seen,
+            seen + 1,
+            std::sync::atomic::Ordering::SeqCst,
+            Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => seen = current,
+        }
+    }
+    false
+}
+
 impl Metrics {
+    pub(crate) fn wait_for_preparation(&self) -> PreparationWait<'_> {
+        self.waiting_preparation.fetch_add(1, Relaxed);
+        PreparationWait(self, Instant::now())
+    }
+
+    pub(crate) fn render_input_limits(t: &mut String, tasks: usize, bytes: usize, pixels: u64) {
+        gauge(
+            t,
+            "max_preparing",
+            "Maximum synchronous CPU preparation tasks.",
+            tasks as u64,
+        );
+        gauge(
+            t,
+            "max_request_bytes",
+            "Maximum HTTP request body bytes.",
+            bytes as u64,
+        );
+        gauge(
+            t,
+            "max_source_pixels",
+            "Cumulative source pixel limit per prepared request.",
+            pixels,
+        );
+    }
+
+    pub(crate) fn emitted(&self) {
+        self.emitted.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn stalled(&self) {
         self.stalled.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn begin(self: &Arc<Self>, op: Operation, limit: usize) -> Result<Request, ()> {
-        let mut seen = self.in_flight.load(Relaxed);
-        loop {
-            if seen >= limit as u64 {
-                self.outcomes[op as usize][Outcome::Overloaded as usize].fetch_add(1, Relaxed);
-                return Err(());
-            }
-            match self.in_flight.compare_exchange_weak(
-                seen,
-                seen + 1,
-                std::sync::atomic::Ordering::SeqCst,
-                Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(current) => seen = current,
-            }
+        if !reserve(&self.in_flight, limit) {
+            self.outcomes[op as usize][Outcome::Overloaded as usize].fetch_add(1, Relaxed);
+            return Err(());
         }
         Ok(Request {
             lease: Arc::new(Lease(self.clone())),
@@ -273,6 +317,12 @@ impl Metrics {
         );
         counter(
             t,
+            "emitted_tokens_total",
+            "Non-EOS tokens sent to response queues, including ongoing or later cancelled requests.",
+            &self.emitted,
+        );
+        counter(
+            t,
             "generation_tokens_total",
             "Output tokens in successful generations.",
             &self.generated,
@@ -294,6 +344,36 @@ impl Metrics {
             "accepted_tokens_total",
             "Accepted speculative tokens in successful generations.",
             &self.accepted,
+        );
+        gauge(
+            t,
+            "waiting_preparation_requests",
+            "Jobs waiting for CPU preparation capacity.",
+            self.waiting_preparation.load(Relaxed),
+        );
+        self.preparation_wait.render(
+            t,
+            "preparation_wait_seconds",
+            "Wait for a CPU preparation permit, including cancelled and timed out waits.",
+        );
+        gauge(
+            t,
+            "preparing_requests",
+            "Submitted CPU prompt preparation tasks, including blocked and detached tasks.",
+            self.preparing.load(Relaxed),
+        );
+        self.preparation.render(t,"prompt_preparation_seconds","Blocking task submission to prompt preparation exit, including executor wait and invalid inputs.");
+        counter(
+            t,
+            "prepared_images_total",
+            "Images in successfully prepared prompts before checking the prefix cache.",
+            &self.prepared_images,
+        );
+        counter(
+            t,
+            "prepared_image_tokens_total",
+            "Image tokens in successfully prepared prompts, including potential cache hits.",
+            &self.image_tokens,
         );
         self.engine.render(t);
         counter(
@@ -329,6 +409,60 @@ impl Metrics {
 /// The blocking tokenizer may still own input after its HTTP peer goes away.
 /// Hold capacity until both the request and its detached preparation are gone.
 pub(crate) struct Lease(Arc<Metrics>);
+
+pub(crate) struct PreparationWait<'a>(&'a Metrics, Instant);
+
+impl Drop for PreparationWait<'_> {
+    fn drop(&mut self) {
+        self.0
+            .preparation_wait
+            .observe(self.1.elapsed().as_micros() as u64);
+        self.0.waiting_preparation.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Moves into spawn_blocking. Dropping the async requester cannot stop work
+/// already running on a blocking thread or prematurely release the lease.
+pub(crate) struct Preparation {
+    lease: Arc<Lease>,
+    start: Instant,
+}
+
+impl Lease {
+    pub(crate) fn preparing(self: Arc<Self>) -> Preparation {
+        self.0.preparing.fetch_add(1, Relaxed);
+        Preparation {
+            lease: self,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Preparation {
+    pub(crate) fn images(&self, frames: &[crate::resize::Frame]) {
+        if !frames.is_empty() {
+            let tokens = frames
+                .iter()
+                .map(|frame| {
+                    let (t, h, w) = frame.grid_thw;
+                    t * h * w / 4
+                })
+                .sum::<usize>();
+            let m = &self.lease.0;
+            m.prepared_images.fetch_add(frames.len() as u64, Relaxed);
+            m.image_tokens.fetch_add(tokens as u64, Relaxed);
+        }
+    }
+}
+
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        let m = &self.lease.0;
+        m.preparation
+            .observe(self.start.elapsed().as_micros() as u64);
+        m.preparing.fetch_sub(1, Relaxed);
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -412,14 +546,42 @@ mod tests {
         let elapsed = Duration::from_millis(27);
         m.engine.capacity(16384, 8000, 2000, 1200);
         m.engine.state(7, 2, 3, 11008, 4096);
+        m.engine.blocked(3, 2);
         m.engine.admitted(Duration::from_millis(300));
+        m.engine.dispatch(true, Duration::from_millis(413));
+        m.engine.dispatch(false, Duration::from_millis(2750));
+        m.engine.dispatch(false, Duration::from_millis(150));
         m.engine.step(0, 1024, elapsed);
         m.engine.step(8, 992, elapsed);
         m.engine.step(7, 0, elapsed);
         m.engine.evicted();
+        m.engine.deferred();
+        m.engine
+            .backlog(2, Duration::from_millis(57), Duration::from_millis(1200));
+        m.engine.encoded(3, elapsed);
+        m.engine.greedy(17);
+        m.engine.greedy(3);
+        m.engine.ranked(13);
+        m.engine.logits(9);
+        m.engine.sampled(Duration::from_micros(95));
+        m.engine.sampled(Duration::from_micros(4905));
         let text = m.render(true, 16, 64, 1, 80, Duration::from_secs(120));
         for item in [
             "waiting_requests 7",
+            "blocked_kv_requests 3",
+            "blocked_vision_requests 2",
+            "kv_headroom_tokens 6912",
+            "waiting_vision_requests 2",
+            "oldest_waiting_seconds 0.057",
+            "oldest_prefill_seconds 1.2",
+            "encoded_images_total 3",
+            "greedy_rows_total 20",
+            "ranked_rows_total 13",
+            "full_logit_rows_total 9",
+            "decode_sampling_seconds_count 2",
+            "decode_sampling_seconds_sum 0.005",
+            "vision_encode_seconds_count 1",
+            "vision_encode_seconds_sum 0.027",
             "running_requests 5",
             "prefilling_requests 2",
             "decoding_requests 3",
@@ -431,12 +593,17 @@ mod tests {
             "index_reserved_bytes 1200",
             "queue_duration_seconds_sum 0.3",
             "queue_duration_seconds_count 1",
+            "prefill_wait_seconds_count 1",
+            "prefill_wait_seconds_sum 0.413",
+            "prefill_resume_wait_seconds_count 2",
+            "prefill_resume_wait_seconds_sum 2.9",
             "prefill_step_seconds_sum 0.027",
             "mixed_step_seconds_count 1",
             "decode_step_seconds_count 1",
             "prefill_tokens_total 2016",
             "decode_sequences_total 15",
             "prefix_evictions_total 1",
+            "prefill_deferrals_total 1",
         ] {
             assert!(
                 text.lines()
@@ -445,9 +612,18 @@ mod tests {
             );
         }
         m.engine.state(0, 0, 0, 16384, 0);
+        m.engine.backlog(0, Duration::ZERO, Duration::ZERO);
         let text = m.render(true, 16, 64, 0, 80, Duration::from_secs(120));
         assert!(text.contains("perence_running_requests 0\n"));
+        assert!(text.contains("perence_oldest_waiting_seconds 0\n"));
+        assert!(text.contains("perence_waiting_vision_requests 0\n"));
+        assert!(text.contains("perence_oldest_prefill_seconds 0\n"));
         assert!(text.contains("perence_kv_free_tokens 16384\n"));
+        assert!(text.contains("perence_blocked_kv_requests 0\n"));
+        assert!(text.contains("perence_blocked_vision_requests 0\n"));
+        m.engine.state(0, 0, 0, 1, 2);
+        let text = m.render(true, 16, 64, 0, 80, Duration::from_secs(120));
+        assert!(text.contains("perence_kv_headroom_tokens 0\n"));
     }
 
     #[test]

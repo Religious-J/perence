@@ -15,17 +15,24 @@ template<class T> T *managed(size_t n) {
 int main(int argc,char **) {
     constexpr int size=draft80::vocabulary,words=size/32,batch=18;
     auto *scores=managed<float>(size*batch);
-    auto *masks=managed<unsigned>(words*batch);
+    auto *masks=managed<unsigned>(words*batch*2);
     auto *rules=managed<Filter>(batch);
     auto *partial=managed<draft80::Key>(batch*draft80::partitions*32);
     auto *output=managed<Ranked>(batch);
     std::mt19937 rng(3164);
     for(int i=0;i<batch;i++){
         rules[i]={i%3==0?1.f:1.f/.7f,i%3==1?-1:i*words};
+        static_assert(sizeof(Filter)==16);
+        if(i%4!=2){
+            rules[i].history=(batch+i)*words;
+            rules[i].repetition=i%2 ? 1.04f : .87f;
+            for(int j=0;j<words;j++)masks[rules[i].history+j]=rng();
+        }
         for(int j=0;j<size;j++) scores[i*size+j]=float(int(rng()%20000)-9000)*.001f;
         for(int j=0;j<words;j++) masks[i*words+j]=i==0?0u:rng();
         for(int j=0;j<64;j++) scores[i*size+(i+1)*1024+j]=10;
         if(!i){masks[5]=0x2000u;masks[17]=0x10u;}
+        if(i==3) for(int j=0;j<size;j++)scores[i*size+j]=-float(403+int(rng()%4096))*.03f;
     }
     rank_target(nullptr,scores,rules,masks,partial,output,batch);
     if(cudaDeviceSynchronize()!=cudaSuccess)return 1;
@@ -33,7 +40,11 @@ int main(int argc,char **) {
         auto score=[&](int j){
             int at=rules[i].offset;
             if(at>=0 && !(masks[at+j/32]&(1u<<(j%32))))return -INFINITY;
-            return scores[i*size+j]*rules[i].scale;
+            float v=scores[i*size+j];
+            auto h=rules[i].history;
+            if(h>=0 && (masks[h+j/32]&(1u<<(j%32))))
+                v=v>0.f?v/rules[i].repetition:v*rules[i].repetition;
+            return v*rules[i].scale;
         };
         std::vector<int> order(size);
         std::iota(order.begin(),order.end(),0);
@@ -65,5 +76,5 @@ int main(int argc,char **) {
         cudaEventDestroy(a);
         cudaEventDestroy(b);
     }
-    puts("PASS exact top 32 IDs and scaled logits, ties, tiny and random masks, mixed greedy and stochastic");
+    puts("PASS exact top 32 IDs and scaled logits, ties, repetition penalties above/below one, tiny and random masks, mixed greedy and stochastic");
 }

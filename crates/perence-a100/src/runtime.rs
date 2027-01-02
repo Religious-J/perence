@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-source-pixels N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -43,10 +43,17 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 8000u16;
     let mut max_in_flight = None;
+    let mut max_preparing = None;
+    let mut request_bytes = 64 << 20;
+    let mut source_pixels = crate::resize::DEFAULT_SOURCE_PIXELS;
+    let mut max_websockets = None;
+    let mut ws_idle_ms = 300_000;
+    let mut ws_session_bytes = 64 << 20;
     let mut queue_timeout_ms = 30_000;
     let mut worker_timeout_ms = 120_000;
     let mut drain_timeout_ms = 30_000;
     let mut chunk = 8192;
+    let mut automatic_schedule = true;
     let mut shortlist = QWEN4_WIDE_SHORTLIST_MAX_TOKENS;
     let mut graphs = true;
     let official = directory || format.official(&input)?;
@@ -76,12 +83,19 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--port" => port = value()?.parse()?,
             "--slots" => cfg.slots = value()?.parse()?,
             "--max-in-flight" => max_in_flight = Some(value()?.parse()?),
+            "--max-preparing" => max_preparing = Some(value()?.parse()?),
+            "--max-request-bytes" => request_bytes = value()?.parse()?,
+            "--max-source-pixels" => source_pixels = value()?.parse()?,
+            "--max-websockets" => max_websockets = Some(value()?.parse()?),
+            "--ws-idle-timeout-ms" => ws_idle_ms = value()?.parse()?,
+            "--ws-session-bytes" => ws_session_bytes = value()?.parse()?,
             "--queue-timeout-ms" => queue_timeout_ms = value()?.parse()?,
             "--worker-timeout-ms" => worker_timeout_ms = value()?.parse()?,
             "--drain-timeout-ms" => drain_timeout_ms = value()?.parse()?,
             "--prefixes" => cfg.prefixes = value()?.parse()?,
             "--capacity" => cfg.capacity = value()?.parse()?,
             "--chunk" => chunk = value()?.parse()?,
+            "--legacy-scheduler" => automatic_schedule = false,
             "--active-chunk" => cfg.active_chunk = Some(value()?.parse()?),
             "--draft" => cfg.steps = Some(value()?.parse()?),
             "--shortlist" => shortlist = value()?.parse()?,
@@ -108,7 +122,10 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             && (shortlist == 0 || (32..=248320).contains(&shortlist)),
         "invalid slot, context, chunk or draft settings"
     );
-    let limits = Limits::new(max_in_flight.unwrap_or(cfg.slots * 5), queue_timeout_ms)?
+    let max_in_flight = max_in_flight.unwrap_or(cfg.slots * 5);
+    let limits = Limits::new(max_in_flight, queue_timeout_ms)?
+        .with_input_limits(max_preparing.unwrap_or(max_in_flight.min(16)), request_bytes, source_pixels)?
+        .with_websockets(max_websockets.unwrap_or(max_in_flight), ws_idle_ms, ws_session_bytes)?
         .with_worker_timeout(worker_timeout_ms)?;
     ensure!(
         (1..=86_400_000).contains(&drain_timeout_ms),
@@ -181,6 +198,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let index_reserved = dev.index_reserved;
     let list_len = list.len();
     let mut worker = Worker::new(dev, tok.clone(), vocab, list, cfg);
+    let schedule = worker.configure_schedule(automatic_schedule);
     if let Some(v) = &mut vault {
         let t = Instant::now();
         let count = worker.restore(v)?;
@@ -190,7 +208,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         );
     }
     eprintln!(
-        "ready_s={:.6} device_bytes={} kv_reserved_bytes={} index_reserved_bytes={} bind={} slots={} capacity={} chunk={} active_chunk={} draft={} shortlist={} graphs={} local_cpus={local_cpus} format={format:?} kv={cache:?}",
+        "ready_s={:.6} device_bytes={} kv_reserved_bytes={} index_reserved_bytes={} bind={} slots={} capacity={} chunk={} active_chunk={} draft={} shortlist={} graphs={} local_cpus={local_cpus} format={format:?} kv={cache:?} scheduler={schedule:?}",
         start.elapsed().as_secs_f64(),
         bytes,
         kv_reserved,

@@ -128,6 +128,10 @@ async fn service_scoped_metrics_include_generation_and_exclude_sensitive_fields(
     histogram(&text, "time_to_first_token", 2);
     histogram(&text, "time_per_output_token", 2);
     histogram(&text, "inter_token", 4);
+    histogram(&text, "prompt_preparation", 2);
+    assert_eq!(value(&text, "perence_preparing_requests"), 0.);
+    assert_eq!(value(&text, "perence_prepared_images_total"), 0.);
+    assert_eq!(value(&text, "perence_encoded_images_total"), 0.);
     histogram(&text, "request_duration", 2);
     for private in [
         "unique-person",
@@ -246,11 +250,16 @@ async fn slow_consumer_terminates_once_and_is_observable() {
     for _ in 0..1024 {
         job.response.send(Event::Token(45)).unwrap();
     }
+    let pending = scrape(&app).await;
+    assert_eq!(value(&pending, "perence_emitted_tokens_total"), 1024.);
+    assert_eq!(value(&pending, "perence_generation_tokens_total"), 0.);
     assert!(job.response.send(Event::Token(45)).is_err());
     assert!(job.response.send(Event::Token(45)).is_err());
     assert!(body(response).await.contains("response reader fell behind"));
     let text = scrape(&app).await;
     assert_eq!(value(&text, "perence_stalled_responses_total"), 1.);
+    assert_eq!(value(&text, "perence_emitted_tokens_total"), 1024.);
+    assert_eq!(value(&text, "perence_generation_tokens_total"), 0.);
     assert_eq!(count(&text, "chat", "error"), 1.);
 }
 
@@ -353,7 +362,7 @@ async fn queue_deadline_abandons_unadmitted_jobs_but_does_not_cut_generation_sho
 
 #[tokio::test]
 async fn stalled_upload_and_full_worker_channel_share_the_admission_deadline() {
-    let (app, mut rx) = limited(4, 180, 1);
+    let (app, mut rx) = limited(4, 500, 1);
     let pending = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
     let request = Request::post("/v1/chat/completions")
         .body(Body::from_stream(pending))
@@ -364,14 +373,19 @@ async fn stalled_upload_and_full_worker_channel_share_the_admission_deadline() {
         .unwrap();
     assert_eq!(missed.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(rx.capacity(), 1);
-    let first = tokio::spawn(app.clone().oneshot(chat(json!({}), &[])));
-    timeout(Duration::from_millis(120), async {
-        while rx.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
+    // A timed-out job is still in the channel until the worker reaps it.
+    // This makes the full-channel condition deterministic without a race
+    // between the blocking tokenizer and the polling task.
+    let first = timeout(
+        Duration::from_secs(2),
+        app.clone().oneshot(chat(json!({}), &[])),
+    )
     .await
+    .unwrap()
     .unwrap();
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rx.len(), 1);
+    assert_eq!(rx.capacity(), 0);
     let second = timeout(
         Duration::from_secs(1),
         app.clone().oneshot(chat(json!({}), &[])),
@@ -380,10 +394,6 @@ async fn stalled_upload_and_full_worker_channel_share_the_admission_deadline() {
     .unwrap()
     .unwrap();
     assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        first.await.unwrap().unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
     let job = rx.recv().await.unwrap();
     assert!(job.response.is_closed());
     assert!(rx.is_empty());
@@ -437,6 +447,9 @@ fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
         assert!(futures_util::poll!(&mut pending).is_pending());
         drop(pending);
         assert_eq!(rx.capacity(), 1);
+        let text = scrape(&app).await;
+        assert_eq!(value(&text, "perence_preparing_requests"), 1.);
+        histogram(&text, "prompt_preparation", 0);
         let rejected = app.clone().oneshot(chat(json!({}), &[])).await.unwrap();
         assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
         release.send(()).unwrap();
@@ -445,6 +458,314 @@ fn cancelled_tokenization_remains_bounded_after_the_handler_exits() {
         let text = scrape(&app).await;
         assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
         assert_eq!(count(&text, "chat", "cancelled"), 1.);
+        assert_eq!(value(&text, "perence_preparing_requests"), 0.);
+        histogram(&text, "prompt_preparation", 1);
         assert!(rx.is_empty());
     });
+}
+
+#[tokio::test]
+async fn vision_inputs_and_encoding_are_distinct_even_for_multi_image_requests() {
+    use base64::Engine;
+    let (app, mut rx) = server();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(128, 128)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+    let image =
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}});
+    let req = chat(
+        json!({"messages":[{"role":"user","content":[image,image,{"type":"text","text":"Describe."}]}]}),
+        &[],
+    );
+    let (job, resp) = submit(&app, &mut rx, req).await;
+    let text = scrape(&app).await;
+    assert_eq!(job.images.len(), 2);
+    assert_eq!(value(&text, "perence_prepared_images_total"), 2.);
+    assert_eq!(value(&text, "perence_prepared_image_tokens_total"), 128.);
+    assert_eq!(value(&text, "perence_encoded_images_total"), 0.);
+    assert!(!text.contains(&data));
+    histogram(&text, "prompt_preparation", 1);
+    histogram(&text, "vision_encode", 0);
+    resp.abort();
+}
+
+fn input_app(cap: usize, bytes: usize, pixels: u64) -> (Router, mpsc::Receiver<Job>) {
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, rx) = mpsc::channel(8);
+    let app = Limits::new(8, 3000)
+        .unwrap()
+        .with_input_limits(cap, bytes, pixels)
+        .unwrap()
+        .router(
+            tokenizer(),
+            tx,
+            65536,
+            8,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Format::Fp8,
+        );
+    (app, rx)
+}
+
+#[test]
+fn input_limits_keep_request_and_preparation_limits_separate() {
+    use perence_a100::http::Limits;
+    let limits = Limits::new(8, 5000).unwrap();
+    for (tasks, bytes, pixels) in [
+        (0, 2048, 16),
+        (9, 2048, 16),
+        (3, 1023, 128),
+        (2, 65 << 20, 8),
+        (1, 1024, 0),
+        (1, 1024, 1 << 27),
+    ] {
+        assert!(limits.with_input_limits(tasks, bytes, pixels).is_err());
+    }
+    assert!(limits.with_input_limits(8, 64 << 20, 1 << 26).is_ok());
+}
+
+#[test]
+fn detached_preparation_holds_its_own_permit_until_the_blocking_task_exits() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (app, rx) = input_app(1, 4096, 65536);
+        let (release, hold) = std::sync::mpsc::channel();
+        let occupied = tokio::task::spawn_blocking(move || hold.recv());
+        let mut a = Box::pin(app.clone().oneshot(chat(json!({}), &[])));
+        assert!(futures_util::poll!(&mut a).is_pending());
+        drop(a);
+        let mut b = Box::pin(app.clone().oneshot(chat(json!({}), &[])));
+        assert!(futures_util::poll!(&mut b).is_pending());
+        let text = scrape(&app).await;
+        assert_eq!(value(&text, "perence_max_preparing"), 1.);
+        assert_eq!(value(&text, "perence_preparing_requests"), 1.);
+        assert_eq!(value(&text, "perence_waiting_preparation_requests"), 1.);
+        assert_eq!(value(&text, "perence_requests_in_flight"), 2.);
+        drop(b);
+        let text = scrape(&app).await;
+        assert_eq!(value(&text, "perence_waiting_preparation_requests"), 0.);
+        release.send(()).unwrap();
+        occupied.await.unwrap().unwrap();
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        let text = scrape(&app).await;
+        histogram(&text, "preparation_wait", 2);
+        histogram(&text, "prompt_preparation", 1);
+        assert_eq!(value(&text, "perence_requests_in_flight"), 0.);
+        assert_eq!(value(&text, "perence_preparing_requests"), 0.);
+        assert_eq!(rx.capacity(), 8);
+        assert_eq!(count(&text, "chat", "cancelled"), 2.);
+    })
+}
+
+#[tokio::test]
+async fn limits_reject_oversize_body_and_cumulative_decoded_pixels_before_submission() {
+    use base64::Engine;
+    let (app, mut rx) = input_app(2, 4096, 8191);
+    let large = chat(
+        json!({"messages":[{"role":"user","content":"a".repeat(5000)}]}),
+        &[],
+    );
+    let response = app.clone().oneshot(large).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let mut data = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(64, 64)
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    let input = base64::engine::general_purpose::STANDARD.encode(data.into_inner());
+    let image =
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{input}")}});
+    let req = chat(
+        json!({"messages":[{"role":"user","content":[image,image,{"type":"text","text":"A"}]}]}),
+        &[],
+    );
+    let reply = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    let error = body(reply).await;
+    assert!(error.contains("pixel") && !error.contains(&input));
+    assert!(rx.is_empty());
+    let good = chat(
+        json!({"messages":[{"role":"user","content":[image,{"type":"text","text":"A"}]}]}),
+        &[],
+    );
+    let (job, reply) = submit(&app, &mut rx, good).await;
+    assert_eq!(job.images.len(), 1);
+    done(&job, 0);
+    assert_eq!(reply.await.unwrap().status(), StatusCode::OK);
+    let text = scrape(&app).await;
+    histogram(&text, "prompt_preparation", 2);
+    assert_eq!(value(&text, "perence_max_request_bytes"), 4096.);
+    assert_eq!(value(&text, "perence_max_source_pixels"), 8191.);
+    assert_eq!(count(&text, "chat", "invalid"), 2.);
+    assert_eq!(value(&text, "perence_prepared_images_total"), 1.);
+}
+
+fn ws_app(max: usize, idle: u64, bytes: usize) -> (Router, mpsc::Receiver<Job>) {
+    use perence_a100::{http::Limits, weights::Format};
+    let (tx, rx) = mpsc::channel(8);
+    let app = Limits::new(2, 5000)
+        .unwrap()
+        .with_websockets(max, idle, bytes)
+        .unwrap()
+        .router(
+            tokenizer(),
+            tx,
+            65536,
+            1,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Format::Int8,
+        );
+    (app, rx)
+}
+
+async fn dial(app: &Router) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    let (client, peer) = tokio::io::duplex(1 << 16);
+    let target = app.clone();
+    tokio::spawn(async move { axum::serve(InMemory(Some(peer)), target).await.unwrap() });
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/v1/realtime", client).await?;
+    assert_eq!(frame(&mut ws).await["type"], "session.created");
+    Ok(ws)
+}
+
+async fn released(app: &Router) {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if value(&scrape(app).await, "perence_websocket_connections") == 0. {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn ws_limits_validate_bounds_and_allow_disabling_realtime() {
+    use perence_a100::http::Limits;
+    let l = Limits::new(2, 1000).unwrap();
+    assert!(l.with_websockets(0, 3000, 1024).is_ok());
+    assert!(l.with_websockets(usize::MAX, 3000, 1024).is_err());
+    assert!(l.with_websockets(1, 0, 1024).is_err());
+    assert!(l.with_websockets(1, u64::MAX, 1024).is_err());
+    assert!(l.with_websockets(1, 3000, 0).is_err());
+    assert!(l.with_websockets(1, 3000, (64 << 20) + 1).is_err());
+}
+
+#[tokio::test]
+async fn ws_connection_limit_is_distinct_from_active_requests_and_released() {
+    use tokio_tungstenite::tungstenite::Error;
+    let (app, _rx) = ws_app(1, 5000, 4096);
+    let ws = dial(&app).await.unwrap();
+    let status = scrape(&app).await;
+    assert_eq!(value(&status, "perence_websocket_connections"), 1.);
+    assert_eq!(value(&status, "perence_requests_in_flight"), 0.);
+    let Err(Error::Http(err)) = dial(&app).await else {
+        panic!("expected HTTP rejection")
+    };
+    assert_eq!(err.status().as_u16(), 429);
+    assert_eq!(err.headers()["retry-after"], "1");
+    assert_eq!(
+        value(&scrape(&app).await, "perence_websocket_rejections_total"),
+        1.
+    );
+    drop(ws);
+    released(&app).await;
+    let second = dial(&app).await.unwrap();
+    drop(second);
+    released(&app).await;
+    let (disabled, _rx) = ws_app(0, 5000, 4096);
+    assert!(matches!(dial(&disabled).await,Err(Error::Http(r)) if r.status().as_u16()==429));
+}
+
+#[tokio::test]
+async fn ws_idle_expiry_closes_and_releases_slots() {
+    use futures_util::StreamExt;
+    let (app, _rx) = ws_app(1, 80, 4096);
+    let mut ws = dial(&app).await.unwrap();
+    let msg = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+    assert!(matches!(
+        msg,
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+    ));
+    released(&app).await;
+    assert_eq!(
+        value(&scrape(&app).await, "perence_websocket_idle_timeouts_total"),
+        1.
+    );
+}
+
+#[tokio::test]
+async fn ws_session_bound_covers_retained_input_history_and_settings() {
+    let (app, mut rx) = ws_app(1, 5000, 1024);
+    for kind in ["buffer", "history", "settings"] {
+        let mut ws = dial(&app).await.unwrap();
+        let text = "a".repeat(600);
+        for i in 0..2 {
+            let event = match kind {
+                "buffer" => json!({"type":"input_buffer.append","delta":text}),
+                "history" => {
+                    json!({"type":"conversation.item.create","item":{"role":"user","content":text}})
+                }
+                _ if i == 0 => json!({"type":"session.update","session":{"instructions":text}}),
+                _ => json!({"type":"session.update","session":{"notes":text}}),
+            };
+            send(&mut ws, event).await;
+            let resp = frame(&mut ws).await;
+            if i == 0 {
+                assert_ne!(resp["type"], "error");
+            } else {
+                assert_eq!(resp["type"], "error");
+                assert_eq!(resp["error"]["code"], "session_limit");
+            }
+        }
+        released(&app).await;
+    }
+    assert!(rx.try_recv().is_err());
+    let status = scrape(&app).await;
+    assert_eq!(value(&status, "perence_websocket_session_limits_total"), 3.);
+    let mut ws = dial(&app).await.unwrap();
+    for _ in 0..3 {
+        send(
+            &mut ws,
+            json!({"type":"input_buffer.append","delta":"x".repeat(600)}),
+        )
+        .await;
+        assert_eq!(frame(&mut ws).await["type"], "input_buffer.ack");
+        send(&mut ws, json!({"type":"input_buffer.clear"})).await;
+        assert_eq!(frame(&mut ws).await["type"], "input_buffer.cleared");
+    }
+    drop(ws);
+    released(&app).await;
+}
+
+#[tokio::test]
+async fn ws_slow_reader_cannot_hold_a_connection_forever() {
+    let (app, _rx) = ws_app(1, 250, 1 << 20);
+    let (client, peer) = tokio::io::duplex(2048);
+    let target = app.clone();
+    tokio::spawn(async move { axum::serve(InMemory(Some(peer)), target).await.unwrap() });
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/v1/realtime", client)
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut ws).await["type"], "session.created");
+    send(
+        &mut ws,
+        json!({"type":"input_buffer.append","delta":"a","revision":"v".repeat(65536)}),
+    )
+    .await;
+    released(&app).await;
+    assert_eq!(
+        value(
+            &scrape(&app).await,
+            "perence_websocket_write_timeouts_total"
+        ),
+        1.
+    );
+    drop(ws);
 }
