@@ -27,6 +27,7 @@ pub struct Job {
     pub thinking: Option<ThinkingBudget>,
     pub thinking_open: bool,
     pub images: Vec<crate::resize::Frame>,
+    image_lease: Option<crate::metrics::ByteLease>,
     pub visual: Option<[u8; 32]>,
     pub response: Replies,
 }
@@ -44,6 +45,7 @@ impl Job {
 
     pub fn clear_images(&mut self) {
         self.images.clear();
+        self.image_lease = None;
     }
 }
 
@@ -77,14 +79,30 @@ pub enum Event {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
     Queued,
-    Admitted,
+    Admitted(Option<tokio::time::Instant>),
     Stalled,
+}
+
+impl Progress {
+    fn deadline(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Admitted(end) => end,
+            _ => None,
+        }
+    }
+    fn stopped(self) -> bool {
+        self == Self::Stalled
+            || self
+                .deadline()
+                .is_some_and(|end| end <= tokio::time::Instant::now())
+    }
 }
 
 #[derive(Clone)]
 pub struct Replies {
     tx: mpsc::Sender<Event>,
     status: watch::Sender<Progress>,
+    budget: Option<Duration>,
     metrics: Arc<Metrics>,
     #[cfg(feature = "native")]
     pub(crate) submitted: std::time::Instant,
@@ -95,13 +113,14 @@ struct Inbox {
     status: watch::Receiver<Progress>,
 }
 
-fn responses(metrics: &Arc<Metrics>) -> (Replies, Inbox) {
+fn responses(metrics: &Arc<Metrics>, budget: Option<Duration>) -> (Replies, Inbox) {
     let (tx, rx) = mpsc::channel(1024);
     let (status, signal) = watch::channel(Progress::Queued);
     (
         Replies {
             tx,
             status,
+            budget,
             metrics: metrics.clone(),
             #[cfg(feature = "native")]
             submitted: std::time::Instant::now(),
@@ -114,7 +133,7 @@ impl Replies {
     pub(crate) fn admitted(&self) {
         self.status.send_if_modified(|s| {
             if *s == Progress::Queued {
-                *s = Progress::Admitted;
+                *s = Progress::Admitted(self.budget.map(|d| tokio::time::Instant::now() + d));
                 true
             } else {
                 false
@@ -125,10 +144,11 @@ impl Replies {
     pub fn send(&self, event: Event) -> Result<(), mpsc::error::TrySendError<Event>> {
         use mpsc::error::TrySendError;
         let status = *self.status.borrow();
-        match status {
-            Progress::Queued => self.admitted(),
-            Progress::Stalled => return Err(TrySendError::Closed(event)),
-            Progress::Admitted => {}
+        if status.stopped() {
+            return Err(TrySendError::Closed(event));
+        }
+        if status == Progress::Queued {
+            self.admitted();
         }
         let token = matches!(event, Event::Token(_));
         let result = self.tx.try_send(event);
@@ -145,14 +165,28 @@ impl Replies {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed() || *self.status.borrow() == Progress::Stalled
+        self.tx.is_closed() || self.status.borrow().stopped()
     }
 
     pub async fn closed(&self) {
         let mut signal = self.status.subscribe();
-        tokio::select! {
-            _ = self.tx.closed() => {},
-            _ = signal.wait_for(|s| *s == Progress::Stalled) => {}
+        loop {
+            let progress = *signal.borrow_and_update();
+            if progress.stopped() {
+                return;
+            }
+            let wake = async {
+                if let Some(end) = progress.deadline() {
+                    tokio::time::sleep_until(end).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = self.tx.closed() => return,
+                _ = wake => return,
+                _ = signal.changed() => {}
+            }
         }
     }
 }
@@ -173,13 +207,15 @@ impl Inbox {
 }
 
 mod admission;
+#[cfg(test)]
+mod transport_tests;
 use admission::Input;
 pub use admission::Limits;
 mod output;
 mod realtime;
 mod request;
 
-use axum::serve::ListenerExt;
+mod transport;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -212,7 +248,7 @@ pub async fn serve_with_limits(
     format: Format,
 ) -> anyhow::Result<()> {
     serve_observed(
-        listener,
+        (listener, None),
         tok,
         tx,
         max_seq_len,
@@ -224,7 +260,7 @@ pub async fn serve_with_limits(
 }
 
 pub(crate) async fn serve_observed(
-    listener: TcpListener,
+    (listener, admin): (TcpListener, Option<TcpListener>),
     tok: Arc<Qwen4Tokenizer>,
     tx: mpsc::Sender<Job>,
     max_seq_len: usize,
@@ -234,24 +270,37 @@ pub(crate) async fn serve_observed(
 ) -> anyhow::Result<()> {
     let tracker = observations.0.clone();
     let bind = listener.local_addr()?.ip();
-    let listener = listener.tap_io(|stream| {
-        let _ = stream.set_nodelay(true);
-    });
-    axum::serve(
-        listener,
-        observed_router(
-            tok,
-            tx,
-            max_seq_len,
-            max_concurrent_slots,
-            bind,
-            format,
-            observations,
-        ),
-    )
-    .with_graceful_shutdown(async move { tracker.drained().await })
-    .await?;
-    Ok(())
+    let limits = observations.1;
+    let server = observed_state(
+        tok,
+        tx,
+        max_seq_len,
+        max_concurrent_slots,
+        bind,
+        format,
+        observations,
+    );
+    let listeners = async {
+        let router = server.clone().public_routes(admin.is_some());
+        let main = transport::serve(listener, router, tracker.clone(), limits);
+        if let Some(probe) = admin {
+            let app = finish_routes(
+                health_routes().route("/metrics", get(metrics::<true>)),
+                server,
+            );
+            tokio::try_join!(main, transport::admin(probe, app, tracker.clone(), limits))?;
+            Ok(())
+        } else {
+            main.await
+        }
+    };
+    #[cfg(target_os = "linux")]
+    tokio::select! {
+        result=listeners=>result,
+        exit=tracker.process.collect()=>match exit {},
+    }
+    #[cfg(not(target_os = "linux"))]
+    listeners.await
 }
 
 pub fn router(
@@ -289,7 +338,7 @@ pub fn router_for(
     )
 }
 
-fn observed_router(
+fn observed_state(
     tok: Arc<Qwen4Tokenizer>,
     tx: mpsc::Sender<Job>,
     max_seq_len: usize,
@@ -297,9 +346,11 @@ fn observed_router(
     bind: std::net::IpAddr,
     format: Format,
     observations: (Arc<Metrics>, Limits),
-) -> Router {
-    let server = Arc::new(Server {
+) -> Arc<Server> {
+    let max_seq_len = max_seq_len.min(observations.1.max_seq_len);
+    Arc::new(Server {
         model: format.model_id(),
+        max_output_tokens: max_seq_len.min(observations.1.max_output_tokens),
         tok,
         tx,
         max_seq_len,
@@ -310,28 +361,51 @@ fn observed_router(
         preparing: Arc::new(tokio::sync::Semaphore::new(observations.1.max_preparing)),
         fence: Default::default(),
         masks: Default::default(),
-    });
+    })
+}
+
+fn health_routes() -> Router<Arc<Server>> {
     Router::new()
-        .route("/health",get(health))
-        .route("/ping",get(health))
-        .route("/livez",get(liveness))
-        .route("/readyz",get(health))
-        .route("/metrics",get(metrics))
-        .route("/v1/models",get(async|State(s):State<Arc<Server>>|Json(json!({"object":"list","data":[{"id":s.model,"object":"model","owned_by":"perence"}]}))))
-        .route("/v1/chat/completions",post(chat))
-        .route("/v1/realtime",get(realtime::upgrade))
-        .route("/v1/ws",get(realtime::upgrade))
-        .route("/v1/prewarm",post(prewarm))
-        .route("/v1/cache/run/{run}",delete(delete_run))
-        .layer(DefaultBodyLimit::max(server.limits.request_bytes))
-        .layer(axum::middleware::map_response(async |mut r:Response| {
-            r.headers_mut().entry(CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+        .route("/health", get(health))
+        .route("/ping", get(health))
+        .route("/livez", get(liveness))
+        .route("/readyz", get(health))
+}
+
+async fn models(State(s): State<Arc<Server>>) -> Response {
+    let data = [json!({"id":s.model,"object":"model","owned_by":"perence"})];
+    Json(json!({"object":"list","data":data})).into_response()
+}
+
+impl Server {
+    fn public_routes(self: Arc<Self>, split: bool) -> Router {
+        let mut app = health_routes();
+        if !split {
+            app = app.route("/metrics", get(metrics::<false>));
+        }
+        let app = app
+            .route("/v1/models", get(models))
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/realtime", get(realtime::upgrade))
+            .route("/v1/ws", get(realtime::upgrade))
+            .route("/v1/prewarm", post(prewarm))
+            .route("/v1/cache/run/{run}", delete(delete_run));
+        finish_routes(app, self)
+    }
+}
+
+fn finish_routes(app: Router<Arc<Server>>, server: Arc<Server>) -> Router {
+    app.layer(DefaultBodyLimit::max(server.limits.request_bytes))
+        .layer(axum::middleware::map_response(async |mut r: Response| {
+            r.headers_mut()
+                .entry(CACHE_CONTROL)
+                .or_insert(HeaderValue::from_static("no-store"));
             r
         }))
         .with_state(server)
 }
 
-async fn metrics(State(s): State<Arc<Server>>) -> Response {
+async fn metrics<const ADMIN: bool>(State(s): State<Arc<Server>>) -> Response {
     let capacity = s.tx.max_capacity();
     let mut output = s.metrics.render(
         !s.tx.is_closed(),
@@ -341,12 +415,35 @@ async fn metrics(State(s): State<Arc<Server>>) -> Response {
         s.limits.max_in_flight,
         s.limits.worker_timeout,
     );
+    s.metrics
+        .render_token_limits(&mut output, s.max_seq_len, s.max_output_tokens);
+    crate::metrics::seconds(
+        &mut output,
+        "queue_timeout_seconds",
+        "Admission deadline for preparation, queueing and slot acquisition.",
+        s.limits.queue_timeout,
+    );
+    crate::metrics::seconds(
+        &mut output,
+        "inference_timeout_seconds",
+        "Absolute inference budget after admission, or zero to disable.",
+        s.limits.inference_timeout.unwrap_or_default(),
+    );
     Metrics::render_input_limits(
         &mut output,
         s.limits.max_preparing,
         s.limits.request_bytes,
         s.limits.source_pixels,
     );
+    s.metrics.transport.render(&mut output, s.limits.max_http);
+    if ADMIN {
+        s.metrics
+            .admin
+            .render_admin(&mut output, transport::ADMIN_CONNECTIONS);
+    }
+    s.metrics
+        .transport
+        .render_bodies(&mut output, s.limits.body_budget, s.limits.image_budget);
     s.metrics
         .sockets
         .render(&mut output, s.limits.max_websockets);
@@ -372,7 +469,12 @@ async fn health(State(s): State<Arc<Server>>) -> Response {
     if !s.ready() {
         return unavailable();
     }
-    Json(json!({"status":"ok","model":s.model,"max_seq_len":s.max_seq_len,"max_concurrent_slots":s.max_concurrent_slots})).into_response()
+    Json(json!({
+        "status":"ok","model":s.model,
+        "max_seq_len":s.max_seq_len,"max_output_tokens":s.max_output_tokens,
+        "max_concurrent_slots":s.max_concurrent_slots,
+    }))
+    .into_response()
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
@@ -412,14 +514,21 @@ async fn dispatch(s: Arc<Server>, req: Request, op: Operation) -> Response {
     };
     let result = if matches!(op, Operation::Prewarm) {
         loop {
-            match output.rx.recv().await {
+            let event = match output.receive().await {
+                Ok(event) => event,
+                Err(failure) => {
+                    request.finish(failure.outcome());
+                    break Err(failure);
+                }
+            };
+            match event {
                 Some(Event::Done { cached_tokens, .. }) => {
                     request.finish(Outcome::Success);
                     break Ok(Json(json!({"cached_tokens":cached_tokens})).into_response());
                 }
                 Some(Event::Error(msg)) => {
                     request.finish(Outcome::Error);
-                    break Err(msg);
+                    break Err(output::Failure::Worker(msg));
                 }
                 Some(_) => {}
                 None => {
@@ -436,7 +545,7 @@ async fn dispatch(s: Arc<Server>, req: Request, op: Operation) -> Response {
             output.complete().await
         }
     };
-    result.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))
+    result.unwrap_or_else(output::Failure::response)
 }
 
 async fn delete_run(
@@ -448,7 +557,7 @@ async fn delete_run(
         Ok(r) => r,
         Err(e) => return e.response(),
     };
-    let (tx, mut rx) = responses(&s.metrics);
+    let (tx, mut rx) = responses(&s.metrics, None);
     let job = match s.delete_job(&headers, &run, tx) {
         Ok(job) => job,
         Err(e) => {

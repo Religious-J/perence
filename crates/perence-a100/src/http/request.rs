@@ -37,14 +37,12 @@ pub(super) struct Prepared {
     schema: Option<SchemaNode>,
 }
 
-struct ImageInputs(Vec<VisionImageInput>);
+struct ImageInput(VisionImageInput);
 
-impl Drop for ImageInputs {
+impl Drop for ImageInput {
     fn drop(&mut self) {
-        for image in &mut self.0 {
-            if let VisionImageInput::Bytes { bytes, .. } = image {
-                bytes.zeroize();
-            }
+        if let VisionImageInput::Bytes { bytes, .. } = &mut self.0 {
+            bytes.zeroize();
         }
     }
 }
@@ -76,6 +74,7 @@ pub(super) struct Server {
     pub tok: Arc<Qwen4Tokenizer>,
     pub tx: mpsc::Sender<Job>,
     pub max_seq_len: usize,
+    pub max_output_tokens: usize,
     pub max_concurrent_slots: usize,
     pub metrics: Arc<crate::metrics::Metrics>,
     pub limits: super::Limits,
@@ -178,9 +177,20 @@ impl Server {
                         .any(|d| d.trim().eq_ignore_ascii_case("no-store"))
                 })
             });
-        let max_tokens = req.effective_max_tokens();
-        if max_tokens == 0 || max_tokens > self.max_seq_len {
-            return Err(format!("max_tokens must be in 1..={}", self.max_seq_len));
+        // Keep max_completion_tokens precedence. Reject an explicit excess
+        // rather than silently changing the sampling or thinking budget.
+        let mut max_tokens = req.effective_max_tokens();
+        if req.max_completion_tokens.is_none() && req.max_tokens.is_none() {
+            max_tokens = max_tokens.min(self.max_output_tokens);
+        }
+        if max_tokens > self.max_output_tokens {
+            self.metrics.rejected_output();
+        }
+        if max_tokens == 0 || max_tokens > self.max_output_tokens {
+            return Err(format!(
+                "max_tokens must be in 1..={}",
+                self.max_output_tokens
+            ));
         }
         let sampling = req.sampling_params_checked()?;
         if sampling.temperature < 0.0
@@ -293,7 +303,7 @@ impl Server {
         }
         let stops = req.stop.map(|s| s.into_vec()).unwrap_or_default();
         let consumer = TokenStreamConsumer::new(self.tok.clone(), stops, thinking_open, &tools);
-        let (response, rx) = responses(&self.metrics);
+        let (response, rx) = responses(&self.metrics, self.limits.inference_timeout);
         let usage = req.stream_options.is_some_and(|v| v.include_usage);
         let cache_write = scope.is_some() && admission.cache_write;
         let ttl = admission
@@ -316,22 +326,22 @@ impl Server {
             thinking,
             thinking_open,
             images: Vec::new(),
+            image_lease: None,
             visual: None,
             response,
         };
         if !encoded.images.is_empty() {
             let policy = VisionUrlPolicy::from_env();
-            let mut inputs = ImageInputs(Vec::with_capacity(encoded.images.len()));
-            for image in &encoded.images {
-                inputs
-                    .0
-                    .push(resolve_image_input(&image.url, &policy).map_err(|e| e.to_string())?);
-            }
+            // Resolve and scrub one compressed frame at a time. Do not
+            // materialize the full request before checking the pixel budget.
             let mut digest = job.scope.as_ref().map(|_| Sha256::new());
             let mut patches = 0;
             let mut pixels = self.limits.source_pixels;
-            for input in &inputs.0 {
-                let VisionImageInput::Bytes { bytes, .. } = input else {
+            for source in &encoded.images {
+                let input = ImageInput(
+                    resolve_image_input(&source.url, &policy).map_err(|e| e.to_string())?,
+                );
+                let VisionImageInput::Bytes { bytes, .. } = &input.0 else {
                     return Err("image reference requires image bytes".into());
                 };
                 if let Some(h) = &mut digest {
@@ -354,6 +364,7 @@ impl Server {
             job.tokens = expanded;
         }
         if !job.fits_context(self.max_seq_len) {
+            self.metrics.rejected_context();
             return Err(format!(
                 "prompt length {} with max_tokens {} is outside the context limit of {}",
                 job.tokens.len(),
@@ -512,6 +523,7 @@ impl Server {
                 thinking: None,
                 thinking_open: false,
                 images: vec![],
+                image_lease: None,
                 visual: None,
                 response,
             },

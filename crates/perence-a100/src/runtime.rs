@@ -1,7 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{
     cache::{LIMIT, PAGE},
@@ -11,10 +11,7 @@ use crate::{
     weights::{Format, hf},
 };
 use anyhow::{Context, Result, bail, ensure};
-use qwen4_server::{
-    json_grammar::GrammarVocab,
-    qwen4_tokenizer::QWEN4_WIDE_SHORTLIST_MAX_TOKENS,
-};
+use qwen4_server::{json_grammar::GrammarVocab, qwen4_tokenizer::QWEN4_WIDE_SHORTLIST_MAX_TOKENS};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -29,9 +26,12 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-source-pixels N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--worker-timeout-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--admin-listen IP:PORT] [--slots N] [--prefixes N] [--capacity N] [--max-seq-len N] [--max-output-tokens N] [--chunk N] [--active-chunk N] [--legacy-scheduler] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--max-in-flight N] [--max-preparing N] [--max-request-bytes N] [--max-buffered-bytes N] [--max-image-buffer-bytes N] [--max-source-pixels N] [--max-http-connections N] [--header-timeout-ms N] [--write-timeout-ms N] [--max-websockets N] [--ws-idle-timeout-ms N] [--ws-session-bytes N] [--queue-timeout-ms N] [--inference-timeout-ms N] [--worker-timeout-ms N] [--slo-ttft-ms N] [--slo-tpot-ms N] [--slo-gap-ms N] [--slo-duration-ms N] [--drain-timeout-ms N] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
-    ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
+    ensure!(
+        !directory || format == Format::Fp8,
+        "model directory requires perence-h100"
+    );
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
         input.clone()
     } else {
@@ -42,14 +42,24 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut draft_model = None;
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 8000u16;
+    let mut admin_listen = None;
     let mut max_in_flight = None;
+    let mut max_seq_len = None;
+    let mut max_output_tokens = None;
     let mut max_preparing = None;
     let mut request_bytes = 64 << 20;
+    let mut body_budget = 1 << 30;
+    let mut image_budget = 2 << 30;
     let mut source_pixels = crate::resize::DEFAULT_SOURCE_PIXELS;
+    let mut max_http = None;
+    let mut header_ms = 30_000;
+    let mut write_ms = 30_000;
     let mut max_websockets = None;
     let mut ws_idle_ms = 300_000;
     let mut ws_session_bytes = 64 << 20;
     let mut queue_timeout_ms = 30_000;
+    let mut inference_timeout_ms = 0;
+    let mut slo = crate::metrics::slo::Limits::default();
     let mut worker_timeout_ms = 120_000;
     let mut drain_timeout_ms = 30_000;
     let mut chunk = 8192;
@@ -81,16 +91,29 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             "--kv-dtype" => cache = format.cache(Some(&value()?))?,
             "--host" => host = value()?.parse()?,
             "--port" => port = value()?.parse()?,
+            "--admin-listen" => admin_listen = Some(value()?.parse::<SocketAddr>()?),
             "--slots" => cfg.slots = value()?.parse()?,
+            "--max-seq-len" => max_seq_len = Some(value()?.parse()?),
+            "--max-output-tokens" => max_output_tokens = Some(value()?.parse()?),
             "--max-in-flight" => max_in_flight = Some(value()?.parse()?),
             "--max-preparing" => max_preparing = Some(value()?.parse()?),
             "--max-request-bytes" => request_bytes = value()?.parse()?,
+            "--max-buffered-bytes" => body_budget = value()?.parse()?,
+            "--max-image-buffer-bytes" => image_budget = value()?.parse()?,
             "--max-source-pixels" => source_pixels = value()?.parse()?,
+            "--max-http-connections" => max_http = Some(value()?.parse()?),
+            "--header-timeout-ms" => header_ms = value()?.parse()?,
+            "--write-timeout-ms" => write_ms = value()?.parse()?,
             "--max-websockets" => max_websockets = Some(value()?.parse()?),
             "--ws-idle-timeout-ms" => ws_idle_ms = value()?.parse()?,
             "--ws-session-bytes" => ws_session_bytes = value()?.parse()?,
             "--queue-timeout-ms" => queue_timeout_ms = value()?.parse()?,
+            "--inference-timeout-ms" => inference_timeout_ms = value()?.parse()?,
             "--worker-timeout-ms" => worker_timeout_ms = value()?.parse()?,
+            "--slo-ttft-ms" => slo.ttft = Duration::from_millis(value()?.parse()?),
+            "--slo-tpot-ms" => slo.tpot = Duration::from_millis(value()?.parse()?),
+            "--slo-gap-ms" => slo.gap = Duration::from_millis(value()?.parse()?),
+            "--slo-duration-ms" => slo.duration = Duration::from_millis(value()?.parse()?),
             "--drain-timeout-ms" => drain_timeout_ms = value()?.parse()?,
             "--prefixes" => cfg.prefixes = value()?.parse()?,
             "--capacity" => cfg.capacity = value()?.parse()?,
@@ -123,9 +146,28 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         "invalid slot, context, chunk or draft settings"
     );
     let max_in_flight = max_in_flight.unwrap_or(cfg.slots * 5);
+    let max_seq_len = max_seq_len.unwrap_or(cfg.capacity);
+    let max_output_tokens = max_output_tokens.unwrap_or(max_seq_len);
     let limits = Limits::new(max_in_flight, queue_timeout_ms)?
-        .with_input_limits(max_preparing.unwrap_or(max_in_flight.min(16)), request_bytes, source_pixels)?
-        .with_websockets(max_websockets.unwrap_or(max_in_flight), ws_idle_ms, ws_session_bytes)?
+        .with_token_limits(cfg.capacity, max_seq_len, max_output_tokens)?
+        .with_input_limits(
+            max_preparing.unwrap_or(max_in_flight.min(16)),
+            request_bytes,
+            source_pixels,
+        )?
+        .with_body_budget(body_budget)?
+        .with_image_budget(image_budget)?
+        .with_http(
+            max_http.unwrap_or((max_in_flight * 2).clamp(256, 65536)),
+            header_ms,
+            write_ms,
+        )?
+        .with_websockets(
+            max_websockets.unwrap_or(max_in_flight),
+            ws_idle_ms,
+            ws_session_bytes,
+        )?
+        .with_inference_timeout(inference_timeout_ms)?
         .with_worker_timeout(worker_timeout_ms)?;
     ensure!(
         (1..=86_400_000).contains(&drain_timeout_ms),
@@ -138,14 +180,28 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         ensure!(draft, "DFlash2 requires --draft 1..7");
         ensure!(shortlist == 0, "DFlash2 requires --shortlist 0");
     } else {
-        ensure!(!official || !draft, "official FP8 image contains only the target, use --draft 0");
+        ensure!(
+            !official || !draft,
+            "official FP8 image contains only the target, use --draft 0"
+        );
     }
     // Reject a missing tokenizer or an incompatible CLI before starting a large pack.
-    ensure!(!direct || (directory && cache_dir.is_none()),
-            "--direct-safetensors requires HF_DIR without --h8-cache-dir");
-    ensure!(!direct || dir_resume.is_none(), "session restart requires a packed weight image");
-    let loaded = (directory && !direct).then(|| hf::tokenizer(&dir)).transpose()?;
-    let image = if direct { input } else { hf::resolve(&input, cache_dir)? };
+    ensure!(
+        !direct || (directory && cache_dir.is_none()),
+        "--direct-safetensors requires HF_DIR without --h8-cache-dir"
+    );
+    ensure!(
+        !direct || dir_resume.is_none(),
+        "session restart requires a packed weight image"
+    );
+    let loaded = (directory && !direct)
+        .then(|| hf::tokenizer(&dir))
+        .transpose()?;
+    let image = if direct {
+        input
+    } else {
+        hf::resolve(&input, cache_dir)?
+    };
     let resume = dir_resume
         .zip(key_resume)
         .map(|(dir, key)| (dir, key, image.clone()));
@@ -190,6 +246,18 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         list.sort_unstable();
     }
     let listener = TcpListener::bind((host, port)).await?;
+    let admin = if let Some(addr) = admin_listen {
+        let admin = TcpListener::bind(addr)
+            .await
+            .context("bind admin listener")?;
+        eprintln!(
+            "admin_bind={} health_and_metrics_only=true",
+            admin.local_addr()?
+        );
+        Some(admin)
+    } else {
+        None
+    };
     let (tx, rx) = mpsc::channel(cfg.slots * 4);
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -207,9 +275,35 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             t.elapsed().as_secs_f64() * 1e3
         );
     }
+    let ready = Instant::now();
+    worker
+        .metrics
+        .slo
+        .limits
+        .set(slo)
+        .map_err(|_| anyhow::anyhow!("latency objectives already initialized"))?;
+    worker
+        .metrics
+        .runtime
+        .set(crate::metrics::RuntimeInfo {
+            format,
+            official,
+            kv: cache,
+            schedule,
+            steps: cfg.steps,
+            direct,
+            graphs,
+            chunk,
+            active_chunk: cfg.active_chunk,
+            prefixes: cfg.prefixes,
+            started: start,
+            ready,
+            drain: drain_timeout,
+        })
+        .map_err(|_| anyhow::anyhow!("runtime metrics already initialized"))?;
     eprintln!(
         "ready_s={:.6} device_bytes={} kv_reserved_bytes={} index_reserved_bytes={} bind={} slots={} capacity={} chunk={} active_chunk={} draft={} shortlist={} graphs={} local_cpus={local_cpus} format={format:?} kv={cache:?} scheduler={schedule:?}",
-        start.elapsed().as_secs_f64(),
+        ready.duration_since(start).as_secs_f64(),
         bytes,
         kv_reserved,
         index_reserved,
@@ -226,7 +320,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     );
     let metrics = worker.metrics.clone();
     let server = tokio::spawn(serve_observed(
-        listener,
+        (listener, admin),
         tok,
         tx,
         cfg.capacity,

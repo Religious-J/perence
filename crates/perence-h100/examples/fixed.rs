@@ -14,7 +14,12 @@ fn main() -> Result<()> {
     ensure!(inputs.len() == 32 && inputs.iter().all(|v| v.len() == 1024));
     let format = Format::Fp8;
     let mut dev = Device::open_for(
-        Path::new(&args[1]), 32, 65536, 2048, true, false,
+        Path::new(&args[1]),
+        32,
+        65536,
+        2048,
+        true,
+        false,
         (format, format.cache(Some("bf16"))?),
     )?;
     let repeats: i32 = env::var("REPEATS").unwrap_or_else(|_| "4".into()).parse()?;
@@ -37,7 +42,7 @@ fn main() -> Result<()> {
                 }
                 let start = Instant::now();
                 dev.step(&rows, 1, Output::Greedy, false)?;
-                times.push(start.elapsed().as_secs_f64()*1e6);
+                times.push(start.elapsed().as_secs_f64() * 1e6);
                 ensure!(dev.picks.len() >= batch);
                 for (slot, seq) in seqs.iter_mut().enumerate() {
                     seq.push(dev.picks[slot]);

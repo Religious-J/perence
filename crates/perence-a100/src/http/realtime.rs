@@ -184,7 +184,15 @@ impl Session {
                 .admit(Operation::Prewarm, Input::WebSocket(headers, body))
                 .await
                 .ok()?;
-            while let Some(ev) = output.rx.recv().await {
+            loop {
+                let ev = match output.receive().await {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(failure) => {
+                        request.finish(failure.outcome());
+                        return None;
+                    }
+                };
                 match ev {
                     Event::Done { cached_tokens, .. } => {
                         request.finish(Outcome::Success);
@@ -260,7 +268,10 @@ async fn respond(
     generation.request = Some(request);
     let mut result = Message::default();
     loop {
-        let step = generation.next().await?;
+        let step = generation
+            .next()
+            .await
+            .map_err(|failure| failure.message())?;
         let delta = step.parsed;
         for (ty, text) in [
             ("response.reasoning_text.delta", &delta.reasoning_content),

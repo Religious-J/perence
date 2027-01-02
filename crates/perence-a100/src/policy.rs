@@ -277,6 +277,21 @@ impl PrefillSchedule {
         }
     }
 
+    /// A shorter request can use a free slot during a brief KV shortage.
+    /// Once an earlier request has waited half a second, stop admitting
+    /// behind it until enough pages become available or it is cancelled.
+    pub fn hold_for_kv(self, age: std::time::Duration) -> bool {
+        self == Self::H20 && age >= std::time::Duration::from_millis(500)
+    }
+
+    /// The scan temporarily appends blocked jobs to the tail. If another
+    /// job used the last slot, put those skipped jobs before unvisited work.
+    pub fn restore_waiters<T>(self, queue: &mut std::collections::VecDeque<T>, skipped: usize) {
+        if self == Self::H20 && skipped > 0 {
+            queue.rotate_right(skipped);
+        }
+    }
+
     /// A 1024-row window already fits two short prompts. Increasing it
     /// changes the HC reduction tree and KV tiling without helping a long
     /// prompt finish. Keep the smaller window for a whole such dispatch.
@@ -286,6 +301,19 @@ impl PrefillSchedule {
         } else {
             self
         }
+    }
+
+    /// One image sequence owns the visual workspace until its prompt
+    /// finishes. Bound the chunk after reserving the decode rows.
+    pub fn vision_budget(
+        self,
+        available: usize,
+        pending: usize,
+        images: bool,
+        prompt: usize,
+    ) -> Option<usize> {
+        (self == Self::H20 && pending == 1 && images && (513..=4096).contains(&prompt))
+            .then_some(available.min(1024))
     }
 
     pub fn window(self, available: usize, verifying: usize) -> usize {

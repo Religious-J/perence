@@ -235,7 +235,12 @@ impl Worker {
             };
             let Some(found) = found else {
                 blocked_kv += 1;
+                let hold = self.schedule.hold_for_kv(job.response.submitted.elapsed());
                 self.waiting.push_back(job);
+                if hold {
+                    self.metrics.engine.kv_hold();
+                    break;
+                }
                 continue;
             };
             job.response.admitted();
@@ -287,6 +292,8 @@ impl Worker {
             self.active.push(s);
             available -= 1;
         }
+        self.schedule
+            .restore_waiters(&mut self.waiting, blocked_kv + blocked_vision);
         self.metrics.engine.blocked(blocked_kv, blocked_vision);
         Ok(())
     }
@@ -337,7 +344,21 @@ impl Worker {
         let hopper = active
             && self.cfg.format == crate::weights::Format::Fp8
             && self.cfg.active_chunk.is_none();
-        let budget = if hopper {
+        let vision_budget = if hopper {
+            pending.first().and_then(|(_, s)| {
+                self.schedule.vision_budget(
+                    space,
+                    pending.len(),
+                    !s.job.images.is_empty(),
+                    s.prompt,
+                )
+            })
+        } else {
+            None
+        };
+        let budget = if let Some(limit) = vision_budget {
+            limit
+        } else if hopper {
             schedule.window(space, self.dev.chunk - space)
         } else if active {
             let shortest = pending
@@ -355,7 +376,7 @@ impl Worker {
         for (index, s) in pending {
             let start = self.dev.position(s.slot);
             let room = budget - work.prompt.rows;
-            let limit = if hopper {
+            let limit = if hopper && vision_budget.is_none() {
                 crate::policy::hopper_budget(room, start, s.prompt)
             } else {
                 room
@@ -532,14 +553,17 @@ impl Worker {
             }
         }
         let (emitted, snapshot) = self.finish_prompts(&work, out, 0)?;
-        self.metrics.engine.step(0, work.prompt.rows, at.elapsed());
+        let ple = self.dev.last_ple;
+        self.metrics
+            .engine
+            .step(0, work.prompt.rows, at.elapsed(), ple);
         if self.cfg.timings {
             eprintln!(
                 "{}",
                 serde_json::json!({
                     "prefill": work.prompt.rows, "packed":work.prompt.count, "segments":work.pieces.iter().map(|p| (p.start,p.end)).collect::<Vec<_>>(),
                     "elapsed_us": at.elapsed().as_micros(), "emitted": emitted,
-                    "active": decoding, "snapshot":snapshot
+                    "active": decoding, "snapshot":snapshot, "ple_us":ple.map(|d|d.as_micros())
                 })
             );
         }
@@ -774,7 +798,10 @@ impl Worker {
             self.dev.commit(&take)?;
         }
         let (extra, _) = self.finish_prompts(&work, out, batch * (steps + 1))?;
-        self.metrics.engine.step(batch, prompt.rows, at.elapsed());
+        let ple = self.dev.last_ple;
+        self.metrics
+            .engine
+            .step(batch, prompt.rows, at.elapsed(), ple);
         if self.cfg.timings {
             let end = Instant::now();
             let after = group.iter().fold((0usize, 0usize), |(n, a), &i| {
@@ -788,7 +815,7 @@ impl Worker {
                     "accepted":after.1-before.1, "emitted":after.0-before.0+extra,
                     "draft_us":(target_at-at).as_micros(),
                     "propose_us":propose_us,"mask_us":mask_us,"deferred_rows":deferred_rows,
-                    "target_us":(sample_at-target_at).as_micros(),
+                    "target_us":(sample_at-target_at).as_micros(), "ple_us":ple.map(|d|d.as_micros()),
                     "sample_us":(commit_at-sample_at).as_micros(),
                     "commit_us":(end-commit_at).as_micros(),
                     "elapsed_us":(end-at).as_micros()

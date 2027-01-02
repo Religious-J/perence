@@ -157,7 +157,9 @@ fn projection(name: &str) -> bool {
 }
 
 fn routed_block_shape(name: &str) -> Option<[usize; 3]> {
-    let (id, projection) = name.strip_prefix("model.language_model.layers.")?.split_once('.')?;
+    let (id, projection) = name
+        .strip_prefix("model.language_model.layers.")?
+        .split_once('.')?;
     let layer = id.parse::<usize>().ok()?;
     if layer >= 40 || id != layer.to_string() {
         return None;
@@ -176,7 +178,8 @@ fn shared_matrix(name: &str) -> bool {
     else {
         return false;
     };
-    id.parse::<usize>().is_ok_and(|i| i < 40 && i.to_string() == id)
+    id.parse::<usize>()
+        .is_ok_and(|i| i < 40 && i.to_string() == id)
         && matches!(
             suffix,
             "mlp.shared_expert.gate_proj.weight"
@@ -207,14 +210,20 @@ fn official_schema() -> Result<BTreeMap<String, (Kind, Vec<usize>)>> {
         };
         if name.contains("{vision}") {
             for i in 0..27 {
-                schema.insert(name.replace("{vision}", &i.to_string()), (kind, shape.clone()));
+                schema.insert(
+                    name.replace("{vision}", &i.to_string()),
+                    (kind, shape.clone()),
+                );
             }
         } else if name.contains('{') {
             for i in 0..40 {
                 let layer = if i % 4 == 3 { "{qsa}" } else { "{gdn}" };
                 if name.contains("{any}") || name.contains(layer) {
                     let id = i.to_string();
-                    schema.insert(name.replace("{any}", &id).replace(layer, &id), (kind, shape.clone()));
+                    schema.insert(
+                        name.replace("{any}", &id).replace(layer, &id),
+                        (kind, shape.clone()),
+                    );
                 }
             }
         } else {
@@ -227,11 +236,18 @@ fn official_schema() -> Result<BTreeMap<String, (Kind, Vec<usize>)>> {
 fn validate(format: Format, tensors: &Tensors, size: usize, layout: Layout) -> Result<()> {
     if layout == Layout::Official {
         let schema = official_schema()?;
-        ensure!(format == Format::Fp8 && tensors.len() == schema.len() + 2 * 80 + 1,
-            "expected target-only Qwen4 FP8 checkpoint");
+        ensure!(
+            format == Format::Fp8 && tensors.len() == schema.len() + 2 * 80 + 1,
+            "expected target-only Qwen4 FP8 checkpoint"
+        );
         for (name, (kind, shape)) in schema {
-            let t = tensors.get(&name).with_context(|| format!("missing {name}"))?;
-            ensure!(t.kind == kind && t.shape == shape, "invalid dtype or shape for {name}");
+            let t = tensors
+                .get(&name)
+                .with_context(|| format!("missing {name}"))?;
+            ensure!(
+                t.kind == kind && t.shape == shape,
+                "invalid dtype or shape for {name}"
+            );
         }
     }
     let block128 = layout != Layout::Row;
@@ -268,7 +284,8 @@ fn validate(format: Format, tensors: &Tensors, size: usize, layout: Layout) -> R
                 } else {
                     [512, 2048]
                 };
-                t.kind == Kind::BF16 && t.shape == shape
+                t.kind == Kind::BF16
+                    && t.shape == shape
                     && !tensors.contains_key(&format!("{name}.scale"))
             } else if projection(name) {
                 t.kind == format.matrix()
@@ -284,14 +301,17 @@ fn validate(format: Format, tensors: &Tensors, size: usize, layout: Layout) -> R
                 .with_context(|| format!("missing scales for {name}"))?;
             if let Some([e, n, k]) = routed_block_shape(name).filter(|_| block128) {
                 ensure!(
-                    format == Format::Fp8 && t.shape == [e, n * 128, k * 128]
-                        && scales.kind == Kind::F32 && scales.shape == [e, n, k],
+                    format == Format::Fp8
+                        && t.shape == [e, n * 128, k * 128]
+                        && scales.kind == Kind::F32
+                        && scales.shape == [e, n, k],
                     "invalid block-128 matrix or scale array for {name}"
                 );
                 blocked += 1;
             } else {
                 ensure!(
-                    scales.kind == Kind::F32 && scales.shape == [t.bytes / t.shape[t.shape.len() - 1]],
+                    scales.kind == Kind::F32
+                        && scales.shape == [t.bytes / t.shape[t.shape.len() - 1]],
                     "invalid scale array for {name}"
                 );
             }
@@ -301,7 +321,10 @@ fn validate(format: Format, tensors: &Tensors, size: usize, layout: Layout) -> R
         layout != Layout::MoeBf16 || shared_count == 120,
         "expected 40 BF16 shared experts"
     );
-    ensure!(!block128 || blocked == 80, "expected 40 pairs of routed block-128 matrices");
+    ensure!(
+        !block128 || blocked == 80,
+        "expected 40 pairs of routed block-128 matrices"
+    );
     let table = tensors.get(PLE_TABLE).context("missing ngram table")?;
     ensure!(
         (if layout == Layout::Official {
@@ -848,7 +871,12 @@ impl Image {
     }
 
     pub fn audit(&self, model: &Path, dflash: &Path) -> Result<serde_json::Value> {
-        ensure!(![BLOCK128_MAGIC, MOE_BF16_MAGIC, OFFICIAL_MAGIC].iter().any(|m| self.mapping.starts_with(*m)), "use --verify and compare against the official FP8 shards for a block-128 image");
+        ensure!(
+            ![BLOCK128_MAGIC, MOE_BF16_MAGIC, OFFICIAL_MAGIC]
+                .iter()
+                .any(|m| self.mapping.starts_with(*m)),
+            "use --verify and compare against the official FP8 shards for a block-128 image"
+        );
         let base = open_source(model)?;
         let draft = open_source(dflash)?;
         let mut jobs = Vec::new();
@@ -944,17 +972,34 @@ mod tests_block128 {
                 let name = format!("model.language_model.layers.{layer}.mlp.experts.{projection}");
                 for (key, shape, kind) in [
                     (name.clone(), vec![256, n, k], Kind::E4M3),
-                    (format!("{name}.scale"), vec![256, n / 128, k / 128], Kind::F32),
+                    (
+                        format!("{name}.scale"),
+                        vec![256, n / 128, k / 128],
+                        Kind::F32,
+                    ),
                 ] {
                     let bytes = byte_size(&shape, kind).unwrap();
-                    tensors.insert(key, Tensor { offset, shape, bytes, kind });
+                    tensors.insert(
+                        key,
+                        Tensor {
+                            offset,
+                            shape,
+                            bytes,
+                            kind,
+                        },
+                    );
                     offset += bytes;
                 }
             }
         }
         let shape = vec![PLE_SPLIT_NGRAM_PARTS, PLE_HEAD_DIM];
         let bytes = byte_size(&shape, Kind::BF16).unwrap();
-        let table = Tensor { offset, shape, bytes, kind: Kind::BF16 };
+        let table = Tensor {
+            offset,
+            shape,
+            bytes,
+            kind: Kind::BF16,
+        };
         tensors.insert(PLE_TABLE.to_string(), table);
         let size = offset + bytes;
         validate(Format::Fp8, &tensors, size, Layout::Block128).unwrap();
@@ -973,7 +1018,9 @@ mod tests_block128 {
     fn moe_bf16_only_accepts_the_three_shared_matrices() {
         for i in 0..40 {
             for projection in ["gate", "up", "down"] {
-                let key = format!("model.language_model.layers.{i}.mlp.shared_expert.{projection}_proj.weight");
+                let key = format!(
+                    "model.language_model.layers.{i}.mlp.shared_expert.{projection}_proj.weight"
+                );
                 assert!(shared_matrix(&key));
                 assert!(!shared_matrix(&format!("{key}.scale")));
             }
@@ -989,7 +1036,6 @@ mod tests_block128 {
             assert!(!shared_matrix(key));
         }
     }
-
 }
 
 #[cfg(test)]

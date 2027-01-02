@@ -127,8 +127,10 @@ pub fn execute(format: crate::weights::Format, gpu: &str) -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let input = Path::new(args.get(1).context("missing model path")?);
     let directory = input.is_dir() && format == crate::weights::Format::Fp8;
-    ensure!(args.len() == 3 || (directory && args.len() == 2),
-            "usage: {gpu}-eval IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR]");
+    ensure!(
+        args.len() == 3 || (directory && args.len() == 2),
+        "usage: {gpu}-eval IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR]"
+    );
     let parse = |k: &str, d: usize| {
         std::env::var(format!("{gpu}_{k}"))
             .ok()
@@ -139,11 +141,17 @@ pub fn execute(format: crate::weights::Format, gpu: &str) -> Result<()> {
     let official = directory || format.official(input)?;
     let drafting = parse("DFLASH", usize::from(!official)) != 0;
     let precision = std::env::var(format!("{gpu}_KV_DTYPE")).ok();
-    ensure!(!official || !drafting, "official FP8 image requires {gpu}_DFLASH=0");
+    ensure!(
+        !official || !drafting,
+        "official FP8 image requires {gpu}_DFLASH=0"
+    );
     let cache = format.cache(precision.as_deref().or(official.then_some("bf16")))?;
     let tok = crate::weights::hf::tokenizer(Path::new(&tok_path))?;
     let image = if parse("DIRECT_SAFETENSORS", 0) == 1 {
-        ensure!(directory, "direct loading requires an FP8 safetensors directory");
+        ensure!(
+            directory,
+            "direct loading requires an FP8 safetensors directory"
+        );
         input.to_path_buf()
     } else {
         crate::weights::hf::resolve(input, None)?

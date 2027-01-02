@@ -3,10 +3,10 @@ mod batches;
 #[cfg(all(test, feature = "ampere"))]
 const CHECKPOINT: (&str, &str, Format) = ("A100_CHECKPOINT", "qwen.a8", Format::Int8);
 
+use crate::weights::hf::direct::{self, Host, Input, Transfer};
 use anyhow::{Context, Result, bail, ensure};
 use qwen4_core::{KvCacheDType, VOCAB_SIZE};
 use std::ffi::{CStr, CString, c_char, c_void};
-use crate::weights::hf::direct::{self, Host, Input, Transfer};
 use std::path::Path;
 use zeroize::Zeroize;
 
@@ -275,6 +275,7 @@ pub struct Device {
     pub(crate) capacity: usize,
     table_offset: usize,
     ngrams: Ngrams,
+    pub(crate) last_ple: Option<std::time::Duration>,
     ngram_lut: Option<[u16; 256]>,
     hint_ple: Option<crate::cache::PleHints>,
     features: Features,
@@ -348,7 +349,15 @@ impl Device {
         drafting: bool,
         target: (Format, KvCacheDType),
     ) -> Result<Self> {
-        Self::open_with_draft(path, slots, capacity, chunk, graphs, drafting, (target.0, target.1, None))
+        Self::open_with_draft(
+            path,
+            slots,
+            capacity,
+            chunk,
+            graphs,
+            drafting,
+            (target.0, target.1, None),
+        )
     }
 
     pub(crate) fn open_with_draft(
@@ -361,8 +370,10 @@ impl Device {
         target: (Format, KvCacheDType, Option<&Path>),
     ) -> Result<Self> {
         let (format, cache, draft) = target;
-        ensure!(draft.is_none() || (drafting && format == Format::Fp8 && path.is_dir()),
-                "DFlash2 requires --direct-safetensors and --draft 1..7");
+        ensure!(
+            draft.is_none() || (drafting && format == Format::Fp8 && path.is_dir()),
+            "DFlash2 requires --direct-safetensors and --draft 1..7"
+        );
         ensure!(
             format == Format::Fp8 || cache == KvCacheDType::BF16,
             "Ampere requires a BF16 cache"
@@ -379,10 +390,16 @@ impl Device {
         let table = image.tensor(PLE_TABLE)?;
         let table_offset = table.offset;
         let ngram_lut = if table.kind == Kind::E4M3 {
-            ensure!(!drafting || draft.is_some(), "official FP8 image contains only the target, use --draft 0");
+            ensure!(
+                !drafting || draft.is_some(),
+                "official FP8 image contains only the target, use --draft 0"
+            );
             let bits = u16::from_le_bytes(image.bytes(crate::weights::PLE_SCALE)?.try_into()?);
             let scale = half::bf16::from_bits(bits).to_f32();
-            ensure!(scale > 0.0 && scale <= f32::MAX / 448.0, "invalid PLE scale");
+            ensure!(
+                scale > 0.0 && scale <= f32::MAX / 448.0,
+                "invalid PLE scale"
+            );
             Some(fp8_ngram_lut(scale))
         } else {
             None
@@ -458,9 +475,8 @@ impl Device {
         #[cfg(target_os = "linux")]
         {
             let owned = format == Format::Fp8 && image.owned();
-            let enabled = |key: &str| {
-                std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"))
-            };
+            let enabled =
+                |key: &str| std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"));
             let lock = enabled("PERENCE_LOCK_PLE");
             ensure!(
                 !lock || (owned && ngram_lut.is_some()),
@@ -486,12 +502,14 @@ impl Device {
                     };
                     let cold = mode != "0" && state != PleState::Warm;
                     let random = cold && crate::resident::random_ple(&plan.tables);
-                    let prepare = owned && state != PleState::Cold && state.premap(
-                        &mode,
-                        std::env::var("PERENCE_RESIDENT_PLE").ok().as_deref(),
-                        std::env::var("PERENCE_H20_VERIFY").ok().as_deref(),
-                        device_sms(),
-                    );
+                    let prepare = owned
+                        && state != PleState::Cold
+                        && state.premap(
+                            &mode,
+                            std::env::var("PERENCE_RESIDENT_PLE").ok().as_deref(),
+                            std::env::var("PERENCE_H20_VERIFY").ok().as_deref(),
+                            device_sms(),
+                        );
                     if prepare && let Some(mut hints) = crate::cache::PleHints::new(&plan.tables) {
                         let (result, mapped) = hints.overlap_present(&plan.tables, create);
                         result?;
@@ -507,10 +525,14 @@ impl Device {
                     }
                     if cold {
                         let active = hint_ple.is_some();
-                        eprintln!("ple_cold=true random={random} page_hints={active} dedup={active}");
+                        eprintln!(
+                            "ple_cold=true random={random} page_hints={active} dedup={active}"
+                        );
                     }
                 }
-            } else if let Input::Packed(packed) = &image && owned {
+            } else if let Input::Packed(packed) = &image
+                && owned
+            {
                 let data = &packed.data()[table_offset..];
                 // mlock is opt-in: the H8 table occupies about 19 GiB on this
                 // model. The Image owns the mapping and munmap releases the lock.
@@ -543,6 +565,7 @@ impl Device {
             table_offset,
             ngrams,
             ngram_lut,
+            last_ple: None,
             hint_ple,
             features: Features::new(format, chunk),
             picks: vec![],
@@ -819,6 +842,7 @@ impl Device {
             "missing prefix state"
         );
         self.idle()?;
+        self.last_ple = None;
         self.submit(&[row], 1, 1, output, Pass::Replay, false)
     }
 
@@ -930,16 +954,25 @@ impl Device {
             hints.refresh(std::time::Instant::now());
         }
         let table = match &self.image {
-            Host::Split(maps) => NgramTable::Split(maps, self.ngram_lut.as_ref().context("missing FP8 LUT")?, self.hint_ple.as_ref()),
+            Host::Split(maps) => NgramTable::Split(
+                maps,
+                self.ngram_lut.as_ref().context("missing FP8 LUT")?,
+                self.hint_ple.as_ref(),
+            ),
             Host::Packed(image) => {
                 let src = &image.data()[self.table_offset..];
                 match &self.ngram_lut {
                     Some(lut) => NgramTable::Fp8(src, lut),
-                    None => NgramTable::Bf16(bytemuck::try_cast_slice(src)
-                        .ok().context("unaligned lexical table")?),
+                    None => NgramTable::Bf16(
+                        bytemuck::try_cast_slice(src)
+                            .ok()
+                            .context("unaligned lexical table")?,
+                    ),
                 }
             }
         };
+        let ple_start = std::time::Instant::now();
+        self.last_ple = None;
         if !self.ngrams.gather_table(
             rows,
             table,
@@ -948,6 +981,7 @@ impl Device {
         ) {
             return Ok(());
         }
+        self.last_ple = Some(ple_start.elapsed());
         for seq in sequences() {
             let slot = seq[0].slot as usize;
             let changes = self.pool.extend(slot, seq[0].pos as usize + seq.len())?;

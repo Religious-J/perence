@@ -4,6 +4,30 @@ use qwen4_server::qwen4_tokenizer::IMAGE_PAD_ID;
 use std::time::{Duration, Instant};
 
 #[test]
+fn h20_limits_kv_bypass_without_losing_prefix_or_image_order() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    use std::collections::VecDeque;
+
+    assert!(!H20.hold_for_kv(Duration::from_millis(499)));
+    assert!(H20.hold_for_kv(Duration::from_millis(500)));
+    assert!(H20.hold_for_kv(Duration::MAX));
+    assert!(!Legacy.hold_for_kv(Duration::MAX));
+    // A, B could not fit, C was placed into the last GPU slot, D
+    // was never inspected. A and B remain ahead of D next time.
+    let mut q = VecDeque::from(['D', 'A', 'B']);
+    Legacy.restore_waiters(&mut q, 2);
+    assert_eq!(q, ['D', 'A', 'B']);
+    H20.restore_waiters(&mut q, 2);
+    assert_eq!(q, ['A', 'B', 'D']);
+    H20.restore_waiters(&mut q, 0);
+    H20.restore_waiters(&mut q, 3);
+    assert_eq!(q, ['A', 'B', 'D']);
+    q.clear();
+    H20.restore_waiters(&mut q, 0);
+    assert!(q.is_empty());
+}
+
+#[test]
 fn private_snapshots_match_whole_prefixes_and_expire() {
     let mut cache = Prefixes::new(8, 2);
     let now = Instant::now();
@@ -102,6 +126,24 @@ fn vision_grid_maps_each_patch_once_and_text_resumes_at_max_axis() {
     assert_eq!(p[9], (6, 0, -1));
     assert!(vision_positions(&[3, i, 6], &[(1, 4, 6)]).is_err());
     assert!(vision_positions(&[3, i, 6], &[(1, 3, 2)]).is_err());
+}
+
+#[test]
+fn h20_limits_visual_pieces_to_one_active_image_and_leaves_short_text_unchanged() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    assert_eq!(H20.vision_budget(2048, 1, true, 2304), Some(1024));
+    assert_eq!(H20.vision_budget(900, 1, true, 3072), Some(900));
+    assert_eq!(H20.vision_budget(3200, 1, true, 4096), Some(1024));
+    for (pending, images, context) in [
+        (0, true, 3072),
+        (2, true, 2304),
+        (1, false, 3072),
+        (1, true, 512),
+        (1, true, 4097),
+    ] {
+        assert_eq!(H20.vision_budget(2048, pending, images, context), None);
+    }
+    assert_eq!(Legacy.vision_budget(2048, 1, true, 2304), None);
 }
 
 #[test]

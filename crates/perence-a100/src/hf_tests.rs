@@ -27,12 +27,19 @@ fn concurrent_first_open_then_refresh_and_repair() -> Result<()> {
     let root = fixture("race")?;
     let cache = root.0.join("cache");
     let count = AtomicUsize::new(0);
-    let open = || cached(&root.0, &cache, |tmp| {
-        count.fetch_add(1, Ordering::SeqCst);
-        thread::sleep(std::time::Duration::from_millis(10));
-        fs::write(tmp, b"valid")?;
-        Ok(())
-    }, good);
+    let open = || {
+        cached(
+            &root.0,
+            &cache,
+            |tmp| {
+                count.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(std::time::Duration::from_millis(10));
+                fs::write(tmp, b"valid")?;
+                Ok(())
+            },
+            good,
+        )
+    };
     thread::scope(|s| {
         for _ in 0..6 {
             s.spawn(|| open().unwrap());
@@ -85,7 +92,7 @@ fn official_payload_layout() -> Result<()> {
     validate(Format::Fp8, &t, size, Layout::Official)?;
     let q = "model.language_model.layers.3.self_attn.";
     let m = |k: &str| &t[&format!("{q}{k}_proj.weight")];
-    for (a,b) in [("q","k"),("k","v")] {
+    for (a, b) in [("q", "k"), ("k", "v")] {
         assert_eq!(m(a).offset + m(a).bytes, m(b).offset);
     }
     Ok(())
@@ -93,26 +100,40 @@ fn official_payload_layout() -> Result<()> {
 
 #[test]
 fn tokenizer_matches_tiktoken_when_inputs_available() -> Result<()> {
-    let (Some(hf),Some(model)) = (std::env::var_os("Q"), std::env::var_os("MODEL")) else {
+    let (Some(hf), Some(model)) = (std::env::var_os("Q"), std::env::var_os("MODEL")) else {
         return Ok(());
     };
     let a = tokenizer(Path::new(&hf))?;
     let b = tokenizer(Path::new(&model))?;
     assert_eq!(a.special_tokens(), b.special_tokens());
     for id in 0..248_320 {
-        assert_eq!(a.decode_single_token_bytes(id), b.decode_single_token_bytes(id));
+        assert_eq!(
+            a.decode_single_token_bytes(id),
+            b.decode_single_token_bytes(id)
+        );
     }
-    for msg in ["你好，四视图。", "<|im_start|>user\nHi! 🦊\n<|im_end|>", "x\n   🐈 42"] {
-        assert_eq!(a.tokenize_segment(msg,true), b.tokenize_segment(msg,true));
+    for msg in [
+        "你好，四视图。",
+        "<|im_start|>user\nHi! 🦊\n<|im_end|>",
+        "x\n   🐈 42",
+    ] {
+        assert_eq!(a.tokenize_segment(msg, true), b.tokenize_segment(msg, true));
     }
     Ok(())
 }
 
 #[test]
 fn direct_ranges_skip_the_header_and_ple_only() -> Result<()> {
-    let range = |pos, len| Extent {
-        shard: 0, src: 123, dest: pos, len, check: Kind::F32,
-    }.device_offset(4096, 8192);
+    let range = |pos, len| {
+        Extent {
+            shard: 0,
+            src: 123,
+            dest: pos,
+            len,
+            check: Kind::F32,
+        }
+        .device_offset(4096, 8192)
+    };
     assert_eq!(range(DATA_START, 16)?, Some(0));
     assert_eq!(range(DATA_START + 4080, 16)?, Some(4080));
     assert_eq!(range(DATA_START + 4096, 16)?, None);

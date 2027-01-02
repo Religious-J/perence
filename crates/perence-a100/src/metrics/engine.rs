@@ -8,6 +8,7 @@ pub(crate) struct Engine {
     waiting: AtomicU64,
     waiting_vision: AtomicU64,
     blocked_kv: AtomicU64,
+    kv_pauses: AtomicU64,
     blocked_vision: AtomicU64,
     oldest_waiting_us: AtomicU64,
     oldest_prefill_us: AtomicU64,
@@ -33,6 +34,7 @@ pub(crate) struct Engine {
     first_dispatch: Histogram,
     resume: Histogram,
     steps: [Histogram; 3],
+    lexical: [Histogram; 3],
 }
 
 #[cfg(any(test, feature = "native"))]
@@ -114,6 +116,10 @@ impl Engine {
         hist.observe(wait.as_micros() as u64);
     }
 
+    pub(crate) fn kv_hold(&self) {
+        self.kv_pauses.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn deferred(&self) {
         self.deferrals.fetch_add(1, Relaxed);
     }
@@ -122,13 +128,22 @@ impl Engine {
         self.evictions.fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn step(&self, sequences: usize, prompt: usize, elapsed: std::time::Duration) {
+    pub(crate) fn step(
+        &self,
+        sequences: usize,
+        prompt: usize,
+        elapsed: std::time::Duration,
+        lexical: Option<std::time::Duration>,
+    ) {
         let kind = match (sequences, prompt) {
             (0, _) => 0,
             (_, 0) => 2,
             _ => 1,
         };
         self.steps[kind].observe(elapsed.as_micros() as u64);
+        if let Some(duration) = lexical {
+            self.lexical[kind].observe(duration.as_micros() as u64);
+        }
         self.prompt.fetch_add(prompt as u64, Relaxed);
         self.sequences.fetch_add(sequences as u64, Relaxed);
     }
@@ -261,6 +276,12 @@ impl Engine {
         );
         counter(
             t,
+            "kv_admission_pauses_total",
+            "Worker iterations that stopped admission to let an older KV reservation fit.",
+            &self.kv_pauses,
+        );
+        counter(
+            t,
             "prefill_deferrals_total",
             "Decode steps explicitly prioritized over eligible prefill requests.",
             &self.deferrals,
@@ -299,6 +320,17 @@ impl Engine {
             "prefill_resume_wait_seconds",
             "Time from a partial prefill completing to scheduling its next fragment.",
         );
+        for (h, key) in self.lexical.iter().zip([
+            "prefill_ple_seconds",
+            "mixed_ple_seconds",
+            "decode_ple_seconds",
+        ]) {
+            h.render(
+                t,
+                key,
+                "Host PLE gather time in completed target steps, excluding prefix-only replay.",
+            );
+        }
         for (h, key) in self.steps.iter().zip([
             "prefill_step_seconds",
             "mixed_step_seconds",

@@ -29,6 +29,8 @@ tokio.workspace = true
 zeroize.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 base64.workspace = true
 image.workspace = true
 qwen4-cache.workspace = true

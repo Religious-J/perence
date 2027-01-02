@@ -5,7 +5,7 @@ use super::{
 use crate::metrics::{Lease, Request};
 use axum::{
     Router,
-    body::Bytes,
+    body::{Bytes, HttpBody},
     extract::{FromRequest, Request as Incoming},
     http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER},
     response::Response,
@@ -23,9 +23,17 @@ pub struct Limits {
     pub(super) max_in_flight: usize,
     pub(super) max_preparing: usize,
     pub(super) request_bytes: usize,
+    pub(super) body_budget: u64,
+    pub(super) image_budget: u64,
     pub(super) source_pixels: u64,
+    pub(super) max_seq_len: usize,
+    pub(super) max_output_tokens: usize,
     pub(super) queue_timeout: Duration,
+    pub(super) inference_timeout: Option<Duration>,
     pub(super) worker_timeout: Duration,
+    pub(super) max_http: usize,
+    pub(super) headers: Duration,
+    pub(super) write_idle: Duration,
     pub(super) max_websockets: usize,
     pub(super) ws_idle: Duration,
     pub(super) ws_session_bytes: usize,
@@ -45,11 +53,19 @@ impl Limits {
             max_in_flight,
             max_preparing: max_in_flight.min(16),
             request_bytes: 64 << 20,
+            body_budget: 1 << 30,
+            image_budget: 2 << 30,
             source_pixels: crate::resize::DEFAULT_SOURCE_PIXELS,
+            max_seq_len: usize::MAX,
+            max_output_tokens: usize::MAX,
+            max_http: (max_in_flight * 2).clamp(256, 65536),
+            headers: Duration::from_secs(30),
+            write_idle: Duration::from_secs(30),
             max_websockets: max_in_flight,
             ws_idle: Duration::from_secs(300),
             ws_session_bytes: 64 << 20,
             queue_timeout: Duration::from_millis(queue_timeout_ms),
+            inference_timeout: None,
             worker_timeout: Duration::from_secs(120),
         })
     }
@@ -57,6 +73,27 @@ impl Limits {
     pub(crate) fn for_slots(slots: usize) -> Self {
         Self::new(slots.saturating_mul(5).clamp(1, 65536), 30_000)
             .expect("bounded slot limit and default timeout")
+    }
+
+    /// Limit the pages a single request can reserve without narrowing the
+    /// shared pool. Only an omitted output budget can use a smaller default.
+    pub fn with_token_limits(
+        mut self,
+        capacity: usize,
+        context: usize,
+        output: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=capacity).contains(&context),
+            "max-seq-len must be positive and at most capacity"
+        );
+        anyhow::ensure!(
+            (1..=context).contains(&output),
+            "max-output-tokens must be positive and at most max-seq-len"
+        );
+        self.max_seq_len = context;
+        self.max_output_tokens = output;
+        Ok(self)
     }
 
     /// Bound synchronous work separately from streamed generations. The
@@ -79,9 +116,61 @@ impl Limits {
             (1..=64 << 20).contains(&pixels),
             "max-source-pixels must be in 1..=67108864"
         );
+        anyhow::ensure!(
+            bytes as u64 <= self.body_budget,
+            "max-request-bytes exceeds max-buffered-bytes"
+        );
         self.max_preparing = tasks;
         self.request_bytes = bytes;
         self.source_pixels = pixels;
+        Ok(self)
+    }
+
+    /// Cap raw HTTP inputs while reading, waiting for CPU capacity or
+    /// parsing. Other memory (e.g. resized images) has separate bounds.
+    pub fn with_body_budget(mut self, limit: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (self.request_bytes as u64..=65536u64 * (64 << 20)).contains(&limit),
+            "max-buffered-bytes must cover max-request-bytes and be at most 4 TiB"
+        );
+        self.body_budget = limit;
+        Ok(self)
+    }
+
+    /// Aggregate RGB allocations held after preparation. The separate
+    /// preparation and source-pixel limits bound transient decoder memory.
+    pub fn with_image_budget(mut self, limit: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=4u64 << 40).contains(&limit),
+            "max-image-buffer-bytes must be in 1..=4398046511104"
+        );
+        self.image_budget = limit;
+        Ok(self)
+    }
+
+    /// Transport deadlines apply before admission and during blocked
+    /// socket writes. An active stream has no total response timeout.
+    pub fn with_http(
+        mut self,
+        connections: usize,
+        header_ms: u64,
+        write_ms: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=65536).contains(&connections),
+            "max-http-connections must be in 1..=65536"
+        );
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&header_ms),
+            "header-timeout-ms must be in 1..=86400000"
+        );
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&write_ms),
+            "write-timeout-ms must be in 1..=86400000"
+        );
+        self.max_http = connections;
+        self.headers = Duration::from_millis(header_ms);
+        self.write_idle = Duration::from_millis(write_ms);
         Ok(self)
     }
 
@@ -106,6 +195,17 @@ impl Limits {
         Ok(self)
     }
 
+    /// Optional absolute budget from slot admission to the terminal event.
+    /// Covers long prefills and generation even when tokens keep arriving.
+    pub fn with_inference_timeout(mut self, ms: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            ms <= 86_400_000,
+            "inference-timeout-ms must be in 0..=86400000"
+        );
+        self.inference_timeout = (ms > 0).then(|| Duration::from_millis(ms));
+        Ok(self)
+    }
+
     pub fn with_worker_timeout(mut self, ms: u64) -> anyhow::Result<Self> {
         anyhow::ensure!(
             (1..=86_400_000).contains(&ms),
@@ -124,7 +224,7 @@ impl Limits {
         bind: std::net::IpAddr,
         format: Format,
     ) -> Router {
-        super::observed_router(
+        super::observed_state(
             tok,
             tx,
             max_seq_len,
@@ -133,6 +233,7 @@ impl Limits {
             format,
             (Arc::default(), self),
         )
+        .public_routes(false)
     }
 }
 
@@ -142,7 +243,11 @@ pub(super) enum Input {
 }
 
 enum Payload {
-    Body(HeaderMap, Bytes),
+    Body {
+        headers: HeaderMap,
+        body: Bytes,
+        _lease: crate::metrics::ByteLease,
+    },
     Event(HeaderMap, Value),
 }
 
@@ -150,11 +255,30 @@ impl Input {
     async fn read(self, server: &Arc<Server>) -> Result<Payload, Rejection> {
         Ok(match self {
             Self::Http(req) => {
+                // Use the HTTP body's trusted bound. Chunked bodies reserve
+                // the entire per-request limit before their first read.
+                let hint = req.body().size_hint();
+                let max = server.limits.request_bytes as u64;
+                if hint.lower() > max {
+                    return Err(Rejection::Body(StatusCode::PAYLOAD_TOO_LARGE));
+                }
+                let size = hint.upper().unwrap_or(max).min(max);
+                let lease = server
+                    .metrics
+                    .reserve_body(size, server.limits.body_budget)
+                    .ok_or(Rejection::Overloaded)?;
                 let headers = req.headers().clone();
                 let body = Bytes::from_request(req, server)
                     .await
                     .map_err(|e| Rejection::Body(e.status()))?;
-                Payload::Body(headers, body)
+                if body.len() as u64 > size {
+                    return Err(Rejection::Body(StatusCode::PAYLOAD_TOO_LARGE));
+                }
+                Payload::Body {
+                    headers,
+                    body,
+                    _lease: lease,
+                }
             }
             Self::WebSocket(headers, body) => Payload::Event(headers, body),
         })
@@ -163,11 +287,32 @@ impl Input {
 
 impl Drop for Payload {
     fn drop(&mut self) {
-        if let Self::Body(_, body) = self
+        if let Self::Body { body, .. } = self
             && let Ok(mut raw) = std::mem::take(body).try_into_mut()
         {
             raw.as_mut().zeroize();
         }
+    }
+}
+
+// A realtime generation may combine many frames. Bound the *serialized*
+// request during serialization, including chat history and escaped strings.
+struct EventBody {
+    bytes: Zeroizing<Vec<u8>>,
+    limit: usize,
+}
+
+impl std::io::Write for EventBody {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::Error::other("request body too large"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -177,15 +322,39 @@ impl Payload {
         s: &Server,
         action: Action,
         task: crate::metrics::Preparation,
-    ) -> Result<(Prepared, Generation), String> {
-        let result = match &self {
-            Self::Body(headers, body) => s.prepare(headers, body, action),
+    ) -> Result<(Prepared, Generation), Rejection> {
+        let mut result = match &self {
+            Self::Body { headers, body, .. } => s.prepare(headers, body, action),
             Self::Event(headers, body) => {
-                let raw = Zeroizing::new(serde_json::to_vec(body).map_err(|e| e.to_string())?);
-                s.prepare(headers, &raw, action)
+                let mut raw = EventBody {
+                    bytes: Zeroizing::new(Vec::new()),
+                    limit: s.limits.request_bytes,
+                };
+                serde_json::to_writer(&mut raw, body)
+                    .map_err(|e| Rejection::Invalid(e.to_string()))?;
+                s.prepare(headers, &raw.bytes, action)
             }
-        }?;
-        task.images(&result.0.job.images);
+        }
+        .map_err(Rejection::Invalid)?;
+        let job = &mut result.0.job;
+        task.images(&job.images);
+        // Charge the job before leaving the bounded CPU pool. The network
+        // request may be cancelled while the worker still retains its frames.
+        if !job.images.is_empty() {
+            let bytes = job
+                .images
+                .iter()
+                .map(|f| f.rgb.as_raw().capacity() as u64)
+                .sum();
+            let limit = s.limits.image_budget;
+            job.image_lease = Some(s.metrics.reserve_images(bytes, limit).ok_or_else(|| {
+                if bytes > limit {
+                    Rejection::Invalid("decoded image buffer exceeds the per-server budget".into())
+                } else {
+                    Rejection::Overloaded
+                }
+            })?);
+        }
         Ok(result)
     }
 }
@@ -335,8 +504,7 @@ impl Server {
             data.prepare(&state, action, task)
         })
         .await
-        .map_err(|_| Rejection::Preparation)?
-        .map_err(Rejection::Invalid)?;
+        .map_err(|_| Rejection::Preparation)??;
         let job = &mut prepared.job;
         if prewarm && !job.cache_write {
             return Err(Rejection::Invalid("prewarm requires cache writes".into()));
