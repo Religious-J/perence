@@ -1,0 +1,135 @@
+// Compare the normal HC + combined QKV path with the H20 overlapped verifier.
+// Vary inputs between graph replays to expose dependencies on stale activations.
+#include "check.cuh"
+#define PERENCE_HOPPER
+#include "../kernels/prompt.cuh"
+#include "../kernels/experts.cuh"
+#include "../kernels/history.cuh"
+#include "../kernels/gate.cuh"
+#include "../../perence-a100/kernels/machine.cuh"
+#include "../kernels/bf_decode.cuh"
+#include <cstring>
+#include "../../perence-a100/kernels/routing.cuh"
+#include "../kernels/shared_bf16.cuh"
+
+struct State {
+    float *qkv,*side,*inj,*raw,*aux;
+    BF *packed,*tap;
+    int *ready;
+    explicit State(Device &d):
+        qkv(d.alloc<float>(12288*4+64)),side(d.alloc<float>(640*4+64)),inj(d.alloc<float>(4*4)),
+        raw(d.alloc<float>(2048*4)),aux(d.alloc<float>(8192*4)),
+        packed(d.alloc<BF>(8192*4)),tap(d.alloc<BF>(10240*4)),ready(d.alloc<int>(1)){}
+    void reset(int sentinel){
+        check(cudaMemset(qkv,sentinel,(12288*4+64)*sizeof(float)));
+        check(cudaMemset(side,sentinel,(640*4+64)*sizeof(float)));
+        check(cudaMemset(tap,0,10240*4*sizeof(BF)));
+    }
+};
+template<typename T>
+static void same(const char *s,T *a,T *b,int count) {
+    std::vector<T> aa(count),bb(count);
+    check(cudaMemcpy(aa.data(),a,sizeof(T)*count,cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(bb.data(),b,sizeof(T)*count,cudaMemcpyDeviceToHost));
+    for(int i=0;i<count;++i){
+        if(std::memcmp(&aa[i],&bb[i],sizeof(T)) || !std::isfinite(float(aa[i]))){
+            std::fprintf(stderr,"FAIL %s offset=%d expected=%a got=%a\n",s,i,float(aa[i]),float(bb[i]));
+            std::exit(5);
+        }
+    }
+}
+__global__ void inputs(float *p,int count,int seed){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count){unsigned t=unsigned(i+1)*2654435761u+unsigned(seed*33);p[i]=((int(t>>16)-32768)*0x1p-12f);}
+}
+__global__ void init_w(BF *p,int count,unsigned seed) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count){
+        unsigned t=unsigned(i)+seed;
+        t=((t>>16)^t)*0x45d9f3bu;t=((t>>16)^t)*0x45d9f3bu;
+        p[i]=BF((int(t>>16)-32768)*0x1p-20f);
+    }
+}
+struct Weights {
+    BF *w,*side,*norm,*down,*up,*inject;
+    explicit Weights(Device &d,int seed){
+        auto fill=[&](int n){
+            auto *p=d.alloc<BF>(n);
+            init_w<<<(n+255)/256,256,0,d.stream>>>(p,n,seed++);
+            return p;
+        };
+        w=fill(12288*2048);side=fill(640*2048);norm=fill(8192);
+        down=fill(256*8192);up=fill(256*8192);inject=fill(4*8192);
+    }
+};
+
+__global__ void tap_ref(const float *x,BF *tap){
+    int i=blockIdx.x*256+threadIdx.x;
+    tap[blockIdx.y*10240+i]=BF(x[blockIdx.y*2048+i]);
+}
+
+static void chain(cudaStream_t s,const Weights &w,State z,float *input,int m,int width,bool save,bool fast) {
+    int n=width==64?12288:9216;
+    BF *tap=save?z.tap+3*2048:nullptr;
+    hc80::norm<false><<<dim3(4,m),512,0,s>>>(input,w.norm,z.aux,z.packed,nullptr,nullptr);
+    if(fast) check(cudaMemsetAsync(z.ready,0xab,sizeof(int),s));
+    if(fast) hc80::verify_links(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed,tap,z.ready);
+    else {
+        hc80::apply<false>(s,w.down,w.up,w.inject,z.aux,z.qkv,z.inj,z.raw,m,z.packed);
+        if(tap) tap_ref<<<dim3(8,m),256,0,s>>>(z.raw,tap);
+    }
+    auto *act=z.packed+256*m;
+    if(width) {
+        if(fast) check(hopper::verify_pipeline(s,act,w.w,w.side,z.qkv,z.side,m,n,width));
+        else hopper::verify_qkv<<<(n+width)/8,256,0,s>>>(act,w.w,w.side,z.qkv,z.side,m,n,width);
+    } else {
+        BF *mid=act+m*2048;
+        if(fast) check(hopper::project_verify(s,act,w.side,w.w,z.qkv,mid,m));
+        else hopper::project_shared<hopper::Projection::Both>(s,z.raw,w.side,w.w,z.qkv,mid,m);
+    }
+    check(cudaGetLastError());
+}
+template<class F> static cudaGraphExec_t capture(cudaStream_t s,F f){
+    cudaGraph_t g;cudaGraphExec_t e;
+    check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));f();
+    check(cudaStreamEndCapture(s,&g));check(cudaGraphInstantiate(&e,g,0));check(cudaGraphDestroy(g));
+    return e;
+}
+int main() {
+    Device d;
+    check(cudaStreamCreateWithFlags(&d.stream,cudaStreamNonBlocking));
+    auto s=d.stream;
+    State ref(d),got(d);
+    auto *in=d.alloc<float>(4*8192);
+    Weights w(d,71);
+    check(cudaStreamSynchronize(s));
+    for(int m:{4,2,3}) for(int width:{0,64,128,640}) {
+        for(bool save:{false,true}) {
+            ref.reset(0);got.reset(0);
+            check(cudaDeviceSynchronize());
+            auto run=[&]{
+                chain(s,w,ref,in,m,width,save,false);
+                chain(s,w,got,in,m,width,save,true);
+            };
+            auto e=capture(s,run);
+            for(int seed:{1,2,3,4}) {
+                inputs<<<128,256,0,s>>>(in,m*8192,seed*8192+313);
+                if(seed==1) run();
+                else check(cudaGraphLaunch(e,s));
+                check(cudaStreamSynchronize(s));
+                int ready;
+                check(cudaMemcpy(&ready,got.ready,sizeof(int),cudaMemcpyDeviceToHost));
+                if(ready) return 2;
+                same("QKV or router",ref.qkv,got.qkv,12288*4+64);
+                same("side",ref.side,got.side,640*4+64);
+                same("inj",ref.inj,got.inj,4*m);
+                same("HC FP32",ref.raw,got.raw,2048*m);
+                same("HC BF16",ref.packed+256*m,got.packed+256*m,2048*m);
+                if(!width) same("shared SwiGLU",ref.packed+m*2304,got.packed+m*2304,m*512);
+                same("tap",ref.tap,got.tap,10240*4);
+            }
+            check(cudaGraphExecDestroy(e));
+        }
+        std::printf("PASS m=%d width=%d taps off/on, eager + 3 replays\n",m,width);
+    }
+}

@@ -473,7 +473,17 @@ struct A100Vision {
     void forward(Device &d,int t,int h,int w) {
         using namespace a100_vision;
         auto stream=d.stream;
-        int n=t*h*w;
+        int n=t*h*w,down_rows=n;
+#ifdef PERENCE_HOPPER
+        // On H20 a joint 4304-wide MLP contraction can select a different
+        // cuBLAS reduction tree. Preserve the single-image shape for it
+        // while leaving the other projections and attention batched.
+        if(t>1) {
+            int sms=0;
+            check(cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,0));
+            if(sms==78) down_rows=h*w;
+        }
+#endif
         d.gemm_bf(work,patch.weight,output,n,1152,1536);
         position<<<n,256,0,stream>>>(output,table,patch.bias,res,angles,h,w);
         residual_norm<<<n,128,0,stream>>>(res,nullptr,nullptr,layers[0].first.weight,layers[0].first.bias,hidden);
@@ -485,7 +495,8 @@ struct A100Vision {
             d.gemm_bf(hidden,l.project.weight,output,n,1152,1152);
             residual_norm<<<n,128,0,stream>>>(res,output,l.project.bias,l.second.weight,l.second.bias,hidden);
             expand(d,hidden,l.up,output,work,n);
-            d.gemm_bf(work,l.down.weight,output,n,1152,4304);
+            for(int p=0;p<n;p+=down_rows)
+                d.gemm_bf(work+p*4304,l.down.weight,output+p*1152,down_rows,1152,4304);
             const auto &next=i==26?norm:layers[i+1].first;
             residual_norm<<<n,128,0,stream>>>(res,output,l.down.bias,next.weight,next.bias,hidden);
         }

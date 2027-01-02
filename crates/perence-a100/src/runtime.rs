@@ -29,7 +29,7 @@ pub fn start(format: Format) -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--shortlist N] [--no-graphs] [--timings] [--resume-dir DIR --resume-key FILE]")?);
+    let input = PathBuf::from(args.next().context("usage: SERVER (IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR] [--h8-cache-dir DIR | --direct-safetensors]) [--kv-dtype fp8|bf16] [--port N] [--host IP] [--slots N] [--prefixes N] [--capacity N] [--chunk N] [--active-chunk N] [--draft N] [--draft-model DIR] [--shortlist N] [--no-graphs] [--timings] [--resume-dir DIR --resume-key FILE]")?);
     let directory = input.is_dir();
     ensure!(!directory || format == Format::Fp8, "model directory requires perence-h100");
     let dir = if directory && args.peek().is_none_or(|s| s.starts_with("--")) {
@@ -39,6 +39,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
     };
     let mut cache_dir = None;
     let mut direct = false;
+    let mut draft_model = None;
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 8000u16;
     let mut chunk = 8192;
@@ -65,6 +66,7 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         match flag.as_str() {
             "--h8-cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
             "--direct-safetensors" => direct = true,
+            "--draft-model" => draft_model = Some(PathBuf::from(value()?)),
             "--kv-dtype" => cache = format.cache(Some(&value()?))?,
             "--host" => host = value()?.parse()?,
             "--port" => port = value()?.parse()?,
@@ -99,7 +101,13 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
         "invalid slot, context, chunk or draft settings"
     );
     let draft = cfg.steps != Some(0);
-    ensure!(!official || !draft, "official FP8 image contains only the target, use --draft 0");
+    if draft_model.is_some() {
+        ensure!(direct && directory, "DFlash2 requires --direct-safetensors");
+        ensure!(draft, "DFlash2 requires --draft 1..7");
+        ensure!(shortlist == 0, "DFlash2 requires --shortlist 0");
+    } else {
+        ensure!(!official || !draft, "official FP8 image contains only the target, use --draft 0");
+    }
     // Reject a missing tokenizer or an incompatible CLI before starting a large pack.
     ensure!(!direct || (directory && cache_dir.is_none()),
             "--direct-safetensors requires HF_DIR without --h8-cache-dir");
@@ -134,14 +142,14 @@ async fn run(start: Instant, local_cpus: usize, format: Format) -> Result<()> {
             .transpose()?;
         Ok((tok, vocab, list, vault))
     });
-    let mut dev = Device::open_for(
+    let mut dev = Device::open_with_draft(
         &image,
         cfg.slots + cfg.prefixes,
         cfg.capacity,
         chunk,
         graphs,
         draft,
-        (format, cache),
+        (format, cache, draft_model.as_deref()),
     )?;
     let (tok, vocab, mut list, mut vault) =
         prepared.join().ok().context("tokenizer thread failed")??;

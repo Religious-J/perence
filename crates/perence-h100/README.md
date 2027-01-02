@@ -26,12 +26,55 @@ checkpoint immutable for the entire lifetime of the server. Validate the
 checkpoint during distribution. The direct loader checks layout, scale values
 and file metadata, and skips the full payload checksum.
 
-* Leave `PERENCE_WARM_PLE` unset for on-demand paging. On Linux the direct loader samples one page per segment until it finds a cold page. In this case it requests random-access paging for PLE and prefetches the pages needed by each batch of hashed rows.
+* Leave `PERENCE_WARM_PLE` unset for on-demand paging. On Linux the direct loader samples interior pages of the PLE segments. If a sample is missing it requests random-access paging and prefetches the pages needed by each batch of hashed rows.
+* On H20-3e, the lazy loader can also populate page tables for cached pages in files owned by the service user. One worker overlaps this with weight upload when more than 14 CPUs are available and at least one sampled page is resident. The worker stops at the end of upload. See `ple_resident_pages` in the log. File-backed RSS can increase by up to about 19 GiB. This does not pin the pages. Set `PERENCE_RESIDENT_PLE=0` to skip the worker.
 * The prefetcher tracks hints in a shared bitmap (about 610 KiB with 4 KiB pages). It clears the bitmap after 60 seconds on the next model step. A skipped or unsuccessful hint always falls back to the normal mapped read.
 * Use `PERENCE_COLD_PLE=random` to disable targeted hints while retaining random access advice. Use `PERENCE_COLD_PLE=0` to skip both. These options apply to lazy direct loading. Check the server log for `ple_cold=true` to confirm that the cold path ran.
 * For a user-owned checkpoint, `PERENCE_WARM_PLE=1` preloads about 19 GiB of PLE pages before serving. This can extend startup when the files are cold.
 * Omit `--direct-safetensors` to pack and reuse an official-precision H8 image. Use this mode for persistent session restore. The cache needs about 55 GiB of additional space.
-* The official loader serves the target model only. The separate row-scaled image workflow below also supports a draft model.
+* Packed official H8 images contain only the target. Use direct loading for the official target with a separate DFlash2 checkpoint.
+
+### Speculative decoding with the official FP8 target
+
+Set `DRAFT` to the matching Qwen4-35B-A3B-DFlash2 directory with `config.json`
+and a single BF16 `model.safetensors`. The direct loader validates the draft
+configuration, layer taps and tensor layout before uploading the draft alongside
+the target. The two models share the target's BF16 output head.
+
+```sh
+PERENCE_MOE_SCHEDULE=down target/release/perence-h100 "$MODEL" \
+  --direct-safetensors --host 127.0.0.1 --port 8000 \
+  --draft-model "$DRAFT" --draft 3 --shortlist 0 --prefixes 0 --kv-dtype bf16
+```
+
+Use an explicit draft length from 1 through 7 with the full vocabulary
+(`--shortlist 0`). Omit `--draft-model` and use `--draft 0` for target-only
+decoding. Direct loading does not use an H8 cache or support session restore.
+
+The optimized path is selected automatically for the official block-scaled
+target on a 78-SM H20-3e. At concurrency one, a draft length of 3 gives four
+target rows including the anchor. Short BF16 attention, joined projections
+and the four-row MoE path retain eight routed experts and a BF16 shared
+expert. CUDA graphs use stable, engine-owned staging for greedy requests.
+Other lengths, sampling and FP8 KV use the regular code wherever an
+optimization's preconditions fail.
+
+The split output projection and the packed prompt projection require cuBLAS
+version `130101` to preserve the validated reduction order. The latter also
+requires one full prompt of 256–1,024 rows, divisible by 16. Set
+`PERENCE_H20_VERIFY=0` to disable this round of H20 optimizations including
+resident PLE mapping, while keeping the draft model enabled. Set
+`PERENCE_RESIDENT_PLE=0` to disable just the PLE mapping worker.
+
+Run the CUDA suite on an idle Hopper GPU from the repository root. Use a
+fresh output directory and an existing row-scaled image for the vision and
+upload tests. The production direct path needs no such image.
+
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror -O2 crates/perence-h100/tests/verify_policy.cpp -o /tmp/perence-verify-policy
+/tmp/perence-verify-policy
+python3 crates/perence-a100/scripts/check_cuda.py "$OUT" --hopper --image "$ROW_H8"
+```
 
 ## Row-scaled H8 with DFlash2
 

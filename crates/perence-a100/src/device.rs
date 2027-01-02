@@ -201,6 +201,23 @@ unsafe extern "C" {
     fn cudaGetLastError() -> i32;
 }
 
+#[cfg(target_os = "linux")]
+fn device_sms() -> i32 {
+    unsafe extern "C" {
+        fn cudaDeviceGetAttribute(value: *mut i32, attr: i32, device: i32) -> i32;
+    }
+    // CUDA runtime cudaDevAttrMultiProcessorCount. The native loader checks
+    // the exact device name as well. A failed query disables preparation.
+    const SM_COUNT: i32 = 16;
+    let mut sms = 0;
+    if unsafe { cudaDeviceGetAttribute(&mut sms, SM_COUNT, 0) } == 0 {
+        sms
+    } else {
+        unsafe { cudaGetLastError() };
+        0
+    }
+}
+
 enum Features {
     Pinned(std::ptr::NonNull<u16>, usize),
     Ordinary(Vec<u16>),
@@ -326,7 +343,21 @@ impl Device {
         drafting: bool,
         target: (Format, KvCacheDType),
     ) -> Result<Self> {
-        let (format, cache) = target;
+        Self::open_with_draft(path, slots, capacity, chunk, graphs, drafting, (target.0, target.1, None))
+    }
+
+    pub(crate) fn open_with_draft(
+        path: &Path,
+        slots: usize,
+        capacity: usize,
+        chunk: usize,
+        graphs: bool,
+        drafting: bool,
+        target: (Format, KvCacheDType, Option<&Path>),
+    ) -> Result<Self> {
+        let (format, cache, draft) = target;
+        ensure!(draft.is_none() || (drafting && format == Format::Fp8 && path.is_dir()),
+                "DFlash2 requires --direct-safetensors and --draft 1..7");
         ensure!(
             format == Format::Fp8 || cache == KvCacheDType::BF16,
             "Ampere requires a BF16 cache"
@@ -339,11 +370,11 @@ impl Device {
         };
         ensure!((slots..=8192).contains(&chunk), "invalid batch size");
         ensure!(!drafting || chunk >= 8, "DFlash2 requires at least 8 rows");
-        let image = Input::open(format, path)?;
+        let image = Input::open(format, path, draft)?;
         let table = image.tensor(PLE_TABLE)?;
         let table_offset = table.offset;
         let ngram_lut = if table.kind == Kind::E4M3 {
-            ensure!(!drafting, "official FP8 image contains only the target, use --draft 0");
+            ensure!(!drafting || draft.is_some(), "official FP8 image contains only the target, use --draft 0");
             let bits = u16::from_le_bytes(image.bytes(crate::weights::PLE_SCALE)?.try_into()?);
             let scale = half::bf16::from_bits(bits).to_f32();
             ensure!(scale > 0.0 && scale <= f32::MAX / 448.0, "invalid PLE scale");
@@ -442,14 +473,34 @@ impl Device {
                     crate::resident::overlap_many(&views, true, create)?;
                 } else {
                     let mode = std::env::var("PERENCE_COLD_PLE").unwrap_or_default();
-                    let cold = mode != "0" && crate::resident::cold_ple(&plan.tables);
-                    create()?;
-                    if cold {
-                        let random = crate::resident::random_ple(&plan.tables);
-                        // Start the hint expiry clock after the potentially long GPU upload.
-                        if mode != "random" {
+                    use crate::resident::PleState;
+                    let state = if mode == "0" {
+                        PleState::Cold
+                    } else {
+                        crate::resident::ple_state(&plan.tables)
+                    };
+                    let cold = mode != "0" && state != PleState::Warm;
+                    let random = cold && crate::resident::random_ple(&plan.tables);
+                    let prepare = owned && state != PleState::Cold && state.premap(
+                        &mode,
+                        std::env::var("PERENCE_RESIDENT_PLE").ok().as_deref(),
+                        std::env::var("PERENCE_H20_VERIFY").ok().as_deref(),
+                        device_sms(),
+                    );
+                    if prepare && let Some(mut hints) = crate::cache::PleHints::new(&plan.tables) {
+                        let (result, mapped) = hints.overlap_present(&plan.tables, create);
+                        result?;
+                        eprintln!("ple_resident_pages={mapped}");
+                        if cold {
+                            hint_ple = Some(hints);
+                        }
+                    } else {
+                        create()?;
+                        if cold && mode != "random" {
                             hint_ple = crate::cache::PleHints::new(&plan.tables);
                         }
+                    }
+                    if cold {
                         let active = hint_ple.is_some();
                         eprintln!("ple_cold=true random={random} page_hints={active} dedup={active}");
                     }
@@ -501,7 +552,7 @@ impl Device {
             index_reserved: reserved[1],
         };
         if let Some(stamp) = stamp {
-            direct::check_snapshot(path, stamp)?;
+            direct::check_snapshot(path, draft, stamp)?;
         }
         Ok(device)
     }

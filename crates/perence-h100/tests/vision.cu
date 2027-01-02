@@ -9,8 +9,11 @@
 static void verify_frames(Device &d,A100Vision &v) {
     std::vector<uint8_t> data(2048*16*16*3);
     for(size_t i=0;i<data.size();i++) data[i]=uint8_t(i*29+i*i/259+i/17);
-    for(auto [h,w]:std::array<std::pair<int,int>,12>{{{8,16},{12,12},{14,14},{16,16},{18,18},{16,26},
-                                                      {16,32},{18,32},{20,32},{22,34},{32,30},{32,32}}}){
+    // H20-3e can select a different reduction order for the 4304-wide MLP
+    // when multiple frames are combined, including grids above 512 patches.
+    for(auto [h,w]:std::array<std::pair<int,int>,15>{{{16,34},{8,16},{12,12},{14,14},{16,16},
+                                                      {10,26},{16,20},{18,18},{16,26},{16,32},
+                                                      {18,32},{20,32},{22,34},{32,30},{32,32}}}){
         int n=h*w;
         std::array<a100_vision::Frame,4> frames;
         for(int t=2;t<=4 && t*n<=2048;t++){

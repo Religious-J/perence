@@ -192,9 +192,10 @@ inline void project_quant(cudaStream_t s,const float *raw,const BF *packed,const
     else side_quant<true><<<dim3(n/8+(m<16?m:16),(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
 }
 
-template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false>
+template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false,bool RoundAdd=false,bool BfAdd=false>
 __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ out,
-                     BF *__restrict__ rounded,const float *__restrict__ prev,const float *__restrict__ inj,
+                     BF *__restrict__ rounded,const std::conditional_t<BfAdd,BF,float> *__restrict__ prev,
+                     const float *__restrict__ inj,
                      q4::experts::Reduction reduced={}) {
 #ifdef PERENCE_HOPPER
     if constexpr(!Stats && Groups<=1) cudaTriggerProgrammaticLaunchCompletion();
@@ -209,9 +210,13 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
         previous=load4(prev+b*2048+4*t);
         if constexpr(SplitAdd) {
             // Both K halves are FP32. Preserve the BF16 boundary before the residual.
-            auto hi=load4(prev+2048+4*t);
+            auto hi=load4(prev+(gridDim.y+b)*2048+4*t);
             previous={float(BF(previous.x+hi.x)),float(BF(previous.y+hi.y)),
                       float(BF(previous.z+hi.z)),float(BF(previous.w+hi.w))};
+        } else if constexpr(RoundAdd) {
+            // Round at the same boundary as round_bf16, before residual scaling.
+            previous={float(BF(previous.x)),float(BF(previous.y)),
+                      float(BF(previous.z)),float(BF(previous.w))};
         }
     }
     #pragma unroll
@@ -309,9 +314,10 @@ __global__ void join(const float *partial,BF *low,float *inj) {
 }
 #endif
 
-template<bool Double,bool Fuse=false,bool Packed=false>
+template<bool Double,bool Fuse=false,bool Packed=false,bool Early=false>
 __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ low,const BF *__restrict__ w,
-                   float *__restrict__ out,int m,BF *__restrict__ packed=nullptr,const float *partial=nullptr,float *inj=nullptr) {
+                   float *__restrict__ out,int m,BF *__restrict__ packed=nullptr,const float *partial=nullptr,float *inj=nullptr,
+                   BF *tap=nullptr,int *ready=nullptr) {
 #ifdef PERENCE_HOPPER
     // Allow a dependent projection to start reading its own weights.
     if constexpr(Fuse) cudaTriggerProgrammaticLaunchCompletion();
@@ -336,7 +342,11 @@ __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ l
         uint4 values[4];
         #pragma unroll
         for(int i=0;i<4;i++) values[i]=vec(weights+i*64);
+        // The next projection can prefetch weights while this grid waits
+        // for the reduction. Its activation loads still follow its own wait.
+        if constexpr(Early) cudaTriggerProgrammaticLaunchCompletion();
         cudaGridDependencySynchronize();
+        if constexpr(Early) if(ready && !threadIdx.x && !blockIdx.x) *ready=0;
         #pragma unroll
         for(int i=0;i<4;i++) {
             auto a=vec(input+b*256+k+i*64),v=values[i];
@@ -379,7 +389,11 @@ __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ l
             }
             int at=(j+8*t)*2048+r;
             *reinterpret_cast<float2*>(out+at)={x.x*.25f,x.y*.25f};
-            if constexpr(Packed) *reinterpret_cast<unsigned*>(packed+at)=pair(x.x*.25f,x.y*.25f);
+            if constexpr(Packed) {
+                unsigned bits=pair(x.x*.25f,x.y*.25f);
+                *reinterpret_cast<unsigned*>(packed+at)=bits;
+                if constexpr(Early) if(tap) *reinterpret_cast<unsigned*>(tap+j*10240+r)=bits;
+            }
         }
     }
 }
@@ -415,7 +429,8 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
     auto status=hopper::dependent(s,dim3(inject?5:4,m),64,0,join,buf,scratch,inject?inj:nullptr);
     if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     status=hopper::dependent(s,dim3(256,tiles),256,0,up<Double,false,true>,aux,scratch,up_w,out,m,
-                             scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr));
+                             scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),static_cast<BF*>(nullptr),
+                             static_cast<int*>(nullptr));
     if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 #else
     finish<<<dim3(inject?5:4,m),64,0,s>>>(buf,scratch,inject?inj:nullptr);
@@ -431,13 +446,15 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
 
 inline bool a100_mix(cudaStream_t s,float *res,const BF *w,const BF *down,const BF *up,
                      const BF *inject,float *aux,float *,float *buf,float *inj,float *out,int m,
-                     BF *scratch,const float *previous=nullptr,q4::experts::Reduction reduced={},bool official=false) {
+                     BF *scratch,const float *previous=nullptr,q4::experts::Reduction reduced={},bool official=false,
+                     bool pipeline=false,BF *tap=nullptr) {
     if(m<1 || m>32) return false;
     if(reduced.terms) hc80::apply_experts(s,res,w,aux,scratch,inj,reduced,m);
     else if(previous) hc80::norm<true><<<dim3(4,m),512,0,s>>>(res,w,aux,scratch,previous,inj);
     else hc80::norm<false><<<dim3(4,m),512,0,s>>>(res,w,aux,scratch,nullptr,nullptr);
 #ifdef PERENCE_HOPPER
-    if(official && m==1) hc80::single(s,down,up,inject,aux,buf,inj,out,scratch);
+    if(pipeline) hc80::verify_links(s,down,up,inject,aux,buf,inj,out,m,scratch,tap);
+    else if(official && m==1) hc80::single(s,down,up,inject,aux,buf,inj,out,scratch);
     else
 #endif
     if(m<=8) hc80::apply<false>(s,down,up,inject,aux,buf,inj,out,m,scratch);
@@ -754,14 +771,16 @@ inline void compress(D &d,const BF *down,const BF *inject,const BF *up,float *sc
 #include "../../perence-h100/kernels/compress.cuh"
 #endif
 
-template<class D>
+template<bool BfAdd=false,class D>
 inline void a100_mix_prompt(D &d,float *res,const BF *norm,const BF *down,const BF *up,const BF *inject,
-                            float *aux,float *,float *buf,float *inj,float *out,int m,const float *previous,
+                            float *aux,float *,float *buf,float *inj,float *out,int m,
+                            const std::conditional_t<BfAdd,BF,float> *previous,
                             q4::experts::Reduction reduced={}) {
     int parts=hc80::contiguous(down,inject,up)?hc80::compression_parts(m):0;
     auto normalized=d.bf_input+(parts?m*256:0);
     if(reduced.terms) hc80::apply_experts(d.stream,res,norm,aux,normalized,inj,reduced,m);
-    else if(previous) hc80::norm<true,true><<<dim3(4,m),512,0,d.stream>>>(res,norm,aux,normalized,previous,inj);
+    else if(previous) hc80::norm<true,true,0,false,false,false,BfAdd><<<dim3(4,m),512,0,d.stream>>>(
+        res,norm,aux,normalized,previous,inj);
     else hc80::norm<false,true><<<dim3(4,m),512,0,d.stream>>>(res,norm,aux,normalized,nullptr,nullptr);
     if(m<=1024) {
         hc80::tiled_down(d.stream,d.bf_input,down,inject,buf,m);

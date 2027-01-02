@@ -88,10 +88,144 @@ void decode_qkv(const BF *x,const BF *__restrict__ main_w,
     reinterpret_cast<float2*>(out+col)[t]={float(BF(d.x)),float(BF(d.y))};
 }
 
+// Single-request DFlash2 verification, 2..4 rows from the HC's packed output.
+// Keep hc80::project's K partition, FP32 reduction order and BF16 boundary.
+// Side CTAs run first and compute 16 partials with the same 8 warps as main.
+__global__ __launch_bounds__(256,4)
+void verify_qkv(const BF *__restrict__ x,const BF *__restrict__ main_w,
+                const BF *__restrict__ side_w,float *__restrict__ out,
+                float *__restrict__ aux,int m,int n,int width) {
+    constexpr int K=2048;
+    int t=threadIdx.x,warp=t/32,lane=t%32,row=lane/4,k=warp*32+(lane%4)*8;
+    int col=blockIdx.x*8;
+    auto *a=x+min(row,m-1)*K+k;
+    if(col<width) {
+        auto *b=side_w+(col+row)*K+k;
+        __shared__ float2 partial[16][16];
+        #pragma unroll
+        for(int i=0;i<2;i++) {
+            auto d=hc80::dot<K,16>(a+i*256,b+i*256);
+            if(row<m) partial[warp+i*8][lane]={d.x,d.y};
+        }
+        __syncthreads();
+        if(t<4*m) {
+            auto v=partial[0][t];
+            #pragma unroll 2
+            for(int j=1;j<16;j++) {
+                v.x+=partial[j][t].x;
+                v.y+=partial[j][t].y;
+            }
+            reinterpret_cast<float2*>(aux+row*width+col)[lane%4]={float(BF(v.x)),float(BF(v.y))};
+        }
+        return;
+    }
+    col-=width;
+    auto *b=main_w+(col+row)*K+k;
+    auto d=hc80::reduce<8>(hc80::dot<K,8>(a,b),lane,warp);
+    if(!warp && row<m)
+        reinterpret_cast<float2*>(out+row*n+col)[lane%4]={float(BF(d.x)),float(BF(d.y))};
+}
+
 // Same delta_values as the normal GDN path. Write the GEMM input directly.
 __global__ void delta_pack(const float *raw,const float *x,const BF *norm,BF *packed) {
     int t=blockIdx.x*128+threadIdx.x;
     auto f=delta_values(raw,x,norm,0,4*t);
     reinterpret_cast<uint2*>(packed)[t]={hc80::pair(f.x,f.y),hc80::pair(f.z,f.w)};
+}
+
+// Verify uses the same delta normalization as delta_norm, packing each row
+// directly for the BF16 GEMM instead of materializing an FP32 activation.
+template<class Raw>
+__global__ void delta_pack_rows(const float *raw,const Raw *x,const BF *norm,BF *packed) {
+    int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x;
+    auto f=delta_values(raw,x,norm,row,4*t);
+    reinterpret_cast<uint2*>(packed)[row*1024+t]={hc80::pair(f.x,f.y),hc80::pair(f.z,f.w)};
+}
+
+// The linked GDN grid signals only once QKV (including z) is complete.
+// Compute its independent sigmoid term before waiting for the recurrent output.
+__global__ void overlap_delta(const float *raw,const float *x,const BF *norm,BF *packed) {
+    int row=blockIdx.y,t=blockIdx.x*128+threadIdx.x,offset=t*4;
+    auto z=load4(x+row*12288+8192+offset),w=unpack4(norm+offset%128);
+    z={logistic(z.x),logistic(z.y),logistic(z.z),logistic(z.w)};
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    auto f=load4(raw+row*4096+offset);
+    f=scaled(f,rsqrtf(warp_sum(dot4(f,f))/128.f+1e-6f));
+    reinterpret_cast<uint2*>(packed)[row*1024+t]={
+        hc80::pair(f.x*w.x*z.x,f.y*w.y*z.y),hc80::pair(f.z*w.z*z.z,f.w*w.w*z.w)};
+}
+inline cudaError_t linked_pack(cudaStream_t s,const float *raw,const float *x,const BF *norm,BF *packed) {
+    return dependent(s,dim3(8,4),128,0,overlap_delta,raw,x,norm,packed);
+}
+
+// The hyper-connection produces x and uses the output buffer as scratch.
+// Neither is safe before the wait. The weights are independent.
+__global__ __launch_bounds__(256,4) void verify_pipeline_qkv(const BF *x,const BF *__restrict__ main_w,
+                 const BF *__restrict__ side_w,float *out,float *aux,int m,int n,int width) {
+    constexpr int K=2048;
+    cudaTriggerProgrammaticLaunchCompletion();
+    int t=threadIdx.x,warp=t/32,lane=t%32,row=lane/4,k=warp*32+(lane%4)*8;
+    int col=blockIdx.x*8;
+    auto *a=x+min(row,m-1)*K+k;
+    if(col<width) {
+        auto *b=side_w+(col+row)*K+k;
+        uint4 early[8];
+        #pragma unroll
+        for(int i=0;i<8;i++)early[i]=__ldcs(reinterpret_cast<const uint4*>(b+i*256));
+        cudaGridDependencySynchronize();
+        __shared__ float2 partial[16][16];
+        #pragma unroll
+        for(int i=0;i<2;i++) {
+            float4 d{};
+            #pragma unroll
+            for(int j=0;j<8;j+=2) {
+                auto act=read_activation(a+(i+j)*256);
+                auto w=early[i+j];
+                hc80::mma(d,{act.x,0,act.y,0},w.x,w.y);
+                hc80::mma(d,{act.z,0,act.w,0},w.z,w.w);
+            }
+            if(row<m)partial[warp+i*8][lane]={d.x,d.y};
+        }
+        __syncthreads();
+        if(t<4*m) {
+            auto v=partial[0][t];
+            #pragma unroll 2
+            for(int j=1;j<16;j++) {
+                v.x+=partial[j][t].x;
+                v.y+=partial[j][t].y;
+            }
+            reinterpret_cast<float2*>(aux+row*width+col)[lane%4]={float(BF(v.x)),float(BF(v.y))};
+        }
+        return;
+    }
+    col-=width;
+    auto *b=main_w+(col+row)*K+k;
+    uint4 first[8];
+    #pragma unroll
+    for(int i=0;i<8;i++) first[i]=__ldcs(reinterpret_cast<const uint4*>(b+i*256));
+    cudaGridDependencySynchronize();
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<8;i++) {
+        auto act=read_activation(a+i*256);
+        auto w=first[i];
+        hc80::mma(d,{act.x,0,act.y,0},w.x,w.y);
+        hc80::mma(d,{act.z,0,act.w,0},w.z,w.w);
+    }
+    __shared__ float2 partial[8][16];
+    if(row<m)partial[warp][lane]={d.x,d.y};
+    __syncthreads();
+    if(t>=4*m)return;
+    #pragma unroll
+    for(int i=1;i<8;i++) {
+        d.x+=partial[i][t].x;
+        d.y+=partial[i][t].y;
+    }
+    reinterpret_cast<float2*>(out+row*n+col)[lane%4]={float(BF(d.x)),float(BF(d.y))};
+}
+
+inline cudaError_t verify_pipeline(cudaStream_t s,const BF *x,const BF *w,const BF *side,float *out,
+                                   float *aux,int m,int n,int width) {
+    return dependent(s,(n+width)/8,256,0,verify_pipeline_qkv,x,w,side,out,aux,m,n,width);
 }
 }

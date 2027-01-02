@@ -46,6 +46,8 @@ __device__ __forceinline__ float4 unpack4(const BF *x) {
     return {a.x,a.y,b.x,b.y};
 }
 
+__device__ __forceinline__ float4 load4(const BF *x) {return unpack4(x);}
+
 template<bool Packed=false>
 __global__ void conv_gate(const Row *rows,int len,const float *x,const BF *kernel,float *history,float *y,float *trace=nullptr,const int2 *spans=nullptr) {
     int ch=blockIdx.x*256+threadIdx.x,base=blockIdx.y*len;
@@ -118,7 +120,8 @@ inline void launch_delta(cudaStream_t stream,const Row* rows,int batch,int len,c
     else delta<4,false,Layers><<<dim3(8,32,batch),128,0,stream>>>(rows,len,qkv,ab,a_log,bias,state,y);
 }
 
-__device__ __forceinline__ float4 delta_values(const float *raw,const float *x,const BF *norm,int row,int offset) {
+template<class Raw>
+__device__ __forceinline__ float4 delta_values(const float *raw,const Raw *x,const BF *norm,int row,int offset) {
     auto f=load4(raw+row*4096+offset),z=load4(x+row*12288+8192+offset),w=unpack4(norm+offset%128);
     f=scaled(f,rsqrtf(warp_sum(dot4(f,f))/128.f+1e-6f));
     return {f.x*w.x*logistic(z.x),f.y*w.y*logistic(z.y),f.z*w.z*logistic(z.z),f.w*w.w*logistic(z.w)};

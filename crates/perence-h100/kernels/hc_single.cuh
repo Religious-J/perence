@@ -106,3 +106,49 @@ inline void single(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inje
     if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 }
+
+namespace hc80 {
+// Load the read-only half-tile before the preceding norm produces activations.
+__global__ void verify_down(const BF *x,const BF *w,const BF *inject,float *partial,int m) {
+    int lane=threadIdx.x&31,warp=threadIdx.x/32,b=lane/4;
+    int row=8*blockIdx.x+b,col=blockIdx.y*512+warp*32+(lane%4)*8;
+    auto *a=(row<256?w+row*8192:inject+(b%4)*8192)+col;
+    constexpr int Early=2;
+    uint4 early[Early];
+    #pragma unroll
+    for(int i=0;i<Early;i++) early[i]=__ldcs(reinterpret_cast<const uint4*>(a+i*128));
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto p=fetch16(x+min(b,m-1)*8192+col+i*128);
+        auto v=i<Early?early[i]:__ldcs(reinterpret_cast<const uint4*>(a+i*128));
+        mma(d,{p.x,0,p.y,0},v.x,v.y);
+        mma(d,{p.z,0,p.w,0},v.z,v.w);
+    }
+    d=reduce<4>(d,lane,warp);
+    if(!warp && b<m) {
+        int offset=(b*16+blockIdx.y)*264+8*blockIdx.x+2*(lane%4);
+        *reinterpret_cast<float2*>(partial+offset)={d.x,d.y};
+    }
+}
+
+__global__ void verify_join(const float *partial,BF *low,float *inj) {
+    cudaTriggerProgrammaticLaunchCompletion();
+    cudaGridDependencySynchronize();
+    finish_row(partial,low,inj);
+}
+
+inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inject,
+                         float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap,int *ready=nullptr) {
+    auto grid=dim3(inject?33:32,16);
+    auto st=hopper::dependent(s,grid,128,0,verify_down,scratch,down_w,inject,buf,m);
+    if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+    st=hopper::dependent(s,dim3(inject?5:4,m),64,0,verify_join,buf,scratch,inject?inj:nullptr);
+    if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+    st=hopper::dependent(s,256,256,0,up<false,false,true,true>,aux,scratch,up_w,out,m,
+                         scratch+256*m,static_cast<const float*>(nullptr),static_cast<float*>(nullptr),tap,ready);
+    if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+}
+}

@@ -1,0 +1,56 @@
+// Exercise both the original Device path and the fused DFlash2 verifier.
+#include "check.cuh"
+#define PERENCE_HOPPER
+#include "../kernels/prompt.cuh"
+#include "../kernels/experts.cuh"
+#include "../kernels/history.cuh"
+#include "../kernels/gate.cuh"
+#include "../../perence-a100/kernels/machine.cuh"
+#include "../kernels/bf_decode.cuh"
+
+static void exact(const char *name,const Buffer<float> &ref,const Buffer<float> &got,
+                  int used,int m,int n) {
+    for(size_t i=0;i<ref.n;i++) {
+        if(!std::isfinite(ref.p[i]) || (i>=size_t(used) && ref.p[i]!=-123.25f)
+            || std::memcmp(ref.p+i,got.p+i,sizeof(float))) {
+            std::fprintf(stderr,"%s m=%d n=%d i=%zu ref=%a got=%a\n",
+                         name,m,n,i,ref.p[i],got.p[i]);
+            std::exit(3);
+        }
+    }
+}
+
+int main() {
+    constexpr int k=2048;
+    Device d;
+    Buffer<BF> w(12288*k),side(640*k);
+    for(size_t i=0;i<w.n;i++) w[i]=BF(sample(7*i+3));
+    for(size_t i=0;i<side.n;i++) side[i]=BF(sample(11*i+1));
+    Buffer<float> x(4*k);
+    Buffer<BF> packed(4*(k+256));
+    d.bf_input=d.alloc<BF>(4*(k+256));
+    for(int m:{2,3,4}) for(int width:{64,128,640}) {
+        int n=width==64?12288:9216;
+        const BF *s=side.p+(640-width)*k;
+        Matrix mat{nullptr,nullptr,n,k,false,w.p};
+        Buffer<float> ref(m*n+16),got(m*n+16),aux(m*width+16),base(m*width+16);
+        for(int seed:{1,2,3}) {
+            for(int i=0;i<m*k;i++) x[i]=sample(293*i+seed*37+m)*std::ldexp(1.f,seed*(i%5-2));
+            for(auto *p:{&ref,&got,&aux,&base}) std::fill_n(p->p,p->n,-123.25f);
+            std::fill_n(got.p,m*n,NAN);
+            std::fill_n(aux.p,m*width,NAN);
+            // The HC output stores both FP32 and its paired BF16 conversion.
+            for(int i=0;i<m*k;i++) packed[256*m+i]=BF(x[i]);
+            check_cuda(cudaMemcpy(d.bf_input+256*m,packed.p+256*m,m*k*sizeof(BF),cudaMemcpyDefault));
+            a100_project(d,x.p,s,base.p,m,width);
+            round_bf16<<<(m*width+255)/256,256>>>(base.p,m*width);
+            d.linear(x.p,mat,ref.p,m);
+            hopper::verify_qkv<<<(n+width)/8,256>>>(packed.p+256*m,w.p,s,got.p,aux.p,m,n,width);
+            check_cuda(cudaGetLastError());
+            check_cuda(cudaDeviceSynchronize());
+            exact("main",ref,got,m*n,m,n);
+            exact("side",base,aux,m*width,m,width);
+        }
+        std::printf("PASS m=%d n=%d side=%d seeds=3 bitwise+canary\n",m,n,width);
+    }
+}
