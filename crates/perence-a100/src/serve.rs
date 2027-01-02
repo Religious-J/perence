@@ -15,7 +15,10 @@ use crate::{
     cache::PAGE,
     device::{Device, Output, Prompt},
     http::{Action, Event, Job},
-    policy::{MappingReuse, PrefillSchedule, Prefixes, PromptBurst, active_budget, intermediate},
+    policy::{
+        MappingReuse, PrefillSchedule, Prefixes, PromptBurst, PromptWindow, active_budget,
+        intermediate,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -91,7 +94,7 @@ pub struct Worker {
     cache: Prefixes,
     clock: usize,
     schedule: PrefillSchedule,
-    burst_enabled: bool,
+    prompt_window: PromptWindow,
     pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
@@ -122,7 +125,7 @@ impl Worker {
             waiting: VecDeque::new(),
             clock: 0,
             schedule: PrefillSchedule::Legacy,
-            burst_enabled: false,
+            prompt_window: PromptWindow::Disabled,
             cfg,
         }
     }
@@ -135,7 +138,7 @@ impl Worker {
             crate::device::device_sms(),
             self.cfg.active_chunk,
         );
-        self.burst_enabled = self.schedule.use_burst(
+        self.prompt_window = self.schedule.prompt_window(
             self.dev.h20_large_batch(),
             self.cfg.steps,
             std::env::var_os("PERENCE_H20_BURST").as_deref(),
@@ -386,28 +389,25 @@ impl Worker {
         let schedule = pending.iter().fold(self.schedule, |schedule, (_, s)| {
             schedule.with_prompt(s.prompt, s.job.visual.is_some() || !s.job.images.is_empty())
         });
-        let burst = if self.burst_enabled {
-            schedule.burst(
-                self.active.len(),
-                space,
-                pending.iter().map(|(_, s)| {
-                    if s.job.action == Action::Generate
-                        && self.dev.position(s.slot) == 0
-                        && !s.cuts.iter().any(|&c| c > 0 && c < s.prompt)
-                    {
-                        s.prompt
-                    } else {
-                        0
-                    }
-                }),
-                self.active
-                    .iter()
-                    .filter(|s| s.decoding() && !s.done && !s.cancelled())
-                    .map(Session::left),
-            )
-        } else {
-            None
-        };
+        let burst = schedule.burst(
+            self.prompt_window,
+            self.active.len(),
+            space,
+            pending.iter().map(|(_, s)| {
+                if s.job.action == Action::Generate
+                    && self.dev.position(s.slot) == 0
+                    && !s.cuts.iter().any(|&c| c > 0 && c < s.prompt)
+                {
+                    s.prompt
+                } else {
+                    0
+                }
+            }),
+            self.active
+                .iter()
+                .filter(|s| s.decoding() && !s.done && !s.cancelled())
+                .map(Session::left),
+        );
         if let Some((decoding, at)) = mixed
             && self.defer_prefill(decoding, at, &pending, burst)
         {

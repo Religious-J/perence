@@ -1,3 +1,4 @@
+use perence_a100::policy::PromptWindow;
 use perence_a100::policy::{Prefixes, Proposal, decide, prefill_end, vision_positions};
 use qwen4_server::qwen4_sampler::TokenDistribution;
 use qwen4_server::qwen4_tokenizer::IMAGE_PAD_ID;
@@ -21,15 +22,74 @@ fn h20_keeps_the_pair_window_for_target_only_unless_explicitly_enabled() {
 
     for draft in [None, Some(0), Some(1), Some(3), Some(7)] {
         let enabled = Some(OsStr::new("1"));
-        assert_eq!(H20.use_burst(true, draft, None), draft != Some(0));
-        assert!(H20.use_burst(true, draft, enabled));
+        assert_eq!(
+            H20.prompt_window(true, draft, None),
+            if draft == Some(0) {
+                PromptWindow::Disabled
+            } else {
+                PromptWindow::Bounded
+            }
+        );
+        assert_eq!(
+            H20.prompt_window(true, draft, enabled),
+            PromptWindow::Expanded
+        );
         for flag in ["", "0", "invalid", "01"] {
-            assert!(!H20.use_burst(true, draft, Some(OsStr::new(flag))));
+            assert_eq!(
+                H20.prompt_window(true, draft, Some(OsStr::new(flag))),
+                PromptWindow::Disabled
+            );
         }
         for flag in [None, enabled] {
-            assert!(!Legacy.use_burst(true, draft, flag));
-            assert!(!H20.use_burst(false, draft, flag));
+            assert_eq!(
+                Legacy.prompt_window(true, draft, flag),
+                PromptWindow::Disabled
+            );
+            assert_eq!(
+                H20.prompt_window(false, draft, flag),
+                PromptWindow::Disabled
+            );
         }
+    }
+}
+
+#[test]
+fn h20_serves_a_full_window_promptly_without_changing_its_shape() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    use perence_a100::policy::PromptWindow::{Bounded, Disabled};
+    let age = Duration::from_millis;
+    for c in [24, 32, 64] {
+        for w in (528..=1024).step_by(16) {
+            for n in 1..6 {
+                let limit = 2048 / w;
+                for remaining in [None, Some(1), Some(12), Some(13), Some(2048)] {
+                    let group = H20.burst(Bounded, c, 2048, vec![w; n], remaining).unwrap();
+                    assert_eq!(group.rows(), n.min(limit) * w);
+                    assert_eq!(group.defer(0, age(0)), n < limit);
+                    assert_eq!(group.defer(23, age(39)), n < limit);
+                    assert!(!group.defer(24, age(0)));
+                    assert!(!group.defer(0, age(40)));
+                }
+            }
+        }
+    }
+    for a in [
+        [1024, 768],
+        [0, 1024],
+        [528, 0],
+        [512, 512],
+        [1023, 1023],
+        [1040, 1040],
+    ] {
+        assert!(H20.burst(Bounded, 32, 8192, a, [10]).is_none());
+    }
+    for (sch, window, c, room) in [
+        (H20, Disabled, 64, 8192),
+        (H20, Bounded, 23, 8192),
+        (H20, Bounded, 32, 2047),
+        (Legacy, Bounded, 32, 8192),
+    ] {
+        assert!(sch.burst(window, c, room, [1024; 4], [12]).is_none());
     }
 }
 
@@ -460,8 +520,15 @@ fn h20_packs_complete_prompts_in_space_left_by_verification() {
 #[test]
 fn h20_burst_is_bounded_by_slots_space_and_complete_uniform_prompts() {
     use perence_a100::policy::PrefillSchedule::{H20, Legacy};
-    let initial =
-        |live, space, widths: &[usize]| H20.burst(live, space, widths.iter().copied(), []);
+    let initial = |live, space, widths: &[usize]| {
+        H20.burst(
+            PromptWindow::Expanded,
+            live,
+            space,
+            widths.iter().copied(),
+            [],
+        )
+    };
     for c in [24, 32, 64] {
         for (room, count, rows) in [
             (8192, 16, 4096),
@@ -476,7 +543,15 @@ fn h20_burst_is_bounded_by_slots_space_and_complete_uniform_prompts() {
         assert_eq!(initial(c, 8192, &[768; 5]).unwrap().rows(), 3072);
         assert_eq!(initial(c, 8192, &[528; 8]).unwrap().rows(), 2112);
         for (remaining, count) in [([99, 13], 3), ([12, 128], 2), ([50, 1], 2)] {
-            let group = H20.burst(c, 8192 - c * 4, [1024; 8], remaining).unwrap();
+            let group = H20
+                .burst(
+                    PromptWindow::Expanded,
+                    c,
+                    8192 - c * 4,
+                    [1024; 8],
+                    remaining,
+                )
+                .unwrap();
             assert_eq!(group.rows(), count * 1024);
         }
     }
@@ -494,7 +569,11 @@ fn h20_burst_is_bounded_by_slots_space_and_complete_uniform_prompts() {
         assert!(initial(64, 8192, w).is_none());
     }
     assert!(initial(64, 3071, &[1024; 4]).is_none());
-    assert!(Legacy.burst(64, 8192, [1024; 4], [1]).is_none());
+    assert!(
+        Legacy
+            .burst(PromptWindow::Expanded, 64, 8192, [1024; 4], [1])
+            .is_none()
+    );
 }
 
 #[test]
@@ -502,7 +581,10 @@ fn h20_releases_full_packs_and_bounds_extra_decode_steps_at_the_tail() {
     use perence_a100::policy::PrefillSchedule::H20;
     use std::time::Duration;
     let us = Duration::from_micros;
-    let refill = |n, left| H20.burst(64, 8192, vec![1024; n], [123, left]).unwrap();
+    let refill = |n, left| {
+        H20.burst(PromptWindow::Expanded, 64, 8192, vec![1024; n], [123, left])
+            .unwrap()
+    };
     assert!(!refill(4, 13).defer(0, us(0)));
     assert!(!refill(3, 13).defer(0, us(0)));
     assert!(refill(2, 13).defer(0, us(39_999)));
@@ -515,7 +597,12 @@ fn h20_releases_full_packs_and_bounds_extra_decode_steps_at_the_tail() {
         assert!(!batch.defer(24, us(1)));
         assert!(!batch.defer(5, us(160_000)));
     }
-    assert_eq!(H20.burst(32, 8192, [1024; 32], []).unwrap().rows(), 4096);
+    assert_eq!(
+        H20.burst(PromptWindow::Expanded, 32, 8192, [1024; 32], [])
+            .unwrap()
+            .rows(),
+        4096
+    );
 }
 
 #[test]
