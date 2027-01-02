@@ -1,0 +1,97 @@
+#pragma once
+
+namespace hopper {
+
+// The preceding grid writes x. Keep its loads coherent and after the
+// dependency wait even under nvcc's read-only cache optimization.
+__device__ __forceinline__ uint4 read_activation(const BF *p) {
+    uint4 v;
+    asm volatile("ld.global.ca.v4.b32 {%0,%1,%2,%3},[%4];"
+                 :"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(p):"memory");
+    return v;
+}
+
+// The hyper-connection already wrote a packed BF16 row. Each CTA computes
+// eight columns from that row. Keep the exact K partition and FP32 sum order
+// of hc80::project: 8 partials for the main weights, 16 for the side weights.
+template<int Main>
+__global__ __launch_bounds__(256,4)
+void decode_qkv(const BF *x,const BF *__restrict__ main_w,
+                const BF *__restrict__ side_w,float *__restrict__ out,
+                float *__restrict__ aux) {
+    constexpr int K=2048;
+    int t=threadIdx.x,warp=t/32,lane=t%32,k=warp*32+(lane%4)*8;
+    // Schedule the smaller, longer side reduction first. The main weights
+    // have eight 16-byte loads per thread, all independent of the input.
+    int col=blockIdx.x*8+Main;
+    if(col>=gridDim.x*8) col-=gridDim.x*8;
+    auto *a=x+k;
+    if(col>=Main) {
+        col-=Main;
+        auto *b=side_w+(col+lane/4)*K+k;
+        uint4 side[8];
+        #pragma unroll
+        for(int j=0;j<8;j++) side[j]=__ldcs(reinterpret_cast<const uint4*>(b+j*256));
+        cudaGridDependencySynchronize();
+        __shared__ float2 part[16][4];
+        #pragma unroll
+        for(int i=0;i<2;i++) {
+            float4 d{};
+            #pragma unroll
+            for(int j=0;j<K;j+=512) {
+                auto act=read_activation(a+i*256+j);
+                auto w=side[i+j/256];
+                hc80::mma(d,{act.x,0,act.y,0},w.x,w.y);
+                hc80::mma(d,{act.z,0,act.w,0},w.z,w.w);
+            }
+            if(lane<4) part[warp+i*8][lane]={d.x,d.y};
+        }
+        __syncthreads();
+        if(t<4) {
+            auto v=part[0][t];
+            #pragma unroll 2
+            for(int j=1;j<16;j++) {
+                v.x+=part[j][t].x;
+                v.y+=part[j][t].y;
+            }
+            reinterpret_cast<float2*>(aux+col)[t]={float(BF(v.x)),float(BF(v.y))};
+        }
+        return;
+    }
+
+    // Stream the weights. They are consumed once per token.
+    auto *b=main_w+(col+lane/4)*K+k;
+    // Only the weights are independent of the preceding hyper-connection.
+    constexpr int Early=8;
+    uint4 first[Early];
+    #pragma unroll
+    for(int i=0;i<Early;i++) first[i]=__ldcs(reinterpret_cast<const uint4*>(b+i*256));
+    cudaGridDependencySynchronize();
+    float4 d{};
+    #pragma unroll
+    for(int i=0;i<K/256;i++) {
+        auto act=read_activation(a+i*256);
+        auto w=first[i];
+        hc80::mma(d,{act.x,0,act.y,0},w.x,w.y);
+        hc80::mma(d,{act.z,0,act.w,0},w.z,w.w);
+    }
+    // Only the first four lanes contain this token's eight outputs.
+    __shared__ float2 partial[8][4];
+    if(lane<4) partial[warp][lane]={d.x,d.y};
+    __syncthreads();
+    if(t>=4) return;
+    #pragma unroll
+    for(int i=1;i<8;i++) {
+        d.x+=partial[i][t].x;
+        d.y+=partial[i][t].y;
+    }
+    reinterpret_cast<float2*>(out+col)[t]={float(BF(d.x)),float(BF(d.y))};
+}
+
+// Same delta_values as the normal GDN path. Write the GEMM input directly.
+__global__ void delta_pack(const float *raw,const float *x,const BF *norm,BF *packed) {
+    int t=blockIdx.x*128+threadIdx.x;
+    auto f=delta_values(raw,x,norm,0,4*t);
+    reinterpret_cast<uint2*>(packed)[t]={hc80::pair(f.x,f.y),hc80::pair(f.z,f.w)};
+}
+}

@@ -1215,8 +1215,9 @@ __global__ void grouped(const Row *__restrict__ rows,const int *__restrict__ pag
     }
 }
 
+template<class Out>
 __global__ void merge(const Row *rows,const float *qkv,const float *partial,
-                      const float2 *stats,float *out,int parts) {
+                      const float2 *stats,Out *out,int parts) {
     int t=threadIdx.x,r=blockIdx.x;
     int count=rows[r/16].pos+1,n=min(split_count(count,parts),(count+15)/16);
     __shared__ float scales[32];
@@ -1236,9 +1237,9 @@ __global__ void merge(const Row *rows,const float *qkv,const float *partial,
     out[r*256+t]=x*logistic(qkv[(r/16)*9216+(r%16)*512+256+t]);
 }
 
-template<class Cache>
+template<class Cache,class Out>
 inline void split_grouped(cudaStream_t stream,const Row *rows,const int *pages,const float *qkv,
-                          const float *query,Cache cache,const int *top,float *out,int m,float *scratch,int parts=0) {
+                          const float *query,Cache cache,const int *top,Out *out,int m,float *scratch,int parts=0) {
     if(!parts) parts=std::min(32,480/m);
     float2 *stats=reinterpret_cast<float2*>(scratch+m*16*parts*256);
     grouped<true><<<dim3(m*2,parts),32,0,stream>>>(rows,pages,qkv,query,cache,top,scratch,stats);

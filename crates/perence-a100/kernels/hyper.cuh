@@ -1,5 +1,6 @@
 #pragma once
 #include "block.cuh"
+#include "bf_dot.cuh"
 #include "target.cuh"
 #ifdef PERENCE_HOPPER
 #include "../../perence-h100/kernels/links.cuh"
@@ -13,68 +14,6 @@ namespace hc80 {
 __device__ __forceinline__ BF gate(float x) {
     float v=x*.25f;
     return BF(v*sigmoid(v));
-}
-
-__device__ __forceinline__ unsigned pair(float x,float y) {
-    auto p=__floats2bfloat162_rn(x,y);
-    return *reinterpret_cast<unsigned*>(&p);
-}
-
-__device__ __forceinline__ uint4 vec(const BF *p) {
-    return *reinterpret_cast<const uint4*>(p);
-}
-
-__device__ __forceinline__ uint4 vec(const float *p) {
-    auto a=load4(p),b=load4(p+4);
-    return {pair(a.x,a.y),pair(a.z,a.w),pair(b.x,b.y),pair(b.z,b.w)};
-}
-
-__device__ __forceinline__ void mma(float4 &d,uint4 a,unsigned x,unsigned y) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        :"+f"(d.x),"+f"(d.y),"+f"(d.z),"+f"(d.w)
-        :"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(x),"r"(y));
-}
-
-template<int K,int W,bool Double=false,class T>
-__device__ __forceinline__ float4 dot(const T *x,const BF *w,const T *extra=nullptr) {
-    float4 d{};
-    #pragma unroll
-    for(int i=0;i<K/W/32;i++) {
-        int q=32*i*W;
-        auto a=vec(x+q),b=vec(w+q);
-        uint4 c{};
-        if constexpr(Double) c=vec(extra+q);
-        mma(d,{a.x,c.x,a.y,c.y},b.x,b.y);
-        mma(d,{a.z,c.z,a.w,c.w},b.z,b.w);
-    }
-    return d;
-}
-
-template<int W,bool Double=false>
-__device__ __forceinline__ float4 reduce(float4 d,int lane,int warp) {
-    __shared__ float2 lo[W][32];
-    lo[warp][lane]={d.x,d.y};
-    if constexpr(Double) {
-        __shared__ float2 hi[W][32];
-        hi[warp][lane]={d.z,d.w};
-        __syncthreads();
-        if(!warp) {
-            #pragma unroll
-            for(int i=1;i<W;i++) {
-                d.z+=hi[i][lane].x;
-                d.w+=hi[i][lane].y;
-            }
-        }
-    } else __syncthreads();
-    if(!warp) {
-        #pragma unroll
-        for(int i=1;i<W;i++){
-            d.x+=lo[i][lane].x;
-            d.y+=lo[i][lane].y;
-        }
-    }
-    return d;
 }
 
 template<int K,int W,bool Double,class T>
@@ -253,7 +192,7 @@ inline void project_quant(cudaStream_t s,const float *raw,const BF *packed,const
     else side_quant<true><<<dim3(n/8+(m<16?m:16),(m+15)/16),512,0,s>>>(packed,w,y,m,n,raw,q,xs,tap);
 }
 
-template<bool Add,bool Stats=false,int Groups=0,bool Packed=false>
+template<bool Add,bool Stats=false,int Groups=0,bool Packed=false,bool SplitAdd=false>
 __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ out,
                      BF *__restrict__ rounded,const float *__restrict__ prev,const float *__restrict__ inj,
                      q4::experts::Reduction reduced={}) {
@@ -266,7 +205,15 @@ __global__ void norm(float *__restrict__ x,const BF *__restrict__ w,float *__res
     __shared__ float sums[count][16];
     float4 rows[count],previous{};
     if constexpr(Groups!=0) previous=reduced.sum_at<Packed>(b,t,gridDim.y);
-    else if constexpr(Add) previous=load4(prev+b*2048+4*t);
+    else if constexpr(Add) {
+        previous=load4(prev+b*2048+4*t);
+        if constexpr(SplitAdd) {
+            // Both K halves are FP32. Preserve the BF16 boundary before the residual.
+            auto hi=load4(prev+2048+4*t);
+            previous={float(BF(previous.x+hi.x)),float(BF(previous.y+hi.y)),
+                      float(BF(previous.z+hi.z)),float(BF(previous.w+hi.w))};
+        }
+    }
     #pragma unroll
     for(int j=0;j<count;j++) {
         int k=head+j,base=b*8192+k*2048+4*t;
@@ -365,6 +312,10 @@ __global__ void join(const float *partial,BF *low,float *inj) {
 template<bool Double,bool Fuse=false,bool Packed=false>
 __global__ void up(const float *__restrict__ normalized,const BF *__restrict__ low,const BF *__restrict__ w,
                    float *__restrict__ out,int m,BF *__restrict__ packed=nullptr,const float *partial=nullptr,float *inj=nullptr) {
+#ifdef PERENCE_HOPPER
+    // Allow a dependent projection to start reading its own weights.
+    if constexpr(Fuse) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     if constexpr(Fuse) m=1;
     int warp=threadIdx.x/32,lane=threadIdx.x%32,group=lane/4,strand=warp/2,part=warp%2;
     int k=part*32+(lane%4)*8,j=blockIdx.y*(Double?16:8)+group,r=8*blockIdx.x+2*(lane%4);
@@ -474,13 +425,21 @@ inline void apply(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *injec
 
 }
 
+#ifdef PERENCE_HOPPER
+#include "../../perence-h100/kernels/hc_single.cuh"
+#endif
+
 inline bool a100_mix(cudaStream_t s,float *res,const BF *w,const BF *down,const BF *up,
                      const BF *inject,float *aux,float *,float *buf,float *inj,float *out,int m,
-                     BF *scratch,const float *previous=nullptr,q4::experts::Reduction reduced={}) {
+                     BF *scratch,const float *previous=nullptr,q4::experts::Reduction reduced={},bool official=false) {
     if(m<1 || m>32) return false;
     if(reduced.terms) hc80::apply_experts(s,res,w,aux,scratch,inj,reduced,m);
     else if(previous) hc80::norm<true><<<dim3(4,m),512,0,s>>>(res,w,aux,scratch,previous,inj);
     else hc80::norm<false><<<dim3(4,m),512,0,s>>>(res,w,aux,scratch,nullptr,nullptr);
+#ifdef PERENCE_HOPPER
+    if(official && m==1) hc80::single(s,down,up,inject,aux,buf,inj,out,scratch);
+    else
+#endif
     if(m<=8) hc80::apply<false>(s,down,up,inject,aux,buf,inj,out,m,scratch);
     else if(m<24) hc80::apply<true>(s,down,up,inject,aux,buf,inj,out,m,scratch);
     else hc80::apply<true,true>(s,down,up,inject,aux,buf,inj,out,m,scratch);

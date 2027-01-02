@@ -333,7 +333,13 @@ inline cudaError_t quarter(cudaStream_t stream,const int8_t *x,const float *xs,c
 inline bool wide_panel(int m,int n,int k) {
     if(n%128 || n<2048 || n>12288 || k<1024) return false;
     if(m>1024) return true;
-    constexpr int sms=132;
+    // The single-device engine always uses visible device 0. Cache the SM
+    // count so decoding and CUDA graph replays don't query it per projection.
+    static const int sms=[] {
+        int count=0;
+        return cudaDeviceGetAttribute(&count,cudaDevAttrMultiProcessorCount,0)==cudaSuccess ? count : 0;
+    }();
+    if(sms<=0) return false;
     int panels=((m+63)/64)*(n/128);
     return (panels+3*sms-1)/(3*sms)<(2*panels+4*sms-1)/(4*sms);
 }

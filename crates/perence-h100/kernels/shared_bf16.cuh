@@ -1,0 +1,217 @@
+#pragma once
+
+#include <cuda/atomic>
+#include <cstdlib>
+#include <cstring>
+
+namespace hopper {
+
+enum class Schedule { Serial, Stream, Cta, Down, Split };
+
+struct SharedSchedule {
+    Schedule mode=Schedule::Serial;
+    cudaStream_t side{};
+    cudaEvent_t ready{},done{};
+
+    void configure(const char *s) {
+        if(!s || !std::strcmp(s,"serial")) mode=Schedule::Serial;
+        else if(!std::strcmp(s,"stream")) mode=Schedule::Stream;
+        else if(!std::strcmp(s,"cta")) mode=Schedule::Cta;
+        else if(!std::strcmp(s,"down")) mode=Schedule::Down;
+        else if(!std::strcmp(s,"split")) mode=Schedule::Split;
+        else throw std::invalid_argument("PERENCE_MOE_SCHEDULE must be serial, stream, cta, down or split");
+        if((mode==Schedule::Stream || mode==Schedule::Split) && !side) {
+            check(cudaStreamCreateWithFlags(&side,cudaStreamNonBlocking));
+            check(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));
+            check(cudaEventCreateWithFlags(&done,cudaEventDisableTiming));
+        }
+    }
+    ~SharedSchedule() {
+        if(side) cudaStreamSynchronize(side);
+        if(done) cudaEventDestroy(done);
+        if(ready) cudaEventDestroy(ready);
+        if(side) cudaStreamDestroy(side);
+    }
+};
+
+// Use a joint 96-CTA grid or run the 32 router and 64 shared CTAs
+// independently. Each row tile covers 8 or 16 input tokens.
+enum class Projection { Both, Router, Only };
+template<bool Double,Projection Part>
+__global__ void shared_decode(const float *x,const BF *router,const BF *gu,
+                              float *low,BF *mid,int m) {
+    constexpr int W=16, rows=Double?16:8;
+    int warp=threadIdx.x/32,lane=threadIdx.x%32,group=lane/4;
+    int row=int(blockIdx.y)*rows+group, k=warp*32+(lane%4)*8;
+    auto *a=x+min(row,m-1)*2048+k;
+    auto *b=x+min(row+8,m-1)*2048+k;
+    bool route=Part==Projection::Router || (Part==Projection::Both && blockIdx.x<32);
+    int col=(int(blockIdx.x)-(Part==Projection::Both && !route?32:0))*8;
+    auto *w=(route?router:gu)+(col+group)*2048+k;
+    auto g=hc80::dot<2048,W,Double>(a,w,b);
+    float4 u{};
+    if(!route) u=hc80::dot<2048,W,Double>(a,w+512*2048,b);
+    g=hc80::reduce<W,Double>(g,lane,warp);
+    col+=2*(lane%4);
+    if(route) {
+        if(!warp && row<m) {
+            low[row*256+col]=float(BF(g.x));
+            low[row*256+col+1]=float(BF(g.y));
+            if constexpr(Double) if(row+8<m) {
+                low[(row+8)*256+col]=float(BF(g.z));
+                low[(row+8)*256+col+1]=float(BF(g.w));
+            }
+        }
+        return;
+    }
+    // hc80::reduce reuses its static scratch for the two projections.
+    __syncthreads();
+    u=hc80::reduce<W,Double>(u,lane,warp);
+    if(!warp && row<m) {
+        auto product=[](float g,float u) { return BF(swish(float(BF(g)))*float(BF(u))); };
+        mid[row*512+col]=product(g.x,u.x);
+        mid[row*512+col+1]=product(g.y,u.y);
+        if constexpr(Double) if(row+8<m) {
+            mid[(row+8)*512+col]=product(g.z,u.z);
+            mid[(row+8)*512+col+1]=product(g.w,u.w);
+        }
+    }
+}
+
+// The single-row HC already packed its result. Read the two weight
+// panels before waiting for it, then reuse one activation for Gate and Up.
+__global__ __launch_bounds__(512,2)
+void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *mid,experts::Workspace ws,
+                   const float *x,const BF *gate_w,float *raw,float *scores) {
+    int t=threadIdx.x,lane=t%32,warp=t/32;
+    if(blockIdx.x>=96) {
+        cudaGridDependencySynchronize();
+        if(blockIdx.x==96) {
+            float4 v=reinterpret_cast<const float4*>(x)[t];
+            experts::pack_group(v,reinterpret_cast<int*>(experts::routed_input(ws)),
+                                experts::routed_scales(ws),t,true);
+        } else {
+            __shared__ float partial[8];
+            float z=0;
+            if(t<256) {
+                #pragma unroll
+                for(int i=0;i<8;i++) z=fmaf(float(BF(x[t+i*256])),float(gate_w[t+i*256]),z);
+                z=warp_sum(z);
+                if(!lane) partial[warp]=z;
+            }
+            __syncthreads();
+            if(!warp) {
+                z=warp_sum(t<8?partial[t]:0.f);
+                if(!t) raw[0]=z;
+            }
+        }
+        return;
+    }
+    bool route=blockIdx.x<32;
+    int col=(route?blockIdx.x:blockIdx.x-32)*8;
+    int k=warp*32+(lane%4)*8;
+    auto *w=(route?router:gu)+(col+lane/4)*2048+k;
+    // Leave one of four panels until after the wait. This reduces the
+    // simultaneous weight traffic with the preceding HC projection.
+    constexpr int Early=3;
+    uint4 gate[4],up[4];
+    #pragma unroll
+    for(int i=0;i<Early;i++) {
+        gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
+        if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
+    }
+    cudaGridDependencySynchronize();
+    float4 g{},u{};
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        auto v=hc80::fetch16(input+k+i*512);
+        if(i>=Early) {
+            gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
+            if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
+        }
+        hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
+        hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
+        if(!route) {
+            hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
+            hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+        }
+    }
+    __shared__ float4 sums[16][4];
+    if(lane<4) sums[warp][lane]={g.x,g.y,u.x,u.y};
+    __syncthreads();
+    if(warp) return;
+    if(t<4) {
+        #pragma unroll
+        for(int i=1;i<16;i++) {
+            float4 v=sums[i][t];
+            g.x+=v.x; g.y+=v.y;
+            u.x+=v.z; u.y+=v.w;
+        }
+        col+=2*t;
+        if(route) {
+            *reinterpret_cast<float2*>(low+col)={__uint_as_float(bf16_key(float(BF(g.x)),col)),
+                                                __uint_as_float(bf16_key(float(BF(g.y)),col+1))};
+        } else {
+            mid[col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
+            mid[col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+        }
+    }
+    if(!route) return;
+    // Release all 32 partial rows before the final warp reads low.
+    // No CTA spins, so occupancy cannot deadlock the grid.
+    __syncwarp();
+    int ticket=0;
+    if(!t) {
+        cuda::atomic_ref<int,cuda::thread_scope_device> counter(ws.tiles[0].x);
+        ticket=counter.fetch_add(1,cuda::memory_order_acq_rel);
+    }
+    if(__shfl_sync(0xffffffff,ticket,0)==31) {
+        __syncwarp();
+        best_eight<true>(low,ws.sorted,scores,t,0);
+    }
+}
+
+template<Projection Part>
+inline void project_shared(cudaStream_t stream,const float *x,const BF *router,const BF *gu,
+                           float *low,BF *mid,int m) {
+    constexpr int blocks=Part==Projection::Both?96:Part==Projection::Only?64:32;
+    if(m<=8) shared_decode<false,Part><<<blocks,512,0,stream>>>(x,router,gu,low,mid,m);
+    else shared_decode<true,Part><<<dim3(blocks,(m+15)/16),512,0,stream>>>(x,router,gu,low,mid,m);
+}
+
+inline void schedule_decode(SharedSchedule &schedule,cudaStream_t stream,experts::Routes &dispatch,
+                            const float *x,const BF *router,const BF *gu,const BF *down,
+                            float *low,BF *mid,float *out,int m) {
+    auto mode=schedule.mode;
+    if(mode==Schedule::Stream || mode==Schedule::Split) {
+        if(mode==Schedule::Split)
+            project_shared<Projection::Both>(stream,x,router,gu,low,mid,m);
+        // Fork after the producer of x (or mid). execute() joins on the
+        // origin stream after routed Down and before either form of reduce.
+        check(cudaEventRecord(schedule.ready,stream));
+        check(cudaStreamWaitEvent(schedule.side,schedule.ready));
+        if(mode==Schedule::Stream)
+            project_shared<Projection::Only>(schedule.side,x,router,gu,low,mid,m);
+        hc80::run<512,4>(schedule.side,mid,down,out,m,2048);
+        check(cudaEventRecord(schedule.done,schedule.side));
+        dispatch.join=schedule.done;
+        if(mode==Schedule::Stream)
+            project_shared<Projection::Router>(stream,x,router,gu,low,mid,m);
+    } else if(mode==Schedule::Cta) {
+        project_shared<Projection::Router>(stream,x,router,gu,low,mid,m);
+        dispatch.extra={x,gu,down,mid};
+    } else {
+        project_shared<Projection::Both>(stream,x,router,gu,low,mid,m);
+        if(mode==Schedule::Down) dispatch.extra={nullptr,nullptr,down,mid};
+        else hc80::run<512,4>(stream,mid,down,out,m,2048);
+    }
+}
+
+__global__ void shared_prefill(const float *gu,float *low,BF *mid) {
+    int i=blockIdx.x*256+threadIdx.x;
+    int j=i+(i/512)*512;
+    mid[i]=BF(swish(float(BF(gu[j])))*float(BF(gu[j+512])));
+    if(blockIdx.x%2==0) low[i/512*256+threadIdx.x]=float(BF(low[i/512*256+threadIdx.x]));
+}
+
+}

@@ -30,3 +30,19 @@ required-features = ["hopper"]
 [[example]]
 name = "h100-eval"
 required-features = ["hopper"]
+
+[[example]]
+name = "official-check"
+required-features = ["hopper"]
+
+[[example]]
+name = "timed"
+required-features = ["hopper"]
+
+[[example]]
+name = "decode_trace"
+required-features = ["hopper"]
+
+[[example]]
+name = "fixed"
+required-features = ["hopper"]

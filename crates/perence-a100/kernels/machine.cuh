@@ -38,6 +38,8 @@ struct Matrix {
     const int8_t *w;
     const float *scale;
     int n,k;
+    bool block128=false;
+    const BF *bf16=nullptr;
 };
 
 struct HC {
@@ -51,6 +53,15 @@ struct Layer {
     const BF *qn,*kn,*index,*iqn,*ikn;
     const BF *router,*shared;
 };
+
+#ifdef PERENCE_HOPPER
+// The engine's residual and scratch buffers have float storage. Round the
+// results of BF16 projections at the same boundary as a BF16 linear layer.
+__global__ void round_bf16(float *data,int elements) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<elements) data[i]=float(BF(data[i]));
+}
+#endif
 
 struct Device {
     cudaStream_t stream{};
@@ -168,9 +179,10 @@ struct Device {
         cudaDeviceProp props;
         check(cudaGetDeviceProperties(&props,0));
 #ifdef PERENCE_HOPPER
-        if(props.major!=9 || props.minor!=0 || props.multiProcessorCount!=132 ||
-           props.totalGlobalMem<(78ull<<30) || !strstr(props.name,"H100 80GB HBM3"))
-            throw std::runtime_error("requires an entire H100 SXM 80GB HBM3");
+        const bool h100 = props.multiProcessorCount==132 && strstr(props.name,"H100 80GB HBM3");
+        const bool h20 = props.multiProcessorCount==78 && !strcmp(props.name,"NVIDIA H20-3e");
+        if(props.major!=9 || props.minor!=0 || props.totalGlobalMem<(78ull<<30) || !(h100 || h20))
+            throw std::runtime_error("requires an entire H100 SXM 80GB HBM3 or H20-3e");
 #else
         if(props.major!=8 || props.minor!=0 || props.multiProcessorCount!=108 ||
            props.totalGlobalMem<(78ull<<30) || !strstr(props.name,"A100-SXM4-80GB"))
@@ -207,12 +219,32 @@ struct Device {
     }
 
     Matrix matrix(const std::string &name,int n,int k) const {
+#ifdef PERENCE_HOPPER
+        if(tensors.at(name).kind==1) {
+            auto data=get(name,1,2ull*n*k,k);
+            return {nullptr,nullptr,n,k,false,reinterpret_cast<const BF*>(data)};
+        }
+#endif
         return {reinterpret_cast<const int8_t*>(get(name,q4::weight_kind,size_t(n)*k,k)),
                 reinterpret_cast<const float*>(get(name+".scale",2,4ull*n)),n,k};
     }
 
+    Matrix routed_matrix(const std::string &name,int n,int k) const {
+#ifdef PERENCE_HOPPER
+        // The Rust image reader validates all 80 scale grids as one format.
+        const size_t count=size_t(n/128)*(k/128);
+        if(tensors.at(name+".scale").bytes==count*sizeof(float)) {
+            return {reinterpret_cast<const int8_t*>(get(name,q4::weight_kind,size_t(n)*k,k)),
+                    reinterpret_cast<const float*>(get(name+".scale",2,count*sizeof(float),k/128)),n,k,true};
+        }
+#endif
+        return matrix(name,n,k);
+    }
+
     Matrix append(Matrix a,Matrix b) const {
-        if(a.k!=b.k || b.w!=a.w+size_t(a.k)*a.n || b.scale!=a.scale+a.n)
+        size_t words=size_t(a.k)*a.n;
+        if(a.k!=b.k || bool(a.bf16)!=bool(b.bf16) ||
+           (a.bf16 ? b.bf16!=a.bf16+words : (b.w!=a.w+words || b.scale!=a.scale+a.n)))
             throw std::runtime_error("noncontiguous projections");
         a.n+=b.n;
         return a;
@@ -231,8 +263,8 @@ struct Device {
         l.mlp=hyper(name+"mlp_hyper_connection.");
         l.router=bf(name+"mlp.gate.weight",256*2048);
         l.shared=bf(name+"mlp.shared_expert_gate.weight",2048);
-        l.gu=matrix(name+"mlp.experts.gate_up_proj",256*1024,2048);
-        l.down=matrix(name+"mlp.experts.down_proj",256*2048,512);
+        l.gu=routed_matrix(name+"mlp.experts.gate_up_proj",256*1024,2048);
+        l.down=routed_matrix(name+"mlp.experts.down_proj",256*2048,512);
         l.shared_gu=append(matrix(name+"mlp.shared_expert.gate_proj.weight",512,2048),
                            matrix(name+"mlp.shared_expert.up_proj.weight",512,2048));
         l.shared_down=matrix(name+"mlp.shared_expert.down_proj.weight",2048,512);
@@ -273,6 +305,13 @@ struct Device {
     }
 
     void linear(const float *x,const Matrix &w,float *y,int m) {
+#ifdef PERENCE_HOPPER
+        if(w.bf16) {
+            gemm(x,w.bf16,y,m,w.n,w.k);
+            round_bf16<<<(m*w.n+255)/256,256,0,stream>>>(y,m*w.n);
+            return;
+        }
+#endif
         check(q4::quantize(stream,x,xq,xs,m,w.k));
         check(q4::linear_q(stream,xq,xs,w.w,w.scale,y,m,w.n,w.k));
     }

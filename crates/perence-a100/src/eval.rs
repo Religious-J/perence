@@ -125,27 +125,33 @@ fn run(req: Request, dev: &mut Device, tok: &Qwen4Tokenizer) -> Result<serde_jso
 pub fn execute(format: crate::weights::Format, gpu: &str) -> Result<()> {
     let t = Instant::now();
     let args: Vec<_> = std::env::args().collect();
-    ensure!(args.len() == 3, "usage: {gpu}-eval IMAGE TOKENIZER_DIR");
+    let input = Path::new(args.get(1).context("missing model path")?);
+    let directory = input.is_dir() && format == crate::weights::Format::Fp8;
+    ensure!(args.len() == 3 || (directory && args.len() == 2),
+            "usage: {gpu}-eval IMAGE TOKENIZER_DIR | HF_DIR [TOKENIZER_DIR]");
     let parse = |k: &str, d: usize| {
         std::env::var(format!("{gpu}_{k}"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    let tok_path = args[2].clone();
-    let tokenizer = std::thread::spawn(move || Qwen4Tokenizer::from_dir(tok_path));
-    let drafting = parse("DFLASH", 1) != 0;
+    let tok_path = args.get(2).unwrap_or(&args[1]).clone();
+    let official = directory || format.official(input)?;
+    let drafting = parse("DFLASH", usize::from(!official)) != 0;
     let precision = std::env::var(format!("{gpu}_KV_DTYPE")).ok();
+    ensure!(!official || !drafting, "official FP8 image requires {gpu}_DFLASH=0");
+    let cache = format.cache(precision.as_deref().or(official.then_some("bf16")))?;
+    let tok = crate::weights::hf::tokenizer(Path::new(&tok_path))?;
+    let image = crate::weights::hf::resolve(input, None)?;
     let mut dev = Device::open_for(
-        Path::new(&args[1]),
+        &image,
         2,
         parse("CAPACITY", 65536),
         parse("CHUNK", 2048),
         parse("GRAPHS", 1) != 0,
         drafting,
-        (format, format.cache(precision.as_deref())?),
+        (format, cache),
     )?;
-    let tok = tokenizer.join().ok().context("tokenizer thread failed")??;
     if drafting {
         dev.set_shortlist(&tok.build_qwen4_wide_shortlist())?;
     }
