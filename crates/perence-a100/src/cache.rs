@@ -111,6 +111,9 @@ mod fp8_rows;
 #[cfg(any(feature = "native", test))]
 pub(crate) mod ple_workers;
 
+#[cfg(all(target_os = "linux", any(feature = "native", test)))]
+pub(crate) mod ple_ahead;
+
 impl Ngrams {
     pub fn indices(&self, r: &Row, ids: &mut [usize; 16]) {
         let a = self.factors[0].wrapping_mul(i64::from(r.token))

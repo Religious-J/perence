@@ -4,6 +4,17 @@ use qwen4_server::qwen4_tokenizer::IMAGE_PAD_ID;
 use std::time::{Duration, Instant};
 
 #[test]
+fn h20_only_hints_queued_prompts_behind_busy_prefill() {
+    use perence_a100::policy::PrefillSchedule::{H20, Legacy};
+    for active in [0, 1, 8, 16, 23, 24, 32, 64] {
+        for work in [0, 1, 512, 1023, 1024, 2048, 4096] {
+            assert_eq!(H20.prefetch_ple(active, work), active >= 24 && work >= 1024);
+            assert!(!Legacy.prefetch_ple(active, work));
+        }
+    }
+}
+
+#[test]
 fn h20_keeps_the_pair_window_for_target_only_unless_explicitly_enabled() {
     use perence_a100::policy::PrefillSchedule::{H20, Legacy};
     use std::ffi::OsStr;

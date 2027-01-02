@@ -324,6 +324,10 @@ impl PromptBurst {
 }
 
 impl PrefillSchedule {
+    pub fn prefetch_ple(self, active: usize, rows: usize) -> bool {
+        self == Self::H20 && active >= H20_BUSY && rows >= 1024
+    }
+
     /// With no draft, decode and prefill run in separate passes. A larger
     /// refill can bunch up completions and delay the next wave of prompts.
     pub fn use_burst(

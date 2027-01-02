@@ -32,7 +32,7 @@ pub(crate) enum Input {
 // tensor index, host buffers or transfer lists are needed at inference time.
 pub(crate) enum Host {
     Packed(Image),
-    Split(Vec<Mmap>),
+    Split(std::sync::Arc<[Mmap]>),
 }
 
 impl Plan {
@@ -169,7 +169,7 @@ impl Input {
     pub(crate) fn finish(self) -> (Host, Option<[u8; 32]>) {
         match self {
             Self::Packed(i) => (Host::Packed(i), None),
-            Self::Direct(p) => (Host::Split(p.tables), Some(p.stamp)),
+            Self::Direct(p) => (Host::Split(p.tables.into()), Some(p.stamp)),
         }
     }
 }

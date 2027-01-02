@@ -45,6 +45,40 @@ struct Work {
     output: Option<Output>,
 }
 
+#[cfg(target_os = "linux")]
+impl Work {
+    fn remaining<T>(&self, pending: Vec<(usize, T)>) -> impl Iterator<Item = T> {
+        pending.into_iter().filter_map(|(index, item)| {
+            (!self.pieces.iter().any(|p| p.index == index)).then_some(item)
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn next_ple_candidates_keep_the_skipped_prompts_in_priority_order() {
+    // At startup the available space may exceed the current window. Scanning
+    // to its end need not mean that every pending request was selected.
+    let mut work = Work::default();
+    let pending = vec![(4, "A"), (1, "B"), (7, "C"), (3, "D")];
+    for index in [4, 1] {
+        work.pieces.push(Piece {
+            index,
+            start: 0,
+            end: 1024,
+            save: false,
+            output: Output::Greedy,
+        });
+    }
+    assert_eq!(
+        work.remaining(pending.clone()).collect::<Vec<_>>(),
+        ["C", "D"]
+    );
+    work.pieces[1].index = 7;
+    assert_eq!(work.remaining(pending).collect::<Vec<_>>(), ["B", "D"]);
+    assert!(work.remaining(vec![(4, "A"), (7, "C")]).next().is_none());
+}
+
 pub struct Worker {
     dev: Device,
     tokenizer: Arc<Qwen4Tokenizer>,
@@ -335,7 +369,7 @@ impl Worker {
         Ok(true)
     }
 
-    fn prompts(&self, space: usize, active: bool, mixed: Option<(usize, Instant)>) -> Work {
+    fn prompts(&mut self, space: usize, active: bool, mixed: Option<(usize, Instant)>) -> Work {
         let mut work = Work::default();
         if space == 0 {
             return work;
@@ -414,7 +448,7 @@ impl Worker {
         pending.sort_by_key(|(_, s)| {
             schedule.priority(s.due, self.dev.position(s.slot), s.prompt, budget)
         });
-        for (index, s) in pending {
+        for &(index, s) in &pending {
             let start = self.dev.position(s.slot);
             let room = budget - work.prompt.rows;
             let limit = if hopper && vision_budget.is_none() {
@@ -466,6 +500,17 @@ impl Worker {
             if solo || work.prompt.rows == budget {
                 break;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if schedule.prefetch_ple(self.active.len(), work.prompt.rows) {
+            self.dev.stage_ple(work.remaining(pending).map_while(|s| {
+                (s.job.action == Action::Generate
+                    && !s.cancelled()
+                    && s.cached == 0
+                    && s.prompt <= 1024
+                    && s.cuts.iter().all(|&c| c == 0 || c >= s.prompt))
+                .then_some((s.slot, &s.job.tokens[..s.prompt]))
+            }));
         }
         work
     }
