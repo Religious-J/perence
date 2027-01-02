@@ -128,23 +128,41 @@ fn extents(base: &SafetensorsIndex, tensors: &Tensors) -> Result<Vec<Extent>> {
     Ok(jobs)
 }
 
-fn pack_official(root: &Path, tmp: &Path) -> Result<()> {
+#[cfg(any(feature = "native", test))]
+impl Extent {
+    fn device_offset(&self, boundary: usize, size: usize) -> Result<Option<usize>> {
+        let start = self.dest.checked_sub(DATA_START).context("extent in header")?;
+        let end = start.checked_add(self.len).context("extent overflow")?;
+        ensure!(self.len > 0 && end <= size, "extent outside layout");
+        ensure!(start >= boundary || end <= boundary, "extent crosses PLE boundary");
+        Ok((start < boundary).then_some(start))
+    }
+}
+
+#[cfg(feature = "native")]
+#[path = "direct.rs"]
+pub(crate) mod direct;
+
+fn official_source(root: &Path) -> Result<SafetensorsIndex> {
     let config: serde_json::Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
     let q = &config["quantization_config"];
     ensure!(config["model_type"] == "qwen4_moe"
             && q["quant_method"] == "fp8" && q["activation_scheme"] == "dynamic"
             && q["weight_block_size"] == serde_json::json!([128,128]),
             "expected Qwen4-35B-A3B-FP8 with dynamic 128x128 scales");
-    let base = open_source(root)?;
+    check_index(root, SafetensorsIndex::open_for_packing(root, LoadFilter::all())?)
+}
+
+fn pack_official(root: &Path, tmp: &Path) -> Result<()> {
+    let base = official_source(root)?;
     let (tensors, size) = layout()?;
     let mut jobs = extents(&base, &tensors)?;
-    let files: Vec<File> = base.shard_paths().iter().map(File::open).collect::<std::io::Result<_>>()?;
     let file = File::options().create_new(true).mode(0o600).read(true).write(true).open(tmp)?;
-    eprintln!("h8 packing shards={} extents={} bytes={}", files.len(), jobs.len(), size + DATA_START);
+    eprintln!("h8 packing shards={} extents={} bytes={}", base.shard_paths().len(), jobs.len(), size + DATA_START);
     file.set_len((size + DATA_START) as u64)?;
     parallel(&mut jobs, |_, job| {
         let mut buf = vec![0u8; job.len];
-        files[job.shard].read_exact_at(&mut buf, job.src as u64)?;
+        base.shard_file(job.shard).context("missing shard file")?.read_exact_at(&mut buf, job.src as u64)?;
         if job.check == Kind::F32 {
             for chunk in buf.as_chunks::<4>().0 {
                 let x = f32::from_le_bytes(*chunk);

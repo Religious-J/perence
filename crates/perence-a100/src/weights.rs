@@ -445,14 +445,19 @@ fn payload_digest(bytes: &[u8]) -> Result<[u8; 32]> {
 }
 
 fn open_source(dir: &Path) -> Result<SafetensorsIndex> {
-    let source = SafetensorsIndex::open_dir(dir, LoadFilter::all())?;
+    check_index(dir, SafetensorsIndex::open_dir(dir, LoadFilter::all())?)
+}
+
+fn check_index(dir: &Path, source: SafetensorsIndex) -> Result<SafetensorsIndex> {
     let index = dir.join("model.safetensors.index.json");
     if index.try_exists()? {
         #[derive(Deserialize)]
         struct Index {
             weight_map: BTreeMap<String, String>,
         }
-        let Index { weight_map } = serde_json::from_reader(File::open(index)?)?;
+        // The official index is several MiB. An unbuffered JSON reader
+        // would issue a separate read syscall for nearly every byte.
+        let Index { weight_map } = serde_json::from_slice(&fs::read(index)?)?;
         ensure!(
             weight_map.len() == source.report().loaded_tensors,
             "checkpoint index and shards disagree"

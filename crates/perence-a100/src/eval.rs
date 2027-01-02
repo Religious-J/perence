@@ -142,7 +142,12 @@ pub fn execute(format: crate::weights::Format, gpu: &str) -> Result<()> {
     ensure!(!official || !drafting, "official FP8 image requires {gpu}_DFLASH=0");
     let cache = format.cache(precision.as_deref().or(official.then_some("bf16")))?;
     let tok = crate::weights::hf::tokenizer(Path::new(&tok_path))?;
-    let image = crate::weights::hf::resolve(input, None)?;
+    let image = if parse("DIRECT_SAFETENSORS", 0) == 1 {
+        ensure!(directory, "direct loading requires an FP8 safetensors directory");
+        input.to_path_buf()
+    } else {
+        crate::weights::hf::resolve(input, None)?
+    };
     let mut dev = Device::open_for(
         &image,
         2,

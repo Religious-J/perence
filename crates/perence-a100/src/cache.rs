@@ -67,6 +67,11 @@ pub struct Ngrams {
     pub offsets: [i64; 16],
 }
 
+#[cfg(all(target_os = "linux", any(feature = "native", test)))]
+pub(crate) use crate::resident::PleHints;
+#[cfg(all(not(target_os = "linux"), any(feature = "native", test)))]
+pub(crate) type PleHints = ();
+
 // The FP8 table stays memory-mapped. A single 512-byte table holds all
 // possible BF16 results for the checkpoint's scalar dequantization factor.
 #[derive(Clone, Copy)]
@@ -74,6 +79,8 @@ pub(crate) enum NgramTable<'a> {
     Bf16(&'a [u16]),
     #[cfg(any(feature = "native", test))]
     Fp8(&'a [u8], &'a [u16; 256]),
+    #[cfg(any(feature = "native", test))]
+    Split(&'a [memmap2::Mmap], &'a [u16; 256], Option<&'a PleHints>),
 }
 
 #[cfg(any(feature = "native", test))]
@@ -82,6 +89,20 @@ pub(crate) fn fp8_ngram_lut(scale: f32) -> [u16; 256] {
         let x = qwen4_kernels::decode_fp8_e4m3(i as u8);
         half::bf16::from_f32(x * scale).to_bits()
     })
+}
+
+#[cfg(any(feature = "native", test))]
+fn decode_row(out: &mut [u16; 128], row: &[u8], lut: &[u16; 256]) {
+    for (elem, &code) in out.iter_mut().zip(row) {
+        *elem = lut[code as usize];
+    }
+}
+
+#[cfg(any(feature = "native", test))]
+fn split_row(maps: &[memmap2::Mmap], addr: usize) -> (&memmap2::Mmap, usize) {
+    let stride = maps[0].len();
+    let start = addr * 128;
+    (&maps[start / stride], start % stride)
 }
 
 impl Ngrams {
@@ -103,15 +124,29 @@ impl Ngrams {
             for (r, addr) in input.iter().zip(&mut addresses) {
                 self.indices(r, addr);
             }
+            // Submit the next tile as a bounded group of file page hints.
+            // Never use stale addresses from the partially filled last tile.
+            #[cfg(all(target_os = "linux", any(feature = "native", test)))]
+            if let NgramTable::Split(maps, _, Some(hints)) = table {
+                for &addr in addresses[..input.len()].as_flattened() {
+                    let start = addr * 128;
+                    let stride = maps[0].len();
+                    let (segment, pos) = (start / stride, start % stride);
+                    if hints.claim(segment, pos) {
+                        crate::resident::hint_ple(&maps[segment], pos);
+                    }
+                }
+            }
             for (out, &addr) in output.iter_mut().zip(addresses.as_flattened()) {
                 let start = addr * 128;
                 match table {
                     NgramTable::Bf16(src) => out.copy_from_slice(&src[start..start + 128]),
                     #[cfg(any(feature = "native", test))]
-                    NgramTable::Fp8(src, lut) => {
-                        for (elem, &code) in out.iter_mut().zip(&src[start..start + 128]) {
-                            *elem = lut[code as usize];
-                        }
+                    NgramTable::Fp8(src, lut) => decode_row(out, &src[start..start + 128], lut),
+                    #[cfg(any(feature = "native", test))]
+                    NgramTable::Split(maps, lut, _) => {
+                        let (map, local) = split_row(maps, addr);
+                        decode_row(out, &map[local..local + 128], lut);
                     }
                 }
             }
@@ -333,9 +368,55 @@ mod fp8_table_tests {
         let table = NgramTable::Fp8(&src, &lut);
         assert!(!n.gather_table(&rows,table,&mut out,||true));
         assert!(n.gather_table(&rows,table,&mut out,||false));
-        for (i,word) in out.chunks_exact(WORDS).enumerate() {
+        for (i,word) in out.as_chunks::<WORDS>().0.iter().enumerate() {
             let expected=if i%2==0 {0x3f00} else {0xbf80};
             assert!(word.iter().all(|v| *v==expected));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn split_ple_rows_match_the_contiguous_table() {
+    use memmap2::MmapMut;
+    let source: Vec<u8> = (0..6).flat_map(|r| [0x30+r;128]).collect();
+    let maps: Vec<_> = source.as_chunks::<256>().0.iter().map(|chunk| {
+        let mut m = MmapMut::map_anon(256).unwrap();
+        m.copy_from_slice(chunk);
+        m.make_read_only().unwrap()
+    }).collect();
+    let lut = fp8_ngram_lut(0.5);
+    let n = Ngrams { factors:[1,2,4], sizes:[6;16], offsets:[0;16] };
+    let rows:Vec<_> = (0..6).map(|i|Row::from_history(0,&[i],0).unwrap()).collect();
+    let mut expected = vec![0; WORDS * rows.len()];
+    let mut actual = expected.clone();
+    n.gather_block(&rows, NgramTable::Fp8(&source, &lut), &mut expected);
+    #[cfg(target_os = "linux")]
+    let hints = PleHints::new(&maps);
+    #[cfg(not(target_os = "linux"))]
+    let hints: Option<PleHints> = None;
+    for hint in [None, hints.as_ref()] {
+        actual.fill(0);
+        n.gather_block(&rows, NgramTable::Split(&maps, &lut, hint), &mut actual);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn cold_hints_follow_logical_ple_rows_across_segments() {
+    use memmap2::MmapMut;
+    let maps: Vec<_> = (0..3).map(|i| {
+        let mut m = MmapMut::map_anon(256).unwrap();
+        m[..128].fill(2*i);
+        m[128..].fill(2*i+1);
+        m.make_read_only().unwrap()
+    }).collect();
+    for id in 0..6 {
+        let (map, pos) = split_row(&maps, id);
+        assert_eq!(map[pos], id as u8);
+        assert_eq!(pos, 128 * (id % 2));
+        crate::resident::hint_ple(map, pos);
+        assert_eq!(map[pos+127], id as u8);
     }
 }

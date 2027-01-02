@@ -5,6 +5,7 @@
 #include <thread>
 #include <atomic>
 #include <cstring>
+#include <cmath>
 #include <cerrno>
 #include <exception>
 #include <limits>
@@ -27,6 +28,13 @@ inline void check(cudaError_t rc) {
 inline void check(cublasStatus_t rc) {
     if (rc!=CUBLAS_STATUS_SUCCESS) throw std::runtime_error(cublasGetStatusString(rc));
 }
+
+// Rust hf::direct::Transfer. File descriptors are borrowed until upload joins.
+struct WeightTransfer {
+    size_t src,dst,len;
+    int fd,scale;
+};
+static_assert(sizeof(WeightTransfer)==3*sizeof(size_t)+2*sizeof(int));
 
 struct Entry {
     const char *name;
@@ -121,33 +129,54 @@ struct Device {
     }
 
     template<class Setup>
-    void upload(int fd,size_t offset,size_t bytes,Setup setup) {
+    void upload(int fd,size_t offset,size_t bytes,Setup setup,
+                const WeightTransfer *jobs=nullptr,size_t count=0) {
         constexpr auto limit=size_t(std::numeric_limits<off_t>::max());
-        if(fd<0 || !bytes || offset>limit || bytes>limit-offset)
+        if(!bytes || (count ? !jobs : (fd<0 || offset>limit || bytes>limit-offset)))
             throw std::invalid_argument("invalid weight image range");
+        for(size_t i=0;i<count;++i) {
+            const auto &t=jobs[i];
+            if(t.fd<0 || t.src>limit || !t.len || t.len>limit-t.src ||
+               t.dst>bytes || t.len>bytes-t.dst || (t.scale && t.len%sizeof(float)))
+                throw std::invalid_argument("invalid safetensors transfer");
+        }
+        const size_t work=count?count:bytes;
         weights=alloc<uint8_t>(bytes);
         uint8_t *staging=nullptr;
-        check(cudaHostAlloc(&staging,staging_bytes,host_flags));
+        // Validate scales on the host before DMA. Avoid loads from write-combined pages.
+        check(cudaHostAlloc(&staging,staging_bytes,count?cudaHostAllocDefault:host_flags));
         std::thread threads[upload_lanes];
         std::exception_ptr errors[upload_lanes+1];
         std::atomic<size_t> cursor{0};
         auto fail=[&](int lane) {
-            cursor.store(bytes,std::memory_order_relaxed);
+            cursor.store(work,std::memory_order_relaxed);
             errors[lane]=std::current_exception();
         };
         auto run=[&](int lane) {
             cudaStream_t streams[2]{};
             try {
                 for(auto &s:streams) check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
-                for(int slot=0;;slot^=1) {
-                    size_t i=cursor.fetch_add(upload_step,std::memory_order_relaxed);
-                    if(i>=bytes) break;
-                    auto *buffer=staging+(2*lane+slot)*upload_step;
-                    auto copy=streams[slot];
-                    check(cudaStreamSynchronize(copy));
-                    size_t len=std::min(bytes-i,upload_step);
-                    read_exact(fd,offset+i,buffer,len,pread);
-                    check(cudaMemcpyAsync(weights+i,buffer,len,cudaMemcpyHostToDevice,copy));
+                int slot=0;
+                for(;;) {
+                    size_t i=cursor.fetch_add(count?1:upload_step,std::memory_order_relaxed);
+                    if(i>=work) break;
+                    const auto t=count?jobs[i]:WeightTransfer{offset+i,i,std::min(bytes-i,upload_step),fd,0};
+                    for(size_t p=0;p<t.len;p+=upload_step,slot^=1) {
+                        auto *buffer=staging+(2*lane+slot)*upload_step;
+                        auto copy=streams[slot];
+                        check(cudaStreamSynchronize(copy));
+                        size_t len=std::min(t.len-p,upload_step);
+                        read_exact(t.fd,t.src+p,buffer,len,pread);
+                        if(t.scale) {
+                            for(size_t j=0;j<len;j+=sizeof(float)) {
+                                float scale;
+                                std::memcpy(&scale,buffer+j,sizeof(scale));
+                                if(!(scale>0) || !std::isfinite(scale))
+                                    throw std::runtime_error("invalid FP8 block scale");
+                            }
+                        }
+                        check(cudaMemcpyAsync(weights+t.dst+p,buffer,len,cudaMemcpyHostToDevice,copy));
+                    }
                 }
             } catch(...) {fail(lane);}
             for(auto s:streams) if(s) {
@@ -175,7 +204,8 @@ struct Device {
     }
 
     template<class Setup>
-    void init(int fd,size_t offset,size_t bytes,const Entry *entries,int count,int n,int pages,int m,Setup setup) {
+    void init(int fd,size_t offset,size_t bytes,const Entry *entries,int count,int n,int pages,int m,Setup setup,
+              const WeightTransfer *jobs=nullptr,size_t transfers=0) {
         cudaDeviceProp props;
         check(cudaGetDeviceProperties(&props,0));
 #ifdef PERENCE_HOPPER
@@ -204,7 +234,7 @@ struct Device {
             xq=alloc<int8_t>(size_t(m)*8192);
             xs=alloc<float>(m);
             setup();
-        });
+        },jobs,transfers);
     }
 
     const uint8_t *get(const std::string &name,int kind,size_t bytes,size_t width=0) const {

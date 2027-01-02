@@ -107,3 +107,18 @@ fn tokenizer_matches_tiktoken_when_inputs_available() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn direct_ranges_skip_the_header_and_ple_only() -> Result<()> {
+    let range = |pos, len| Extent {
+        shard: 0, src: 123, dest: pos, len, check: Kind::F32,
+    }.device_offset(4096, 8192);
+    assert_eq!(range(DATA_START, 16)?, Some(0));
+    assert_eq!(range(DATA_START + 4080, 16)?, Some(4080));
+    assert_eq!(range(DATA_START + 4096, 16)?, None);
+    assert!(range(DATA_START - 1, 16).is_err());
+    assert!(range(DATA_START + 4095, 16).is_err());
+    assert!(range(DATA_START + 8192, 16).is_err());
+    assert!(range(DATA_START, usize::MAX).is_err());
+    Ok(())
+}
