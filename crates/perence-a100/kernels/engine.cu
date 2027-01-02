@@ -8,6 +8,7 @@
 #include "delta.cuh"
 #ifdef PERENCE_HOPPER
 #include "../../perence-h100/kernels/shared_bf16.cuh"
+#include "../../perence-h100/kernels/h20_shared_batch.cuh"
 #include "../../perence-h100/kernels/bf_decode.cuh"
 #include "../../perence-h100/kernels/verify_out.cuh"
 #include "../../perence-h100/kernels/short_verify.cuh"
@@ -184,6 +185,7 @@ struct Prefill {
 struct Engine:Device {
 #ifdef PERENCE_HOPPER
     hopper::SharedSchedule shared_schedule;
+    hopper::SharedBatch shared_batch;
     bool verify_projection{};
     bool verify_output{};
     hopper::H20Verify h20;
@@ -337,6 +339,8 @@ struct Engine:Device {
         verify_output=!out_flag || std::strcmp(out_flag,"0")!=0;
         const char *schedule=std::getenv("PERENCE_MOE_SCHEDULE");
         shared_schedule.configure(schedule ? schedule : (head.bf16 ? "down" : "serial"));
+        shared_batch.init(*this,h20.split && shared_schedule.mode==hopper::Schedule::Down,
+                          std::getenv("PERENCE_H20_SHARED_BATCH"));
 #endif
         scratch.init(temp_bytes(chunk));
         arrange(1);
@@ -666,6 +670,8 @@ struct Engine:Device {
                     dispatch.extra={nullptr,nullptr,l.shared_down.bf16,activation};
                 } else hopper::schedule_decode(shared_schedule,stream,dispatch,x,l.router,
                     l.shared_gu.bf16,l.shared_down.bf16,low,bf_input,out,m);
+            } else if(l.gu.block128 && l.shared_down.bf16 && shared_batch.use(m)) {
+                shared_batch.launch(*this,dispatch,ws,l,x,low,buf,out,routing,ab,ids);
             } else {
                 // mix supplied packed BF16 input at offset m*256. Consume it
                 // before reusing the same allocation for the SwiGLU output.
@@ -683,10 +689,11 @@ struct Engine:Device {
             a100_project(*this,x,l.router,low,m,256);
         }
         dispatch.h20_row=native_row && hopper::experts::warp_rows(m);
-        if(!dispatch.prepared) dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
+        if(!dispatch.input_ready && !dispatch.prepared)
+            dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
                                                 ws,l.gu.block128,dispatch.h20_row);
         if(l.gu.block128) dispatch.block_input=x;
-        if(!dispatch.prepared)
+        if(!dispatch.input_ready && !dispatch.prepared)
 #else
         a100_project(*this,x,l.router,low,m,256);
 #endif

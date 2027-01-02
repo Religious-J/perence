@@ -78,6 +78,8 @@ struct Routes {
     bool h20_row=false;
     bool h20_prefill=false;
     bool h20_batch=false;
+    // Quantized activations and raw Top-8 IDs are ready, sorting is pending.
+    bool input_ready=false;
 };
 
 struct Workspace {
@@ -119,6 +121,7 @@ struct Reduction {
     const float *scores;
     const float *gate;
     bool bf16_shared=false;
+    bool packed_down=false;
 
     template<bool Packed=false>
     __device__ __forceinline__ float4 sum_at(int token,int row,int m) const {
@@ -126,7 +129,9 @@ struct Reduction {
         #pragma unroll
         for(int r=0;r<total;r++) {
             int i=r==routes?m*routes+token:token*routes+r;
-            const float4 v=terms[i*(hidden/4)+row];
+            // The side stream still writes FP32 at its original offset.
+            const int off=i*(hidden/4)+row;
+            const float4 v=Packed && r!=routes?unpack4(reinterpret_cast<const BF*>(terms)+off*4):terms[off];
             float s=r==routes?sigmoid(gate[token]):scores[i];
             if(r==routes && bf16_shared) {
                 // Round each branch at its BF16 output, then combine.
@@ -147,7 +152,8 @@ struct Reduction {
 
 __global__ void reduce(Reduction pending,float4 *y,int m) {
     int t=blockIdx.x*256+threadIdx.x;
-    y[t]=pending.sum_at(t/(hidden/4),t%(hidden/4),m);
+    y[t]=pending.packed_down?pending.sum_at<true>(t/(hidden/4),t%(hidden/4),m)
+                            :pending.sum_at(t/(hidden/4),t%(hidden/4),m);
 }
 
 // The four-stage Gate pipeline is for short block-scaled tiles only.
@@ -206,10 +212,11 @@ __device__ __forceinline__ float group_scale128(float4 v) {
 
 // In the mixed path the reference quantizer computes both multipliers
 // directly from amax. Inverting a rounded scale changes some E4M3 ties.
+template<bool Rounded=false>
 __device__ __forceinline__ void pack_group(float4 v,int *q,float *scales,int i,bool mixed) {
     float s,inv;
     if(mixed) {
-        v={rounded(v.x),rounded(v.y),rounded(v.z),rounded(v.w)};
+        if constexpr(!Rounded) v={rounded(v.x),rounded(v.y),rounded(v.z),rounded(v.w)};
         float peak=__uint_as_float(__reduce_max_sync(0xffffffff,__float_as_uint(peak4(v))));
         peak=fmaxf(peak,1e-10f);
         s=peak*(1.f/448.f);
@@ -275,7 +282,7 @@ __device__ __forceinline__ void expert_product(float (&product)[Rows/2],unsigned
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false>
+template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false,bool PackedDown=false>
 __global__ __launch_bounds__(128)
 void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
@@ -297,8 +304,9 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
     // The verify specialization always has a separate BF16 shared Down.
     // There are no FP8 common tiles or unrounded outputs in this grid.
     static_assert(!Verify || (Extra && Block && Rows==8));
-    if constexpr(Verify) if(group>=routed) return;
-    const bool common=!Verify && group>=routed;
+    static_assert(!PackedDown || (!Gate && Block && Rows==32));
+    if constexpr(Verify || PackedDown) if(group>=routed) return;
+    const bool common=!Verify && !PackedDown && group>=routed;
     const int start=(group-routed)*Rows;
     if(common && (ws.bf16_shared || start>=ws.m)) return;
     const int4 tile=common?make_int4(0,0,min(Rows,ws.m-start),0):ws.tiles[group+1];
@@ -525,19 +533,29 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
             int row=i*8+(lane%4)*2+r;
             int index=__shfl_sync(0xffffffff,destinations[i/4].x,row&31);
             float s=blocked?1.f:__int_as_float(__shfl_sync(0xffffffff,destinations[i/4].y,row&31));
-            if(row>=tile.z) continue;
             float g=(d[4*i+r]*sg)*s,u=(d[4*i+2+r]*su)*s;
-            if constexpr(Gate) {
-                ws.terms[index*width+col]=gated_product(g,u,Verify || ws.bf16_shared);
-            } else {
-                ws.terms[index*hidden+col]=(Verify || ws.bf16_shared)?rounded(g):g;
-                ws.terms[index*hidden+col+8]=(Verify || ws.bf16_shared)?rounded(u):u;
+            if constexpr(PackedDown) {
+                // Same BF16 rounding as rounded(), without expanding each
+                // result back to float in HBM. Lanes 4 apart hold columns
+                // c,c+8 and c+1,c+9. Exchange before masking the tail rows.
+                unsigned pair=hc80::pair(g,u);
+                unsigned other=__shfl_xor_sync(0xffffffff,pair,4);
+                int dest=index*(hidden/2)+col/2+(col&1)*4;
+                if(row<tile.z)reinterpret_cast<unsigned*>(ws.terms)[dest]=
+                    __byte_perm(pair,other,(lane&4)?0x3276:0x5410);
+            } else if(row<tile.z) {
+                if constexpr(Gate) {
+                    ws.terms[index*width+col]=gated_product(g,u,Verify || ws.bf16_shared);
+                } else {
+                    ws.terms[index*hidden+col]=(Verify || ws.bf16_shared)?rounded(g):g;
+                    ws.terms[index*hidden+col+8]=(Verify || ws.bf16_shared)?rounded(u):u;
+                }
             }
         }
     }
 }
 
-template<int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false>
+template<int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false,bool PackedDown=false>
 inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                    Panel routed,Panel common,Workspace ws) {
     static_assert(!Compact || (!Block && Rows==32 && !Extra && !Verify));
@@ -580,7 +598,8 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
         else quant_mid128<false><<<count,128,0,stream>>>(values,quant,ws.hs);
     }
     else quant_vec<1><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
-    grouped<false,Rows,Block,false,false,Compact><<<dim3(hidden/64,groups),128,down_size,stream>>>(ws.hq,ws.hs,routed,common,ws,maps);
+    grouped<false,Rows,Block,false,false,Compact,PackedDown><<<dim3(hidden/64,groups),128,down_size,stream>>>(
+        ws.hq,ws.hs,routed,common,ws,maps);
     return cudaGetLastError();
 }
 
@@ -602,18 +621,22 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
     Workspace ws=layout(workspace,m,plan.block_input || plan.h20_prefill,plan.h20_batch);
     ws.bf16_shared=plan.bf16_shared;
     if(plan.join && !plan.bf16_shared) return cudaErrorInvalidValue;
+    if(plan.input_ready && (plan.prepared || !plan.bf16_shared || !plan.join || m<=32))
+        return cudaErrorInvalidValue;
     if(plan.extra.mid && (!plan.bf16_shared || m>32 || !plan.extra.down ||
                          (plan.extra.gu && !plan.extra.x) || plan.join)) return cudaErrorInvalidValue;
     ws.extra=plan.extra;
     const int *ids=plan.prepared?nullptr:plan.ids;
-    if(plan.block_input && !plan.prepared) {
+    if(plan.block_input && !plan.prepared && !plan.input_ready) {
         quant_input128<<<dim3(4,m),128,0,stream>>>(reinterpret_cast<const float4*>(plan.block_input),
                 reinterpret_cast<int*>(routed_input(ws)),routed_scales(ws),plan.bf16_shared);
     }
+    const bool packed_down=plan.input_ready && plan.h20_batch && tile_height(m,true,true)==32;
     auto dispatch=[&](auto mode) {
         constexpr bool Block=decltype(mode)::value;
         const int rows=tile_height(m,Block,plan.h20_batch);
         if constexpr(Block) {
+            if(packed_down)return launch<32,true,false,false,false,true>(stream,x,xs,ids,expert,shared,ws);
             if(plan.verify4_grouped && m==4 && plan.bf16_shared && plan.extra.mid && !plan.extra.gu) {
                 if(plan.h20_verify4) return verify4::run(stream,expert,ws);
                 return launch<8,true,true,true>(stream,x,xs,ids,expert,shared,ws);
@@ -640,7 +663,7 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         status=cudaStreamWaitEvent(stream,plan.join);
         if(status!=cudaSuccess) return status;
     }
-    Reduction result{reinterpret_cast<const float4*>(ws.terms),scores,gate,plan.bf16_shared};
+    Reduction result{reinterpret_cast<const float4*>(ws.terms),scores,gate,plan.bf16_shared,packed_down};
     if(pending) *pending=result;
     else reduce<<<m*2,256,0,stream>>>(result,reinterpret_cast<float4*>(y),m);
     return cudaGetLastError();

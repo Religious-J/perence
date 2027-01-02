@@ -329,6 +329,10 @@ struct Device {
     }
 
     void gemm_bf(const BF *x,const BF *w,float *y,int m,int n,int k) {
+        gemm_bf_on(handle,x,w,y,m,n,k);
+    }
+
+    static void gemm_bf_on(cublasHandle_t handle,const BF *x,const BF *w,float *y,int m,int n,int k) {
         const float a=1.f,b=0.f;
         check(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&a,w,CUDA_R_16BF,k,
                            x,CUDA_R_16BF,k,&b,y,CUDA_R_32F,n,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));

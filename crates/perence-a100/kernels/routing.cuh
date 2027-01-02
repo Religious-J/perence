@@ -18,8 +18,11 @@ __device__ __forceinline__ float bf16_score(unsigned k) {
     return __uint_as_float(k>>31?(k^0x80000000u)&0xffff0000u:(~k)&0xffff0000u);
 }
 
-template<bool Packed=false>
+template<bool Packed=false,bool Round=false>
 __device__ __forceinline__ void best_eight(const float *logits,int *ids,float *scores,int t,int b) {
+    // The lower 16 bits of each rounded logit are free to break ties by
+    // expert ID. This also works for keys already packed by a projection.
+    constexpr bool keyed=Packed || Round;
     unsigned keys[8];
     if constexpr(Packed) {
         auto p=reinterpret_cast<const float4*>(logits);
@@ -35,8 +38,11 @@ __device__ __forceinline__ void best_eight(const float *logits,int *ids,float *s
         #pragma unroll
         for(int j=0;j<8;j++){
             float v=logits[b*256+t+j*32];
-            unsigned bits=__float_as_uint(v);
-            keys[j]=v==0?0x80000000u:(bits>>31?~bits:bits^0x80000000u);
+            if constexpr(Round) keys[j]=bf16_key(float(BF(v)),t+j*32);
+            else {
+                unsigned bits=__float_as_uint(v);
+                keys[j]=v==0?0x80000000u:(bits>>31?~bits:bits^0x80000000u);
+            }
         }
     }
     float top=0.f;
@@ -51,15 +57,15 @@ __device__ __forceinline__ void best_eight(const float *logits,int *ids,float *s
         }
         unsigned high=__reduce_max_sync(0xffffffff,k);
         int best;
-        if constexpr(Packed) {
+        if constexpr(keyed) {
             best=0xffff-(high&0xffff);
         } else best=__reduce_min_sync(0xffffffff,k==high?id:256);
         if(t==r) {
             ids[b*8+r]=best;
-            top=Packed?bf16_score(high):__uint_as_float(high>>31?high^0x80000000u:~high);
+            top=keyed?bf16_score(high):__uint_as_float(high>>31?high^0x80000000u:~high);
         }
         #pragma unroll
-        for(int j=0;j<8;j++) if(Packed?keys[j]==high:t+32*j==best) keys[j]=0;
+        for(int j=0;j<8;j++) if(keyed?keys[j]==high:t+32*j==best) keys[j]=0;
     }
     float highest=__shfl_sync(0xffffffff,top,0);
     float prob=t<8?__expf(top-highest):0.f;

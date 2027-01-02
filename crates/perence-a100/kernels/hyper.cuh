@@ -333,6 +333,8 @@ inline void apply_experts(cudaStream_t s,float *res,const BF *w,float *aux,BF *p
     else if(m<=48) norm<true,true,2><<<dim3(2,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
 #ifndef PERENCE_HOPPER
     else if(r.packed.ids) norm<true,true,4,true><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
+#else
+    else if(r.packed_down) norm<true,true,4,true><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
 #endif
     else norm<true,true,4><<<dim3(1,m),512,0,s>>>(res,w,aux,packed,nullptr,inj,r);
 }
