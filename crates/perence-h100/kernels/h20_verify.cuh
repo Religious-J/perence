@@ -10,6 +10,16 @@ inline constexpr unsigned commit_key(int len,int count) {
 
 struct H20Verify {
     bool enabled=false,split=false,row=false;
+    static constexpr bool batch_rows(int m) { return m>4 && m<=32; }
+    static constexpr bool wide_rows(int m) { return m>32 && m<=256; }
+    bool wide_projection(int batch,int len,int tail,int groups,bool verify) const {
+        return split && !tail && !groups && wide_rows(batch*len) &&
+               (verify ? len>=2 && len<=4 : len==1);
+    }
+    bool batch_projection(int m,int n,int k) const {
+        return enabled && batch_rows(m) && k==2048 &&
+               (n==12288 || n==9216 || n==248320);
+    }
     bool map_exchange(bool graphs,bool draft,bool bf_head) const {
         return graphs && (enabled || row || (!draft && bf_head));
     }

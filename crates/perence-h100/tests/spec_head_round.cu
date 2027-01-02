@@ -39,19 +39,20 @@ __global__ void edge_scores(float *scores) {
     int row=i/N,col=i%N;
     // Equal values across tile boundaries and exact +0/-0 ties. The final
     // row exercises non-finite propagation for greedy and NaN masking in draft.
-    float x=row==0 ? 1.f+float(col%97)*0x1p-16f :
-            row==1 ? (col&1 ? 0.f : -0.f) :
-            row==2 ? (col==N-1 ? -1.f : -1.125f) :
+    float x=row%4==0 ? 1.f+float(col%97)*0x1p-16f :
+            row%4==1 ? (col&1 ? 0.f : -0.f) :
+            row%4==2 ? (col==N-1 ? -1.f : -1.125f) :
                      (col==N-1 ? CUDART_NAN_F : col==4096 ? CUDART_INF_F : -2.f);
     scores[i]=x;
 }
 
 struct Buffers {
     BF *w=storage<BF>(size_t(N)*K), *packed=storage<BF>(R*K);
-    float *x=storage<float>(R*K), *scores=storage<float>(R*N);
-    draft80::Key *order=storage<draft80::Key>(R*32*draft80::partitions);
-    float *values=storage<float>(R*16), *partial=storage<float>(R*128);
-    int *ids=storage<int>(R*16), *choice=storage<int>(R*128), *tokens=storage<int>(R);
+    static constexpr int Max=256;
+    float *x=storage<float>(R*K), *scores=storage<float>(Max*N);
+    draft80::Key *order=storage<draft80::Key>(Max*32*draft80::partitions);
+    float *values=storage<float>(Max*16), *partial=storage<float>(Max*128);
+    int *ids=storage<int>(Max*16), *choice=storage<int>(Max*128), *tokens=storage<int>(Max);
     cudaStream_t s;
 
     void project(bool draft,int rows,int mode) {
@@ -175,6 +176,11 @@ int main() {
     for(int rows: {1,3,4}) for(bool draft:{false,true}) for(bool edges:{false,true})
         if(!draft || rows!=1) b.verify(draft,rows,edges);
     std::puts("PASS m1/m3/m4: FP32 projection bits, draft ids+scores, greedy ids, BF16 ties and invalids");
+    for(int rows:{33,48,64,96,128,192,Buffers::Max}) {
+        if(!hopper::H20Verify::wide_rows(rows))return 12;
+        for(bool draft:{false,true})b.verify(draft,rows,true);
+    }
+    std::puts("PASS wide target and draft selection with rounded ties, signed zeros and non-finite scores");
     b.replay_head();
     b.bench(true,3);
     for(int rows:{1,3,4}) b.bench(false,rows);

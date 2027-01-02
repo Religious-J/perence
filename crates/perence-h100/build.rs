@@ -7,5 +7,6 @@ fn main() {
         println!("cargo:rerun-if-changed=sm90.rs");
         println!("cargo:rerun-if-changed=../perence-a100/kernels");
         build_cuda::compile("90a", "hopper", sm90::verify);
+        println!("cargo:rustc-link-lib=dylib=cublasLt");
     }
 }

@@ -8,6 +8,7 @@ static void check(cublasStatus_t x) {
     if(x!=CUBLAS_STATUS_SUCCESS) throw std::runtime_error(cublasGetStatusString(x));
 }
 #include "../kernels/prompt_project.cuh"
+#include "../kernels/h20_verify.cuh"
 
 template<class T> T* alloc(int n) {
     T *p=nullptr;check_cuda(cudaMalloc(&p,n*sizeof(T)));return p;
@@ -44,7 +45,8 @@ int main(int argc,char **) {
         for(int seed:{121,172,351,470}) {
             init<<<Max*k/256,256,0,s>>>(x,Max*k,seed);
             init<<<n*k/256,256,0,s>>>(w,n*k,seed+23208);
-            for(int m=256;m<=Max;m+=m<1024?16:1) {
+            for(int m=33;m<=Max;m+=m<256?1:(m<1024?16:1)) {
+                if(m<256 && !hopper::H20Verify::wide_rows(m))return 3;
                 auto old=[&] {
                     const float a=1.f,b=0.f;
                     check(cublasGemmEx(h,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&a,w,CUDA_R_16BF,k,

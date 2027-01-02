@@ -24,6 +24,14 @@ Function : _ZN6hopper15quarter_productILi32EEEv
 Function : _ZN6hopper8contract
 /*0139*/ HGMMA.64x136x16.F32.BF16 R20, gdesc[UR4], gdesc[UR6], R20 ;
 /*013a*/ UTMALDG.2D [UR8], [UR12] ;
+Function : _ZN6hopper12batch_linearILb1ELi32E
+/*0490*/ LDGSTS.E.64 R8 ;
+/*0491*/ HGMMA.64x32x16.F32.BF16 R0 ;
+Function : _ZN6hopper12batch_linearILb1ELi16E
+/*0492*/ LDGSTS.E.64 R8 ;
+/*0493*/ HGMMA.64x16x16.F32.BF16 R0 ;
+Function : _ZN6hopper11batch_eightILb1E
+/*0494*/ HMMA.16816.F32.BF16 R0 ;
 Function : _ZN6hopper7experts6expand
 /*013b*/ QGMMA.64x96x32.F32.E4M3.E4M3 R0, gdesc[UR4], gdesc[UR6], R0 ;
 /*013c*/ UTMALDG.2D [UR8], [UR12] ;
@@ -311,6 +319,20 @@ Function : _ZN6hopper7experts7verify44downE
 /*02c2*/ LDGSTS.E.BYPASS.128 ;
 /*02c3*/ QGMMA.64x8x32.F32.E4M3.E4M3 ;";
 const REPORT: &str = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads";
+
+#[test]
+fn batch_projection_uses_bf16_math_and_async_loads_for_warp_groups() {
+    sm90::verify(CODE, REPORT).unwrap();
+    for op in [
+        "/*0490*/ LDGSTS",
+        "/*0491*/ HGMMA.64x32x16.F32.BF16",
+        "/*0492*/ LDGSTS",
+        "/*0493*/ HGMMA.64x16x16.F32.BF16",
+        "/*0494*/ HMMA.16816.F32.BF16",
+    ] {
+        assert!(sm90::verify(&CODE.replace(op, ""), REPORT).is_err(), "{op}");
+    }
+}
 
 #[test]
 fn row_fp8_waits_for_hc_and_publishes_the_activations_to_gdn_in_order() {

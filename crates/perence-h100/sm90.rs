@@ -137,6 +137,17 @@ pub fn verify(code: &str, assembler: &str) -> Result<(), String> {
             "QGMMA.64x128x32.F32.E4M3.E4M3",
             &[][..],
         ),
+        (
+            "hopper12batch_linearILb1ELi32E",
+            "HGMMA.64x32x16.F32.BF16",
+            ["LDGSTS"].as_slice(),
+        ),
+        (
+            "hopper12batch_linearILb1ELi16E",
+            "HGMMA.64x16x16.F32.BF16",
+            ["LDGSTS"].as_slice(),
+        ),
+        ("hopper11batch_eightILb1E", "HMMA.16816.F32.BF16", &[][..]),
         ("hopper8contract", "HGMMA.64x136x16.F32.BF16", panel),
         (
             "hopper15quarter_productILi8E",

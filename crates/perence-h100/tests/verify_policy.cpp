@@ -7,6 +7,17 @@ int main() {
             bool want=sms==78 && official && (!flag || flag[0]=='1');
             auto cfg=hopper::H20Verify::select(flag,sms,official,v);
             if(cfg.enabled!=want || cfg.split!=(want && v==130101) || cfg.row) return 1;
+            for(int batch:{1,2,8,9,11,16,32,33,64})for(int len:{1,2,3,4,5,8}) {
+                int m=batch*len;
+                bool large=m>32 && m<=256;
+                if(hopper::H20Verify::wide_rows(m)!=large)return 20;
+                for(bool verify:{true,false}) {
+                    bool ok=large && want && v==130101 && (verify?(len>=2 && len<=4):len==1);
+                    if(cfg.wide_projection(batch,len,0,0,verify)!=ok ||
+                       cfg.wide_projection(batch,len,1,0,verify) ||
+                       cfg.wide_projection(batch,len,0,2,verify))return 21;
+                }
+            }
             auto row=hopper::H20Verify::select(flag,sms,official,v,true);
             bool per_row=sms==78 && !official && (!flag || flag[0]=='1');
             if(row.row!=per_row || row.enabled!=want || row.split!=cfg.split) return 5;
