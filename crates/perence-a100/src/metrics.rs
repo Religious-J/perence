@@ -1,0 +1,492 @@
+//! Per-server metrics for the native Ampere/Hopper HTTP service.
+//!
+//! Only fixed labels appear on the wire. Do not attach a run, tenant, path,
+//! prompt, model output, error string or any other user-provided label.
+use std::{
+    fmt::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Instant,
+};
+
+mod engine;
+mod progress;
+pub(crate) use progress::Progress;
+
+const OPERATIONS: [&str; 4] = ["chat", "realtime", "prewarm", "delete"];
+const OUTCOMES: [&str; 7] = [
+    "success",
+    "invalid",
+    "unavailable",
+    "error",
+    "cancelled",
+    "overloaded",
+    "queue_timeout",
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Chat,
+    Realtime,
+    Prewarm,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Outcome {
+    Success,
+    Invalid,
+    Unavailable,
+    Error,
+    Cancelled,
+    Overloaded,
+    QueueTimeout,
+}
+
+// Record non-cumulative buckets. A token adds to just one bucket, not to every
+// larger one. The scrape builds a monotone cumulative series from the snapshot.
+const MICROS: [u64; 29] = [
+    100,
+    250,
+    500,
+    1_000,
+    2_000,
+    3_000,
+    4_000,
+    5_000,
+    8_000,
+    10_000,
+    15_000,
+    20_000,
+    30_000,
+    50_000,
+    75_000,
+    100_000,
+    150_000,
+    250_000,
+    500_000,
+    750_000,
+    1_000_000,
+    2_000_000,
+    3_000_000,
+    5_000_000,
+    10_000_000,
+    20_000_000,
+    30_000_000,
+    60_000_000,
+    120_000_000,
+];
+
+#[derive(Default)]
+struct Histogram {
+    buckets: [AtomicU64; MICROS.len() + 1],
+    sum: AtomicU64,
+}
+
+impl Histogram {
+    fn observe(&self, us: u64) {
+        let index = MICROS.partition_point(|&upper| upper < us);
+        self.sum.fetch_add(us, Relaxed);
+        self.buckets[index].fetch_add(1, Relaxed);
+    }
+
+    fn render(&self, text: &mut String, name: &str, help: &str) {
+        family(text, name, help, "histogram");
+        let mut count = 0;
+        for (upper, value) in MICROS.iter().zip(&self.buckets) {
+            count += value.load(Relaxed);
+            let bound = *upper as f64 / 1e6;
+            let _ = writeln!(text, "perence_{name}_bucket{{le=\"{bound}\"}} {count}");
+        }
+        count += self.buckets[MICROS.len()].load(Relaxed);
+        let sum = self.sum.load(Relaxed) as f64 / 1e6;
+        let _ = writeln!(text, "perence_{name}_bucket{{le=\"+Inf\"}} {count}");
+        let _ = writeln!(text, "perence_{name}_sum {sum}");
+        let _ = writeln!(text, "perence_{name}_count {count}");
+    }
+}
+
+fn family(text: &mut String, name: &str, help: &str, kind: &str) {
+    let _ = writeln!(text, "# HELP perence_{name} {help}");
+    let _ = writeln!(text, "# TYPE perence_{name} {kind}");
+}
+
+fn gauge(text: &mut String, name: &str, help: &str, value: u64) {
+    family(text, name, help, "gauge");
+    let _ = writeln!(text, "perence_{name} {value}");
+}
+
+fn counter(text: &mut String, name: &str, help: &str, value: &AtomicU64) {
+    family(text, name, help, "counter");
+    let _ = writeln!(text, "perence_{name} {}", value.load(Relaxed));
+}
+
+#[derive(Default)]
+pub(crate) struct Metrics {
+    pub(crate) engine: engine::Engine,
+    pub(crate) progress: Progress,
+    stalled: AtomicU64,
+    outcomes: [[AtomicU64; OUTCOMES.len()]; OPERATIONS.len()],
+    in_flight: AtomicU64,
+    prompt: AtomicU64,
+    cached: AtomicU64,
+    generated: AtomicU64,
+    drafted: AtomicU64,
+    checked: AtomicU64,
+    accepted: AtomicU64,
+    duration: Histogram,
+    first: Histogram,
+    per_token: Histogram,
+    interval: Histogram,
+}
+
+impl Metrics {
+    pub(crate) fn stalled(&self) {
+        self.stalled.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn begin(self: &Arc<Self>, op: Operation, limit: usize) -> Result<Request, ()> {
+        let mut seen = self.in_flight.load(Relaxed);
+        loop {
+            if seen >= limit as u64 {
+                self.outcomes[op as usize][Outcome::Overloaded as usize].fetch_add(1, Relaxed);
+                return Err(());
+            }
+            match self.in_flight.compare_exchange_weak(
+                seen,
+                seen + 1,
+                std::sync::atomic::Ordering::SeqCst,
+                Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => seen = current,
+            }
+        }
+        Ok(Request {
+            lease: Arc::new(Lease(self.clone())),
+            op,
+            result: Outcome::Cancelled,
+            start: Instant::now(),
+            first: None,
+            last: None,
+        })
+    }
+
+    pub(crate) fn render(
+        &self,
+        connected: bool,
+        slots: usize,
+        capacity: usize,
+        used: usize,
+        limit: usize,
+        worker_timeout: std::time::Duration,
+    ) -> String {
+        let busy = self.progress.busy_for();
+        let live = connected && busy < worker_timeout;
+        let draining = self.is_draining();
+        let ready = live && !draining;
+        let mut text = String::with_capacity(22_528);
+        let t = &mut text;
+        gauge(
+            t,
+            "ready",
+            "Whether the worker can serve requests.",
+            u64::from(ready),
+        );
+        gauge(
+            t,
+            "worker_live",
+            "Worker connected and not stalled.",
+            u64::from(live),
+        );
+        gauge(
+            t,
+            "draining",
+            "Service refusing new work while draining.",
+            u64::from(draining),
+        );
+        family(
+            t,
+            "worker_busy_seconds",
+            "Age of the current worker iteration. Zero when idle.",
+            "gauge",
+        );
+        let _ = writeln!(t, "perence_worker_busy_seconds {}", busy.as_secs_f64());
+        gauge(
+            t,
+            "max_slots",
+            "Maximum concurrent inference slots.",
+            slots as u64,
+        );
+        gauge(
+            t,
+            "admission_capacity",
+            "Capacity of the incoming worker channel.",
+            capacity as u64,
+        );
+        gauge(
+            t,
+            "admission_used",
+            "Jobs and reservations in the incoming worker channel.",
+            used as u64,
+        );
+        gauge(
+            t,
+            "max_in_flight",
+            "Maximum concurrent requests, including preparation and streaming.",
+            limit as u64,
+        );
+        gauge(
+            t,
+            "requests_in_flight",
+            "Admission leases held by requests or outstanding prompt preparation.",
+            self.in_flight.load(Relaxed),
+        );
+        family(
+            t,
+            "requests_total",
+            "Terminal requests by operation and outcome.",
+            "counter",
+        );
+        for (op, series) in OPERATIONS.iter().zip(&self.outcomes) {
+            for (result, value) in OUTCOMES.iter().zip(series) {
+                let n = value.load(Relaxed);
+                let _ = writeln!(
+                    t,
+                    "perence_requests_total{{operation=\"{op}\",outcome=\"{result}\"}} {n}"
+                );
+            }
+        }
+        counter(
+            t,
+            "prompt_tokens_total",
+            "Input tokens in successful generations, including cache hits.",
+            &self.prompt,
+        );
+        counter(
+            t,
+            "cached_tokens_total",
+            "Reused input tokens in successful generations.",
+            &self.cached,
+        );
+        counter(
+            t,
+            "generation_tokens_total",
+            "Output tokens in successful generations.",
+            &self.generated,
+        );
+        counter(
+            t,
+            "draft_tokens_total",
+            "Proposed speculative tokens in successful generations.",
+            &self.drafted,
+        );
+        counter(
+            t,
+            "checked_tokens_total",
+            "Checked speculative tokens in successful generations.",
+            &self.checked,
+        );
+        counter(
+            t,
+            "accepted_tokens_total",
+            "Accepted speculative tokens in successful generations.",
+            &self.accepted,
+        );
+        self.engine.render(t);
+        counter(
+            t,
+            "stalled_responses_total",
+            "Responses terminated because the reader buffer filled.",
+            &self.stalled,
+        );
+        self.duration.render(
+            t,
+            "request_duration_seconds",
+            "Arrival to successful generation completion.",
+        );
+        self.first.render(
+            t,
+            "time_to_first_token_seconds",
+            "Arrival to first model token at the response consumer.",
+        );
+        self.per_token.render(
+            t,
+            "time_per_output_token_seconds",
+            "Mean time per output token after the first, per successful generation.",
+        );
+        self.interval.render(
+            t,
+            "inter_token_seconds",
+            "Time between model tokens consumed by the API, including speculative bursts.",
+        );
+        text
+    }
+}
+
+/// The blocking tokenizer may still own input after its HTTP peer goes away.
+/// Hold capacity until both the request and its detached preparation are gone.
+pub(crate) struct Lease(Arc<Metrics>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Move into the response stream so an HTTP 200 cannot hide a later stream
+/// failure. A dropped handler or abandoned body has no explicit terminal event.
+pub(crate) struct Request {
+    pub(crate) lease: Arc<Lease>,
+    op: Operation,
+    result: Outcome,
+    start: Instant,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Request {
+    pub(crate) fn finish(mut self, outcome: Outcome) {
+        self.result = outcome;
+    }
+
+    pub(crate) fn token(&mut self, now: Instant) {
+        if let Some(previous) = self.last {
+            self.lease
+                .0
+                .interval
+                .observe((now - previous).as_micros() as u64);
+        } else {
+            self.lease
+                .0
+                .first
+                .observe((now - self.start).as_micros() as u64);
+            self.first = Some(now);
+        }
+        self.last = Some(now);
+    }
+
+    pub(crate) fn generated(
+        self,
+        prompt: usize,
+        cached: usize,
+        tokens: usize,
+        draft: Option<(usize, usize, usize)>,
+    ) {
+        let m = &self.lease.0;
+        m.duration.observe(self.start.elapsed().as_micros() as u64);
+        m.prompt.fetch_add(prompt as u64, Relaxed);
+        m.cached.fetch_add(cached as u64, Relaxed);
+        m.generated.fetch_add(tokens as u64, Relaxed);
+        if let Some((drafted, checked, accepted)) = draft {
+            m.drafted.fetch_add(drafted as u64, Relaxed);
+            m.checked.fetch_add(checked as u64, Relaxed);
+            m.accepted.fetch_add(accepted as u64, Relaxed);
+        }
+        if let (Some(first), Some(last)) = (self.first, self.last)
+            && tokens > 1
+        {
+            m.per_token
+                .observe((last - first).as_micros() as u64 / (tokens as u64 - 1));
+        }
+        self.finish(Outcome::Success);
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.lease.0.outcomes[self.op as usize][self.result as usize].fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn engine_snapshot_distinguishes_idle_slots_kv_and_step_kinds() {
+        let m = Metrics::default();
+        let elapsed = Duration::from_millis(27);
+        m.engine.capacity(16384, 8000, 2000, 1200);
+        m.engine.state(7, 2, 3, 11008, 4096);
+        m.engine.admitted(Duration::from_millis(300));
+        m.engine.step(0, 1024, elapsed);
+        m.engine.step(8, 992, elapsed);
+        m.engine.step(7, 0, elapsed);
+        m.engine.evicted();
+        let text = m.render(true, 16, 64, 1, 80, Duration::from_secs(120));
+        for item in [
+            "waiting_requests 7",
+            "running_requests 5",
+            "prefilling_requests 2",
+            "decoding_requests 3",
+            "kv_capacity_tokens 16384",
+            "kv_free_tokens 11008",
+            "kv_reserved_tokens 4096",
+            "device_allocated_bytes 8000",
+            "kv_reserved_bytes 2000",
+            "index_reserved_bytes 1200",
+            "queue_duration_seconds_sum 0.3",
+            "queue_duration_seconds_count 1",
+            "prefill_step_seconds_sum 0.027",
+            "mixed_step_seconds_count 1",
+            "decode_step_seconds_count 1",
+            "prefill_tokens_total 2016",
+            "decode_sequences_total 15",
+            "prefix_evictions_total 1",
+        ] {
+            assert!(
+                text.lines()
+                    .any(|s| s.strip_prefix("perence_") == Some(item)),
+                "{item}"
+            );
+        }
+        m.engine.state(0, 0, 0, 16384, 0);
+        let text = m.render(true, 16, 64, 0, 80, Duration::from_secs(120));
+        assert!(text.contains("perence_running_requests 0\n"));
+        assert!(text.contains("perence_kv_free_tokens 16384\n"));
+    }
+
+    #[test]
+    fn bucket_boundary_is_inclusive_and_cumulative_during_updates() {
+        let hist = Arc::new(Histogram::default());
+        hist.observe(100);
+        hist.observe(101);
+        hist.observe(121_000_000);
+        let mut text = String::new();
+        hist.render(&mut text, "h", "test");
+        assert!(text.contains("perence_h_bucket{le=\"0.0001\"} 1\n"));
+        assert!(text.contains("perence_h_bucket{le=\"0.00025\"} 2\n"));
+        assert!(text.contains("perence_h_bucket{le=\"+Inf\"} 3\n"));
+        let threads: Vec<_> = (0..4)
+            .map(|id| {
+                let h = hist.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10_000 {
+                        h.observe(i + id);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..50 {
+            text.clear();
+            hist.render(&mut text, "h", "test");
+            let counts: Vec<u64> = text
+                .lines()
+                .filter(|s| s.starts_with("perence_h_bucket") || s.starts_with("perence_h_count"))
+                .map(|s| s.rsplit_once(' ').unwrap().1.parse().unwrap())
+                .collect();
+            assert!(counts.is_sorted());
+            assert_eq!(counts[counts.len() - 1], counts[counts.len() - 2]);
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        text.clear();
+        hist.render(&mut text, "h", "test");
+        assert!(text.contains("perence_h_count 40003\n"));
+    }
+}

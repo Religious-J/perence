@@ -1,3 +1,4 @@
+use crate::metrics::{Metrics, Operation, Outcome};
 use crate::weights::Format;
 use std::time::Duration;
 
@@ -31,6 +32,16 @@ pub struct Job {
 }
 
 impl Job {
+    // The final sampled token is returned to the client without a KV write.
+    pub(crate) fn fits_context(&self, capacity: usize) -> bool {
+        !self.tokens.is_empty()
+            && self
+                .tokens
+                .len()
+                .saturating_add(self.max_tokens.saturating_sub(1))
+                <= capacity
+    }
+
     pub fn clear_images(&mut self) {
         self.images.clear();
     }
@@ -63,51 +74,80 @@ pub enum Event {
     Error(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Queued,
+    Admitted,
+    Stalled,
+}
+
 #[derive(Clone)]
 pub struct Replies {
     tx: mpsc::Sender<Event>,
-    stalled: watch::Sender<bool>,
+    status: watch::Sender<Progress>,
+    metrics: Arc<Metrics>,
+    #[cfg(feature = "native")]
+    pub(crate) submitted: std::time::Instant,
 }
 
 struct Inbox {
     rx: mpsc::Receiver<Event>,
-    stalled: watch::Receiver<bool>,
+    status: watch::Receiver<Progress>,
 }
 
-fn responses() -> (Replies, Inbox) {
+fn responses(metrics: &Arc<Metrics>) -> (Replies, Inbox) {
     let (tx, rx) = mpsc::channel(1024);
-    let (stalled, signal) = watch::channel(false);
+    let (status, signal) = watch::channel(Progress::Queued);
     (
-        Replies { tx, stalled },
-        Inbox {
-            rx,
-            stalled: signal,
+        Replies {
+            tx,
+            status,
+            metrics: metrics.clone(),
+            #[cfg(feature = "native")]
+            submitted: std::time::Instant::now(),
         },
+        Inbox { rx, status: signal },
     )
 }
 
 impl Replies {
+    pub(crate) fn admitted(&self) {
+        self.status.send_if_modified(|s| {
+            if *s == Progress::Queued {
+                *s = Progress::Admitted;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub fn send(&self, event: Event) -> Result<(), mpsc::error::TrySendError<Event>> {
         use mpsc::error::TrySendError;
-        if *self.stalled.borrow() {
-            return Err(TrySendError::Closed(event));
+        let status = *self.status.borrow();
+        match status {
+            Progress::Queued => self.admitted(),
+            Progress::Stalled => return Err(TrySendError::Closed(event)),
+            Progress::Admitted => {}
         }
         self.tx.try_send(event).inspect_err(|e| {
-            if matches!(e, TrySendError::Full(_)) {
-                self.stalled.send_replace(true);
+            if matches!(e, TrySendError::Full(_))
+                && self.status.send_replace(Progress::Stalled) != Progress::Stalled
+            {
+                self.metrics.stalled();
             }
         })
     }
 
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed() || *self.stalled.borrow()
+        self.tx.is_closed() || *self.status.borrow() == Progress::Stalled
     }
 
     pub async fn closed(&self) {
-        let mut signal = self.stalled.subscribe();
+        let mut signal = self.status.subscribe();
         tokio::select! {
             _ = self.tx.closed() => {},
-            _ = signal.wait_for(|stalled| *stalled) => {}
+            _ = signal.wait_for(|s| *s == Progress::Stalled) => {}
         }
     }
 }
@@ -115,7 +155,7 @@ impl Replies {
 impl Inbox {
     async fn recv(&mut self) -> Option<Event> {
         let event = self.rx.recv().await;
-        if *self.stalled.borrow() {
+        if *self.status.borrow() == Progress::Stalled {
             self.rx.close();
             return Some(Event::Error("response reader fell behind".into()));
         }
@@ -127,6 +167,9 @@ impl Inbox {
     }
 }
 
+mod admission;
+use admission::Input;
+pub use admission::Limits;
 mod output;
 mod realtime;
 mod request;
@@ -134,8 +177,7 @@ mod request;
 use axum::serve::ListenerExt;
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -164,14 +206,45 @@ pub async fn serve_with_limits(
     max_concurrent_slots: usize,
     format: Format,
 ) -> anyhow::Result<()> {
+    serve_observed(
+        listener,
+        tok,
+        tx,
+        max_seq_len,
+        max_concurrent_slots,
+        format,
+        (Arc::default(), Limits::for_slots(max_concurrent_slots)),
+    )
+    .await
+}
+
+pub(crate) async fn serve_observed(
+    listener: TcpListener,
+    tok: Arc<Qwen4Tokenizer>,
+    tx: mpsc::Sender<Job>,
+    max_seq_len: usize,
+    max_concurrent_slots: usize,
+    format: Format,
+    observations: (Arc<Metrics>, Limits),
+) -> anyhow::Result<()> {
+    let tracker = observations.0.clone();
     let bind = listener.local_addr()?.ip();
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
     });
     axum::serve(
         listener,
-        router_for(tok, tx, max_seq_len, max_concurrent_slots, bind, format),
+        observed_router(
+            tok,
+            tx,
+            max_seq_len,
+            max_concurrent_slots,
+            bind,
+            format,
+            observations,
+        ),
     )
+    .with_graceful_shutdown(async move { tracker.drained().await })
     .await?;
     Ok(())
 }
@@ -201,6 +274,25 @@ pub fn router_for(
     bind: std::net::IpAddr,
     format: Format,
 ) -> Router {
+    Limits::for_slots(max_concurrent_slots).router(
+        tok,
+        tx,
+        max_seq_len,
+        max_concurrent_slots,
+        bind,
+        format,
+    )
+}
+
+fn observed_router(
+    tok: Arc<Qwen4Tokenizer>,
+    tx: mpsc::Sender<Job>,
+    max_seq_len: usize,
+    max_concurrent_slots: usize,
+    bind: std::net::IpAddr,
+    format: Format,
+    observations: (Arc<Metrics>, Limits),
+) -> Router {
     let server = Arc::new(Server {
         model: format.model_id(),
         tok,
@@ -208,12 +300,17 @@ pub fn router_for(
         max_seq_len,
         max_concurrent_slots,
         local_cache: bind.is_loopback(),
+        metrics: observations.0,
+        limits: observations.1,
         fence: Default::default(),
         masks: Default::default(),
     });
     Router::new()
         .route("/health",get(health))
         .route("/ping",get(health))
+        .route("/livez",get(liveness))
+        .route("/readyz",get(health))
+        .route("/metrics",get(metrics))
         .route("/v1/models",get(async|State(s):State<Arc<Server>>|Json(json!({"object":"list","data":[{"id":s.model,"object":"model","owned_by":"perence"}]}))))
         .route("/v1/chat/completions",post(chat))
         .route("/v1/realtime",get(realtime::upgrade))
@@ -228,15 +325,45 @@ pub fn router_for(
         .with_state(server)
 }
 
+async fn metrics(State(s): State<Arc<Server>>) -> Response {
+    let capacity = s.tx.max_capacity();
+    let output = s.metrics.render(
+        !s.tx.is_closed(),
+        s.max_concurrent_slots,
+        capacity,
+        capacity - s.tx.capacity(),
+        s.limits.max_in_flight,
+        s.limits.worker_timeout,
+    );
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        output,
+    )
+        .into_response()
+}
+
+async fn liveness(State(s): State<Arc<Server>>) -> Response {
+    if s.live() {
+        Json(json!({"status":"ok"})).into_response()
+    } else {
+        unavailable()
+    }
+}
+
 async fn health(State(s): State<Arc<Server>>) -> Response {
-    if s.tx.is_closed() {
+    if !s.ready() {
         return unavailable();
     }
     Json(json!({"status":"ok","model":s.model,"max_seq_len":s.max_seq_len,"max_concurrent_slots":s.max_concurrent_slots})).into_response()
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
-    let kind = if status.is_client_error() {
+    let kind = if status == StatusCode::TOO_MANY_REQUESTS {
+        "rate_limit_error"
+    } else if status.is_client_error() {
         "invalid_request_error"
     } else {
         "server_error"
@@ -255,56 +382,44 @@ fn unavailable() -> Response {
     )
 }
 
-async fn chat(State(s): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
-    dispatch(s, headers, body, Action::Generate).await
+async fn chat(State(s): State<Arc<Server>>, req: Request) -> Response {
+    dispatch(s, req, Operation::Chat).await
 }
 
-async fn prewarm(State(s): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
-    dispatch(s, headers, body, Action::Prewarm).await
+async fn prewarm(State(s): State<Arc<Server>>, req: Request) -> Response {
+    dispatch(s, req, Operation::Prewarm).await
 }
 
-async fn dispatch(s: Arc<Server>, headers: HeaderMap, body: Bytes, action: Action) -> Response {
-    let Ok(permit) = s.tx.reserve().await else {
-        return unavailable();
+async fn dispatch(s: Arc<Server>, req: Request, op: Operation) -> Response {
+    let (mut output, request, _) = match s.admit(op, Input::Http(req)).await {
+        Ok(v) => v,
+        Err(e) => return e.response(),
     };
-    let state = s.clone();
-    let (prepared, mut output) = match tokio::task::spawn_blocking(move || {
-        let result = state.prepare(&headers, &body, action);
-        if let Ok(mut raw) = body.try_into_mut() {
-            raw.as_mut().zeroize();
-        }
-        result
-    })
-    .await
-    {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return fail(StatusCode::BAD_REQUEST, e),
-        Err(_) => {
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "prompt preparation failed",
-            );
-        }
-    };
-    if action == Action::Prewarm && !prepared.job.cache_write {
-        return fail(StatusCode::BAD_REQUEST, "prewarm requires cache writes");
-    }
-    s.submit(permit, prepared);
-    let result = if action == Action::Prewarm {
+    let result = if matches!(op, Operation::Prewarm) {
         loop {
             match output.rx.recv().await {
                 Some(Event::Done { cached_tokens, .. }) => {
+                    request.finish(Outcome::Success);
                     break Ok(Json(json!({"cached_tokens":cached_tokens})).into_response());
                 }
-                Some(Event::Error(msg)) => break Err(msg),
+                Some(Event::Error(msg)) => {
+                    request.finish(Outcome::Error);
+                    break Err(msg);
+                }
                 Some(_) => {}
-                None => return unavailable(),
+                None => {
+                    request.finish(Outcome::Unavailable);
+                    return unavailable();
+                }
             }
         }
-    } else if output.stream {
-        output.sse().await
     } else {
-        output.complete().await
+        output.request = Some(request);
+        if output.stream {
+            output.sse().await
+        } else {
+            output.complete().await
+        }
     };
     result.unwrap_or_else(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
@@ -314,17 +429,37 @@ async fn delete_run(
     Path(run): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let (tx, mut rx) = responses();
+    let request = match s.enter(Operation::Delete) {
+        Ok(r) => r,
+        Err(e) => return e.response(),
+    };
+    let (tx, mut rx) = responses(&s.metrics);
     let job = match s.delete_job(&headers, &run, tx) {
         Ok(job) => job,
-        Err(e) => return fail(StatusCode::BAD_REQUEST, e),
+        Err(e) => {
+            request.finish(Outcome::Invalid);
+            return fail(StatusCode::BAD_REQUEST, e);
+        }
     };
-    if s.enqueue(job).await.is_err() {
-        return unavailable();
+    match tokio::time::timeout(s.limits.queue_timeout, s.enqueue(job)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            request.finish(Outcome::Unavailable);
+            return unavailable();
+        }
+        Err(_) => {
+            request.finish(Outcome::QueueTimeout);
+            return admission::Rejection::Expired.response();
+        }
     }
-    match rx.recv().await {
-        Some(Event::Done { .. }) => StatusCode::NO_CONTENT.into_response(),
-        Some(Event::Error(msg)) => fail(StatusCode::INTERNAL_SERVER_ERROR, msg),
-        _ => unavailable(),
-    }
+    let (status, response) = match rx.recv().await {
+        Some(Event::Done { .. }) => (Outcome::Success, StatusCode::NO_CONTENT.into_response()),
+        Some(Event::Error(msg)) => (Outcome::Error, fail(StatusCode::INTERNAL_SERVER_ERROR, msg)),
+        _ => (Outcome::Unavailable, unavailable()),
+    };
+    request.finish(status);
+    response
 }
+
+#[cfg(test)]
+mod safety;

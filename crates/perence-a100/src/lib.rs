@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod http;
 pub mod locality;
+mod metrics;
 #[cfg(all(target_os = "linux", any(test, feature = "native")))]
 mod resident;
 pub mod resize;
@@ -22,3 +23,6 @@ pub mod eval;
 
 #[cfg(any(test, feature = "native"))]
 pub mod resume;
+
+#[cfg(any(test, feature = "native"))]
+mod shutdown;

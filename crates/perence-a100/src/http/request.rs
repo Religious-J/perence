@@ -77,6 +77,8 @@ pub(super) struct Server {
     pub tx: mpsc::Sender<Job>,
     pub max_seq_len: usize,
     pub max_concurrent_slots: usize,
+    pub metrics: Arc<crate::metrics::Metrics>,
+    pub limits: super::Limits,
     pub local_cache: bool,
     pub fence: RunDeletionFence,
     pub masks: Mutex<Masks>,
@@ -290,7 +292,7 @@ impl Server {
         }
         let stops = req.stop.map(|s| s.into_vec()).unwrap_or_default();
         let consumer = TokenStreamConsumer::new(self.tok.clone(), stops, thinking_open, &tools);
-        let (response, rx) = responses();
+        let (response, rx) = responses(&self.metrics);
         let usage = req.stream_options.is_some_and(|v| v.include_usage);
         let cache_write = scope.is_some() && admission.cache_write;
         let ttl = admission
@@ -348,10 +350,11 @@ impl Server {
             job.tokens.zeroize();
             job.tokens = expanded;
         }
-        if job.tokens.is_empty() || job.tokens.len() >= self.max_seq_len {
+        if !job.fits_context(self.max_seq_len) {
             return Err(format!(
-                "prompt length {} is outside the context limit of {}",
+                "prompt length {} with max_tokens {} is outside the context limit of {}",
                 job.tokens.len(),
+                job.max_tokens,
                 self.max_seq_len
             ));
         }
@@ -464,6 +467,10 @@ impl Server {
                 shared,
             )
         });
+        #[cfg(feature = "native")]
+        {
+            job.response.submitted = Instant::now();
+        }
         permit.send(job);
     }
 

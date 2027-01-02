@@ -55,6 +55,7 @@ pub struct Worker {
     idle: BinaryHeap<Reverse<usize>>,
     cache: Prefixes,
     clock: usize,
+    pub(crate) metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl Worker {
@@ -65,7 +66,15 @@ impl Worker {
         shortlist: Vec<i32>,
         cfg: Config,
     ) -> Self {
+        let metrics = Arc::<crate::metrics::Metrics>::default();
+        metrics.engine.capacity(
+            dev.available(),
+            dev.bytes,
+            dev.kv_reserved,
+            dev.index_reserved,
+        );
         Self {
+            metrics,
             dev,
             tokenizer,
             vocab: Arc::new(vocab),
@@ -77,6 +86,17 @@ impl Worker {
             clock: 0,
             cfg,
         }
+    }
+
+    fn observe_state(&self) {
+        let decoding = self.active.iter().filter(|s| s.decoding()).count();
+        self.metrics.engine.state(
+            self.waiting.len(),
+            self.active.len() - decoding,
+            decoding,
+            self.dev.available(),
+            self.reserved(),
+        );
     }
 
     fn receive(&mut self, job: Job) -> Result<()> {
@@ -100,13 +120,7 @@ impl Worker {
                 reason: "stop".into(),
                 cached_tokens: 0,
             });
-        } else if job.tokens.is_empty()
-            || job
-                .tokens
-                .len()
-                .saturating_add(job.max_tokens.saturating_sub(1))
-                > self.cfg.capacity
-        {
+        } else if !job.fits_context(self.cfg.capacity) {
             let _ = job.response.send(Event::Error(
                 "requested sequence exceeds available context".into(),
             ));
@@ -144,6 +158,7 @@ impl Worker {
     fn evict(&mut self) -> Result<bool> {
         if let Some(slot) = self.cache.evict() {
             self.dev.clear(slot)?;
+            self.metrics.engine.evicted();
             Ok(true)
         } else {
             Ok(false)
@@ -156,6 +171,9 @@ impl Worker {
         while available > 0 && queued > 0 {
             queued -= 1;
             let job = self.waiting.pop_front().unwrap();
+            if job.response.is_closed() {
+                continue;
+            }
             if !job.images.is_empty() && self.active.iter().any(|s| !s.job.images.is_empty()) {
                 self.waiting.push_back(job);
                 continue;
@@ -184,6 +202,10 @@ impl Worker {
                 self.waiting.push_back(job);
                 continue;
             };
+            job.response.admitted();
+            self.metrics
+                .engine
+                .admitted(job.response.submitted.elapsed());
             let Reverse(slot) = *self.idle.peek().unwrap();
             let response = job.response.clone();
             let mut s = match Session::new(job, slot, &self.tokenizer, &self.shortlist) {
@@ -445,6 +467,7 @@ impl Worker {
             }
         }
         let (emitted, snapshot) = self.finish_prompts(&work, out, 0)?;
+        self.metrics.engine.step(0, work.prompt.rows, at.elapsed());
         if self.cfg.timings {
             eprintln!(
                 "{}",
@@ -644,6 +667,7 @@ impl Worker {
             self.dev.commit(&take)?;
         }
         let (extra, _) = self.finish_prompts(&work, out, batch * (steps + 1))?;
+        self.metrics.engine.step(batch, prompt.rows, at.elapsed());
         if self.cfg.timings {
             let end = Instant::now();
             let after = group.iter().fold((0usize, 0usize), |(n, a), &i| {
@@ -676,14 +700,18 @@ impl Worker {
 
     pub async fn run(&mut self, mut rx: mpsc::Receiver<Job>) -> Result<()> {
         loop {
+            self.metrics.progress.busy_at(Instant::now());
             self.reap()?;
             if self.active.is_empty() && self.waiting.is_empty() {
+                self.observe_state();
+                self.metrics.progress.idle();
                 let job = if let Some(t) = self.cache.next_expiry() {
                     tokio::select! { j=rx.recv()=>j,_=tokio::time::sleep_until(t.into())=>continue }
                 } else {
                     rx.recv().await
                 };
                 if let Some(job) = job {
+                    self.metrics.progress.busy_at(Instant::now());
                     self.receive(job)?;
                 } else {
                     return Ok(());
@@ -706,6 +734,7 @@ impl Worker {
                 }
             }
             self.admit()?;
+            self.observe_state();
             if !self.decode()? {
                 self.prefill()?;
             }

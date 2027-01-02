@@ -1,0 +1,291 @@
+use super::{
+    Action, Format, Job, Operation, Outcome, Server, fail, output::Generation, request::Prepared,
+    unavailable,
+};
+use crate::metrics::{Lease, Request};
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{FromRequest, Request as Incoming},
+    http::{HeaderMap, HeaderValue, StatusCode, header::RETRY_AFTER},
+    response::Response,
+};
+use qwen4_server::qwen4_tokenizer::Qwen4Tokenizer;
+use serde_json::Value;
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::mpsc, time::timeout};
+use zeroize::{Zeroize, Zeroizing};
+
+/// An admission deadline runs once across upload, tokenization, queueing and
+/// slot acquisition. A running generation has no admission timeout.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub(super) max_in_flight: usize,
+    pub(super) queue_timeout: Duration,
+    pub(super) worker_timeout: Duration,
+}
+
+impl Limits {
+    pub fn new(max_in_flight: usize, queue_timeout_ms: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=65536).contains(&max_in_flight),
+            "max-in-flight must be in 1..=65536"
+        );
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&queue_timeout_ms),
+            "queue-timeout-ms must be in 1..=86400000"
+        );
+        Ok(Self {
+            max_in_flight,
+            queue_timeout: Duration::from_millis(queue_timeout_ms),
+            worker_timeout: Duration::from_secs(120),
+        })
+    }
+
+    pub(crate) fn for_slots(slots: usize) -> Self {
+        Self {
+            max_in_flight: slots.saturating_mul(5).clamp(1, 65536),
+            queue_timeout: Duration::from_secs(30),
+            worker_timeout: Duration::from_secs(120),
+        }
+    }
+
+    pub fn with_worker_timeout(mut self, ms: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=86_400_000).contains(&ms),
+            "worker-timeout-ms must be in 1..=86400000"
+        );
+        self.worker_timeout = Duration::from_millis(ms);
+        Ok(self)
+    }
+
+    pub fn router(
+        self,
+        tok: Arc<Qwen4Tokenizer>,
+        tx: mpsc::Sender<Job>,
+        max_seq_len: usize,
+        max_concurrent_slots: usize,
+        bind: std::net::IpAddr,
+        format: Format,
+    ) -> Router {
+        super::observed_router(
+            tok,
+            tx,
+            max_seq_len,
+            max_concurrent_slots,
+            bind,
+            format,
+            (Arc::default(), self),
+        )
+    }
+}
+
+pub(super) enum Input {
+    Http(Incoming),
+    WebSocket(HeaderMap, Value),
+}
+
+enum Payload {
+    Body(HeaderMap, Bytes),
+    Event(HeaderMap, Value),
+}
+
+impl Input {
+    async fn read(self, server: &Arc<Server>) -> Result<Payload, Rejection> {
+        Ok(match self {
+            Self::Http(req) => {
+                let headers = req.headers().clone();
+                let body = Bytes::from_request(req, server)
+                    .await
+                    .map_err(|e| Rejection::Body(e.status()))?;
+                Payload::Body(headers, body)
+            }
+            Self::WebSocket(headers, body) => Payload::Event(headers, body),
+        })
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        if let Self::Body(_, body) = self
+            && let Ok(mut raw) = std::mem::take(body).try_into_mut()
+        {
+            raw.as_mut().zeroize();
+        }
+    }
+}
+
+impl Payload {
+    fn prepare(
+        self,
+        s: &Server,
+        action: Action,
+        _lease: Arc<Lease>,
+    ) -> Result<(Prepared, Generation), String> {
+        match &self {
+            Self::Body(headers, body) => s.prepare(headers, body, action),
+            Self::Event(headers, body) => {
+                let raw = Zeroizing::new(serde_json::to_vec(body).map_err(|e| e.to_string())?);
+                s.prepare(headers, &raw, action)
+            }
+        }
+    }
+}
+
+pub(super) enum Rejection {
+    Unavailable,
+    Overloaded,
+    Expired,
+    Body(StatusCode),
+    Invalid(String),
+    Preparation,
+}
+
+impl Rejection {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::Unavailable => Outcome::Unavailable,
+            Self::Overloaded => Outcome::Overloaded,
+            Self::Expired => Outcome::QueueTimeout,
+            Self::Invalid(_) | Self::Body(_) => Outcome::Invalid,
+            Self::Preparation => Outcome::Error,
+        }
+    }
+
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Unavailable => "inference worker unavailable",
+            Self::Overloaded => "inference capacity exhausted",
+            Self::Expired => "request queue deadline exceeded",
+            Self::Body(StatusCode::PAYLOAD_TOO_LARGE) => "request body too large",
+            Self::Body(_) => "could not read request body",
+            Self::Invalid(s) => s,
+            Self::Preparation => "prompt preparation failed",
+        }
+    }
+
+    pub(super) fn response(self) -> Response {
+        let status = match self {
+            Self::Unavailable => return unavailable(),
+            Self::Overloaded => StatusCode::TOO_MANY_REQUESTS,
+            Self::Expired => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Body(code) => code,
+            Self::Invalid(_) => StatusCode::BAD_REQUEST,
+            Self::Preparation => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let mut reply = fail(status, self.message());
+        if matches!(self, Self::Expired | Self::Overloaded) {
+            reply
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        reply
+    }
+}
+
+impl Server {
+    pub(super) fn live(&self) -> bool {
+        !self.tx.is_closed() && self.metrics.progress.busy_for() < self.limits.worker_timeout
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        !self.metrics.is_draining() && self.live()
+    }
+
+    pub(super) fn enter(&self, op: Operation) -> Result<Request, Rejection> {
+        if !self.ready() {
+            self.metrics.unavailable(op);
+            return Err(Rejection::Unavailable);
+        }
+        let request = self
+            .metrics
+            .begin(op, self.limits.max_in_flight)
+            .map_err(|_| Rejection::Overloaded)?;
+        // Recheck after taking the lease so a concurrent drain cannot miss it.
+        if !self.ready() {
+            request.finish(Outcome::Unavailable);
+            return Err(Rejection::Unavailable);
+        }
+        Ok(request)
+    }
+
+    pub(super) async fn admit(
+        self: &Arc<Self>,
+        op: Operation,
+        input: Input,
+    ) -> Result<(Generation, Request, usize), Rejection> {
+        let request = self.enter(op)?;
+        let result = timeout(
+            self.limits.queue_timeout,
+            self.enqueue_input(op, input, request.lease.clone()),
+        )
+        .await
+        .unwrap_or(Err(Rejection::Expired));
+        match result {
+            Ok((output, len)) => Ok((output, request, len)),
+            Err(failure) => {
+                request.finish(failure.outcome());
+                Err(failure)
+            }
+        }
+    }
+
+    async fn enqueue_input(
+        self: &Arc<Self>,
+        op: Operation,
+        input: Input,
+        lease: Arc<Lease>,
+    ) -> Result<(Generation, usize), Rejection> {
+        let prewarm = matches!(op, Operation::Prewarm);
+        let typing = prewarm && matches!(input, Input::WebSocket(..));
+        let action = if prewarm {
+            Action::Prewarm
+        } else {
+            Action::Generate
+        };
+        let data = input.read(self).await?;
+        // Drafts from live typing are opportunistic. Never queue one behind a
+        // real generation. Reserve before launching a potentially costly task.
+        let permit = if typing {
+            self.tx.try_reserve().map_err(|e| match e {
+                mpsc::error::TrySendError::Closed(_) => Rejection::Unavailable,
+                mpsc::error::TrySendError::Full(_) => Rejection::Overloaded,
+            })?
+        } else {
+            self.tx
+                .reserve()
+                .await
+                .map_err(|_| Rejection::Unavailable)?
+        };
+        let state = self.clone();
+        let (mut prepared, mut output) =
+            tokio::task::spawn_blocking(move || data.prepare(&state, action, lease))
+                .await
+                .map_err(|_| Rejection::Preparation)?
+                .map_err(Rejection::Invalid)?;
+        let job = &mut prepared.job;
+        if prewarm && !job.cache_write {
+            return Err(Rejection::Invalid("prewarm requires cache writes".into()));
+        }
+        if typing {
+            let end = self.tok.im_end_id().ok_or(Rejection::Preparation)?;
+            let n = job
+                .tokens
+                .iter()
+                .rposition(|&v| v == end)
+                .ok_or(Rejection::Preparation)?;
+            job.tokens[n..].zeroize();
+            job.tokens.truncate(n);
+        }
+        let len = job.tokens.len();
+        self.submit(permit, prepared);
+        // A closed sender is handled by the normal response consumer. Do
+        // not lose a queued error or consume the SSE Cached header here.
+        let _ = output
+            .rx
+            .status
+            .wait_for(|s| !matches!(s, super::Progress::Queued))
+            .await;
+        Ok((output, len))
+    }
+}

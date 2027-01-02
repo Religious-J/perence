@@ -11,13 +11,14 @@ use axum::{
 use futures_util::{SinkExt, StreamExt, future::BoxFuture, stream::SplitSink};
 use qwen4_server::ws_prefill::stable_draft_prefix;
 use serde_json::{Value, json};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use super::{
-    Action, Event,
+    Event, Input,
     output::{Message, next_id},
     request::{Server, retention},
 };
+use crate::metrics::{Operation, Outcome};
 
 type Writer = SplitSink<WebSocket, Frame>;
 type Draft = BoxFuture<'static, Option<usize>>;
@@ -27,6 +28,9 @@ pub(super) async fn upgrade(
     State(server): State<Arc<Server>>,
     headers: HeaderMap,
 ) -> Response {
+    if !server.ready() {
+        return super::unavailable();
+    }
     ws.max_message_size(64 << 20)
         .on_upgrade(move |socket| async move {
             let _ = run(socket, server, headers).await;
@@ -126,31 +130,24 @@ impl Session {
         let headers = self.headers.clone();
         self.draft = Some(Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(35)).await;
-            let ctx = s.clone();
-            let (mut prepared, mut output) = tokio::task::spawn_blocking(move || {
-                let raw = Zeroizing::new(serde_json::to_vec(&body).ok()?);
-                ctx.prepare(&headers, &raw, Action::Prewarm).ok()
-            })
-            .await
-            .ok()??;
-            let job = &mut prepared.job;
-            if !job.cache_write {
-                return None;
-            }
-            let end = s.tok.im_end_id()?;
-            let count = job.tokens.iter().rposition(|&id| id == end)?;
-            job.tokens[count..].zeroize();
-            job.tokens.truncate(count);
-            s.submit(s.tx.try_reserve().ok()?, prepared);
+            let (mut output, request, count) = s
+                .admit(Operation::Prewarm, Input::WebSocket(headers, body))
+                .await
+                .ok()?;
             while let Some(ev) = output.rx.recv().await {
                 match ev {
                     Event::Done { cached_tokens, .. } => {
+                        request.finish(Outcome::Success);
                         return Some(count.saturating_sub(cached_tokens));
                     }
-                    Event::Error(_) => break,
+                    Event::Error(_) => {
+                        request.finish(Outcome::Error);
+                        return None;
+                    }
                     _ => {}
                 }
             }
+            request.finish(Outcome::Unavailable);
             None
         }));
     }
@@ -206,14 +203,11 @@ async fn respond(
     body: Value,
     id: &str,
 ) -> Result<Value, String> {
-    let state = s.clone();
-    let (job, mut generation) = tokio::task::spawn_blocking(move || {
-        let raw = Zeroizing::new(serde_json::to_vec(&body).map_err(|e| e.to_string())?);
-        state.prepare(&headers, &raw, Action::Generate)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    s.enqueue(job).await?;
+    let (mut generation, request, _) = s
+        .admit(Operation::Realtime, Input::WebSocket(headers, body))
+        .await
+        .map_err(|e| e.message().to_owned())?;
+    generation.request = Some(request);
     let mut result = Message::default();
     loop {
         let step = generation.next().await?;
@@ -284,6 +278,7 @@ async fn run(socket: WebSocket, s: Arc<Server>, headers: HeaderMap) -> Result<()
     loop {
         let message = tokio::select! {
             biased;
+            _=s.metrics.draining()=>break,
             inbound=rx.next()=>inbound,
             warmed=async{session.draft.as_mut().expect("pending").await},if session.draft.is_some()=>{
                 session.draft=None;
