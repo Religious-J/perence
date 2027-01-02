@@ -16,6 +16,11 @@ static int run(cudaStream_t s,bool draft) {
     for(int m=1;m<=8;m++)for(int batch=1;batch<=2;batch++)for(int mode=0;mode<256;mode++) {
         bool want=batch==1 && (draft ? (mode==9 && (m==3 || m==4)) : (m==1 && mode==1));
         if(x.use(m,0,m,mode,batch)!=want || x.use(m,1,m,mode,batch) || x.use(m,0,m+1,mode,batch))return 3;
+        int device_tokens[8]{};
+        int *selected=x.output(device_tokens,m,0,m,mode,batch);
+        if(selected!=(want?x.mapped->tokens:device_tokens) ||
+           x.output(device_tokens,m,1,m,mode,batch)!=device_tokens ||
+           x.output(device_tokens,m,0,m+1,mode,batch)!=device_tokens)return 9;
         if(x.propose(batch,m,false,false)!=(draft && batch==1 && m<=3)
            || x.propose(batch,m,true,false) || x.propose(batch,m,false,true))return 4;
     }
@@ -28,7 +33,7 @@ static int run(cudaStream_t s,bool draft) {
         if(draft!=(n>1))continue;
         auto launch=[&] {
             decode_embeddings<<<dim3(9,n),256,0,s>>>(x.mapped,weight.p,vision.p,rows.p,features.p,state.p);
-            echo_rows<<<1,n,0,s>>>(rows.p,x.mapped->tokens);
+            echo_rows<<<1,n,0,s>>>(rows.p,x.output(nullptr,n,0,n,draft?9:1,1));
         };
         cudaGraph_t graph;cudaGraphExec_t executable;
         check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));launch();

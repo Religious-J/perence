@@ -106,7 +106,7 @@ namespace hopper {
 __global__ void route_eight(const float *__restrict__ logits,float *__restrict__ scores,
                        const float *__restrict__ x,const BF *__restrict__ w,float *__restrict__ raw,
                        int8_t *__restrict__ q,float *__restrict__ scales,int *sorted,int4 *tiles,int m,
-                       int8_t *grouped,float *groups) {
+                       int8_t *grouped,float *groups,bool direct=false) {
     int t=threadIdx.x,b=blockIdx.x;
     if(b<m) return shared_gate(b,t,x,w,raw,q,scales);
     // Two additional CTAs per token quantize the routed input alongside the shared gate.
@@ -121,7 +121,7 @@ __global__ void route_eight(const float *__restrict__ logits,float *__restrict__
     int lane=t%32,warp=t/32;
     // A warp per token writes route IDs directly into the existing
     // rank workspace. No histogram, sorted tiles or inverse permutation.
-    if(grouped && experts::warp_rows(m)) {
+    if((direct || grouped) && experts::warp_rows(m)) {
         if(warp<m) best_eight(logits,sorted,scores,lane,warp);
         return;
     }
@@ -178,7 +178,7 @@ __global__ void route_input(const float *logits,float *scores,const float *x,con
 }
 
 inline bool route_plan(cudaStream_t s,const float *logits,float *scores,const float *x,const BF *w,float *raw,
-                       int8_t *q,float *scales,experts::Workspace ws,bool block128=false) {
+                       int8_t *q,float *scales,experts::Workspace ws,bool block128=false,bool direct=false) {
     if(block128 && ws.m>=9 && ws.m<=32) {
         // ws.hq is free until after Gate/Up. The plan consumes the IDs here
         // before the intermediate activations are quantized on this stream.
@@ -192,7 +192,7 @@ inline bool route_plan(cudaStream_t s,const float *logits,float *scores,const fl
     int blocks=ws.m+1+(block128?ws.m*2:0);
     route_eight<<<blocks,256,0,s>>>(logits,scores,x,w,raw,q,scales,ws.sorted,ws.tiles,ws.m,
                                     block128?experts::routed_input(ws):nullptr,
-                                    block128?experts::routed_scales(ws):nullptr);
+                                    block128?experts::routed_scales(ws):nullptr,direct);
     return true;
 }
 }

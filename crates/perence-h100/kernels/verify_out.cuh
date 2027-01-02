@@ -2,7 +2,7 @@
 #include "links.cuh"
 
 namespace hopper {
-// Identical [2,4,2048] FP32 partials to the K=2048 cuBLAS batches.
+// Identical [2,rows,2048] FP32 partials to the K=2048 cuBLAS batches.
 // A warp group owns 64 output channels of one half. Each stage holds
 // four K=64 weight panels and four activation panels padded to eight rows.
 constexpr int out_stages=5;
@@ -10,7 +10,7 @@ constexpr int out_panel=4*(64+8)*128;
 
 __global__ __launch_bounds__(128)
 void verify_out4(const __grid_constant__ CUtensorMap x,const __grid_constant__ CUtensorMap w,
-                 float *y) {
+                 float *y,int rows) {
     constexpr int lead=out_stages-1;
     extern __shared__ __align__(1024) int8_t buf[];
     __shared__ uint64_t ready[out_stages];
@@ -69,13 +69,15 @@ void verify_out4(const __grid_constant__ CUtensorMap x,const __grid_constant__ C
         __syncthreads();
     }
     int row=lane%4*2;
-    if(row<4) {
-        auto dst=y+(half*4+row)*2048+col+16*warp+lane/4;
-        dst[0]=d[0];dst[2048]=d[1];dst[8]=d[2];dst[2048+8]=d[3];
+    if(row<rows) {
+        auto dst=y+(half*rows+row)*2048+col+16*warp+lane/4;
+        dst[0]=d[0];dst[8]=d[2];
+        if(row+1<rows) { dst[2048]=d[1];dst[2048+8]=d[3]; }
     }
 }
 
-inline cudaError_t project_out4(cudaStream_t s,const BF *x,const BF *w,float *y) {
+inline cudaError_t project_out4(cudaStream_t s,const BF *x,const BF *w,float *y,int rows=4) {
+    if(rows<1 || rows>4) return cudaErrorInvalidValue;
     constexpr int bytes=out_stages*out_panel;
     static const auto init=cudaFuncSetAttribute(verify_out4,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
     if(init!=cudaSuccess) return init;
@@ -89,8 +91,8 @@ inline cudaError_t project_out4(cudaStream_t s,const BF *x,const BF *w,float *y)
                 CU_TENSOR_MAP_L2_PROMOTION_L2_128B,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     };
     CUtensorMap a,b;
-    if(encode(a,x,4,8)!=CUDA_SUCCESS || encode(b,w,2048,64)!=CUDA_SUCCESS)
+    if(encode(a,x,rows,8)!=CUDA_SUCCESS || encode(b,w,2048,64)!=CUDA_SUCCESS)
         return cudaErrorInvalidValue;
-    return dependent(s,64,128,bytes,verify_out4,a,b,y);
+    return dependent(s,64,128,bytes,verify_out4,a,b,y,rows);
 }
 }

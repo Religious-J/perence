@@ -149,8 +149,10 @@ __host__ __device__ constexpr int pair_weight(int t) {
 // warps handle the original K=512 sections. In an m16n8 MMA, split the
 // rows into 4 tokens x 4 stripes and the columns into 2 weights x 4
 // stripes. Only matching stripes contribute to each dot product.
-__global__ __launch_bounds__(512)
-void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
+// For one live token, read only row zero. The MMA lanes still participate
+// in every shuffle and the CTA commits just the first two channels.
+template<bool One>
+__device__ __forceinline__ void pair_down(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
     int t=threadIdx.x,lane=t%32,warp=t/32,group=lane/4;
     int col=blockIdx.x*2,k=warp*512+lane%4*8;
     int row=group/2,stripe=group%2;
@@ -164,7 +166,7 @@ void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
     float4 d{};
     #pragma unroll
     for(int i=0;i<4;i++) {
-        auto p=x+row*8192+k+stripe*32+i*128;
+        auto p=x+(One?0:row)*8192+k+stripe*32+i*128;
         auto a=fetch16(p),b=fetch16(p+64);
         mma(d,{a.x,b.x,a.y,b.y},v[i].x,v[i].y);
         mma(d,{a.z,b.z,a.w,b.w},v[i].z,v[i].w);
@@ -180,7 +182,7 @@ void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
     __shared__ float part[16][8];
     if(!(lane&5)) part[warp][row*2+lane/2%2]=p;
     __syncthreads();
-    if(t<8) {
+    if(t<(One?2:8)) {
         float sum=0.f;
         #pragma unroll
         for(int i=0;i<16;i++) sum+=part[i][t];
@@ -190,13 +192,22 @@ void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
     }
 }
 
+__global__ __launch_bounds__(512)
+void verify_pair4(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
+    pair_down<false>(x,w,inject,low,inj);
+}
+__global__ __launch_bounds__(512)
+void pair1(const BF *x,const BF *w,const BF *inject,BF *low,float *inj) {
+    pair_down<true>(x,w,inject,low,inj);
+}
+
 // One warp owns two neighboring channels across all four residual strands.
 // Pack the two independent K stripes into opposite quadrants of m16n8.
 // A diagonal pair then reproduces the original two FP32 partial sums.
 // No cross-warp reduction or intermediate global buffer is required.
 constexpr int up_warps=20;
-__global__ __launch_bounds__(up_warps*32)
-void verify_up4(const float *normalized,const BF *low,const BF *w,
+template<bool One>
+__device__ __forceinline__ void pair_up(const float *normalized,const BF *low,const BF *w,
                 float *out,BF *packed,BF *tap,int *ready) {
     int t=threadIdx.x,warp=t/32,lane=t%32,group=lane/4;
     int strand=group/2,channel=group%2;
@@ -216,9 +227,9 @@ void verify_up4(const float *normalized,const BF *low,const BF *w,
     }
     cudaGridDependencySynchronize();
     if(ready && !t && !blockIdx.x) *ready=0;
-    const BF *activ=low+(group%4)*256+(group/4)*32+k;
-    auto *norm=normalized+row*8192+strand*2048+col;
-    float gx=fetch1(norm),gy=fetch1(norm+8192);
+    const BF *activ=low+(One?0:group%4)*256+(group/4)*32+k;
+    auto *norm=normalized+(One?0:row)*8192+strand*2048+col;
+    float gx=fetch1(norm),gy=One?0.f:fetch1(norm+8192);
     float4 d{};
     #pragma unroll
     for(int i=0;i<4;i++) {
@@ -243,7 +254,7 @@ void verify_up4(const float *normalized,const BF *low,const BF *w,
     }
     a*=.25f;b*=.25f;
     float c=take(a,lane|6),e=take(b,lane|6);
-    if(lane>=2) return;
+    if(lane>=(One?1:2)) return;
     auto send=[&](int r,float f,float g) {
         int i=r*2048+first;
         *reinterpret_cast<float2*>(out+i)={f,g};
@@ -252,13 +263,35 @@ void verify_up4(const float *normalized,const BF *low,const BF *w,
         if(tap) *reinterpret_cast<unsigned*>(tap+r*10240+first)=bits;
     };
     send(row,a,c);
-    send(row+1,b,e);
+    if constexpr(!One) send(row+1,b,e);
+}
+
+__global__ __launch_bounds__(up_warps*32)
+void verify_up4(const float *normalized,const BF *low,const BF *w,
+                float *out,BF *packed,BF *tap,int *ready) {
+    pair_up<false>(normalized,low,w,out,packed,tap,ready);
+}
+__global__ __launch_bounds__(up_warps*32)
+void pair_up1(const float *normalized,const BF *low,const BF *w,
+                float *out,BF *packed,BF *tap,int *ready) {
+    pair_up<true>(normalized,low,w,out,packed,tap,ready);
+}
+
+inline void one_link(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inject,
+                     float *aux,float *buf,float *inj,float *out,BF *scratch,int *ready,BF *tap=nullptr) {
+    auto *low=reinterpret_cast<BF*>(buf);
+    auto st=hopper::dependent(s,130,512,0,pair1,scratch,down_w,inject,low,inj);
+    if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
+    st=hopper::dependent(s,(1024+up_warps-1)/up_warps,up_warps*32,0,
+                         pair_up1,aux,low,up_w,out,scratch+256,tap,ready);
+    if(st!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(st));
 }
 
 inline void verify_links(cudaStream_t s,const BF *down_w,const BF *up_w,const BF *inject,
                          float *aux,float *buf,float *inj,float *out,int m,BF *scratch,BF *tap,int *ready=nullptr) {
     // The paired kernel reads the full packed input until the last CTA.
     // Store its 1024 BF16 results in the dead projection scratch instead.
+    if(m==1 && inject) return one_link(s,down_w,up_w,inject,aux,buf,inj,out,scratch,ready,tap);
     if(m==4 && inject) {
         auto *low=reinterpret_cast<BF*>(buf);
         auto st=hopper::dependent(s,130,512,0,verify_pair4,scratch,down_w,inject,low,inj);

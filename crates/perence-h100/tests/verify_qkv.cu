@@ -54,7 +54,9 @@ static void check_launch(cudaStream_t s,const BF *x,const BF *w,const BF *side,
             std::exit(6);
         }
     }
-    if(p.gridDim.x!=unsigned((n+width)/8) || p.blockDim.x!=(four?128u:256u)) {
+    bool short_rows=m<4 && (width==64 || width==128 || width==640);
+    if(short_rows && p.func!=reinterpret_cast<void*>(hopper::short_projection(m,width)))std::exit(7);
+    if(p.gridDim.x!=unsigned((n+width)/8) || p.blockDim.x!=(four || short_rows?128u:256u)) {
         std::fprintf(stderr,"m=%d n=%d width=%d grid=%u threads=%u\n",m,n,width,p.gridDim.x,p.blockDim.x);
         std::exit(5);
     }
@@ -72,7 +74,7 @@ int main() {
     d.bf_input=d.alloc<BF>(4*(k+256));
     cudaStream_t linked;
     check(cudaStreamCreateWithFlags(&linked,cudaStreamNonBlocking));
-    for(int m:{2,3,4}) for(int width:{64,128,640}) {
+    for(int m:{1,2,3,4}) for(int width:{64,128,640}) {
         int n=width==64?12288:9216;
         const BF *s=side.p+(640-width)*k;
         Matrix mat{nullptr,nullptr,n,k,false,w.p};

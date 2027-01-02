@@ -18,6 +18,9 @@ struct DecodeExchange {
         if(!mapped || batch!=1 || tail || outputs!=count) return false;
         return draft ? mode==9 && (count==3 || count==4) : mode==1 && count==1;
     }
+    int *output(int *normal,int count,int tail,int outputs,int mode,int batch) const {
+        return use(count,tail,outputs,mode,batch)?mapped->tokens:normal;
+    }
     bool propose(int batch,int steps,bool sample,bool shortlist) const {
         return mapped && draft && batch==1 && steps>=1 && steps<=3 && !sample && !shortlist;
     }

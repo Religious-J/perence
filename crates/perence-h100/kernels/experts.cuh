@@ -13,7 +13,11 @@ constexpr int width=512;
 constexpr int routes=8;
 constexpr int total=routes+1;
 
-inline int tile_height(int m,bool block=false) {
+inline int tile_height(int m,bool block=false,bool h20=false) {
+    // At 32-48 concurrent four-row packs the block kernel favors
+    // narrow tiles. The row kernel can retain TMA Down through m=256.
+    if(h20 && block && m<=192) return 8;
+    if(h20 && !block && m>192 && m<=256) return 16;
     if(m<=192) return m<=112?8:16;
     // Prefill with 128-column scales accumulates after every K panel.
     // A 32-row tile bounds register and shared-memory demand on SM90.
@@ -22,15 +26,24 @@ inline int tile_height(int m,bool block=false) {
     return m<7680?64:96;
 }
 
-inline int capacity(int m,bool block=false) {
-    return m*routes<=256?m*routes:256+(m*routes-256)/tile_height(m,block);
+// Short row FP8 prefills on H20 leave many partially filled 48/64-row
+// tiles. Reuse the block path's 32-row capacity, with row scales throughout.
+inline bool compact_prompt(int m) {return m>=992 && m<=4096;}
+
+inline int tile_capacity(int m,int rows) {
+    return m*routes<=256?m*routes:256+(m*routes-256)/rows;
+}
+
+inline int capacity(int m,bool block=false,bool h20=false) {
+    return tile_capacity(m,tile_height(m,block,h20));
 }
 
 inline size_t bytes(int m) {
     if(m<1 || m>8192) return 0;
     constexpr size_t per_token=total*(hidden*sizeof(float)+width+4*sizeof(float))+routes*sizeof(int);
-    // The block path has the smaller tile height, so it bounds both layouts.
-    return size_t(m)*per_token+(1+capacity(m,true))*sizeof(int4);
+    // Bound all layouts, including row FP8's smaller tiles at 193..256.
+    const int block=capacity(m,true,true),row=capacity(m,false,true);
+    return size_t(m)*per_token+(1+(block>row?block:row))*sizeof(int4);
 }
 
 struct Panel {
@@ -62,6 +75,9 @@ struct Routes {
     float *warp_mid=nullptr;
     bool verify4_grouped=false;
     bool h20_verify4=false;
+    bool h20_row=false;
+    bool h20_prefill=false;
+    bool h20_batch=false;
 };
 
 struct Workspace {
@@ -75,9 +91,9 @@ struct Workspace {
     SharedCta extra{};
 };
 
-inline Workspace layout(void *base,int m,bool block=false) {
+inline Workspace layout(void *base,int m,bool block=false,bool h20=false) {
     auto tiles=static_cast<int4*>(base);
-    auto sorted=reinterpret_cast<int*>(tiles+capacity(m,block)+1);
+    auto sorted=reinterpret_cast<int*>(tiles+capacity(m,block,h20)+1);
     auto terms=reinterpret_cast<float*>(sorted+m*routes);
     auto hq=reinterpret_cast<int8_t*>(terms+m*total*hidden);
     auto hs=reinterpret_cast<float*>(hq+m*total*width);
@@ -259,7 +275,7 @@ __device__ __forceinline__ void expert_product(float (&product)[Rows/2],unsigned
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false>
+template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false>
 __global__ __launch_bounds__(128)
 void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
@@ -411,7 +427,7 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
         }
     };
     if constexpr(!Gate && Rows>=16) {
-        constexpr int Steps=Block && Rows==32?prefill_depth:3;
+        constexpr int Steps=(Block || Compact) && Rows==32?prefill_depth:3;
         __shared__ uint64_t ready[Steps];
         unsigned bar=unsigned(__cvta_generic_to_shared(ready));
         auto load=[&](int slot,int p) {
@@ -429,7 +445,7 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
             for(int i=0;i<Steps-1;i++) load(i,128*i);
         }
         __syncthreads();
-        #pragma unroll (Block?4:1)
+        #pragma unroll ((Block || Compact)?4:1)
         for(int p=0;p<4;p++) {
             int read=p%Steps;
             if(p+(Steps-1)<4 && !threadIdx.x) load((p+Steps-1)%Steps,(p+Steps-1)*128);
@@ -521,12 +537,13 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
     }
 }
 
-template<int Rows,bool Block,bool Extra=false,bool Verify=false>
+template<int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false>
 inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                    Panel routed,Panel common,Workspace ws) {
+    static_assert(!Compact || (!Block && Rows==32 && !Extra && !Verify));
     constexpr int size=3*(64+Rows)*128;
     constexpr int panel=(64+Rows)*128;
-    constexpr int down_size=Block && Rows==8?down_depth*panel:Block && Rows==32?prefill_depth*panel:size;
+    constexpr int down_size=Block && Rows==8?down_depth*panel:(Block || Compact) && Rows==32?prefill_depth*panel:size;
     constexpr int gate_size=Block && Rows==8?gate_depth*panel:Block && Rows==32?prefill_depth*panel:size;
     if constexpr(size>=48*1024) {
         static const auto up=cudaFuncSetAttribute(grouped<true,Rows,Block>,cudaFuncAttributeMaxDynamicSharedMemorySize,size);
@@ -540,7 +557,7 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
            describe(maps.routed,routed.down,256*hidden,width,64)!=CUDA_SUCCESS ||
            (!ws.bf16_shared && describe(maps.shared,common.down,hidden,width,64)!=CUDA_SUCCESS)) return cudaErrorInvalidValue;
     }
-    int groups=capacity(ws.m,Block)+(ws.bf16_shared?0:(ws.m+Rows-1)/Rows);
+    int groups=tile_capacity(ws.m,Rows)+(ws.bf16_shared?0:(ws.m+Rows-1)/Rows);
     int count=ws.m*(ws.bf16_shared?routes:total);
     if(ids) q4_plan::plan<Rows><<<q4_plan::partitions<Rows>,q4_plan::workers<Rows>,0,stream>>>(
         ids,ws.sorted,ws.tiles,ws.m*routes);
@@ -563,7 +580,7 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
         else quant_mid128<false><<<count,128,0,stream>>>(values,quant,ws.hs);
     }
     else quant_vec<1><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
-    grouped<false,Rows,Block><<<dim3(hidden/64,groups),128,down_size,stream>>>(ws.hq,ws.hs,routed,common,ws,maps);
+    grouped<false,Rows,Block,false,false,Compact><<<dim3(hidden/64,groups),128,down_size,stream>>>(ws.hq,ws.hs,routed,common,ws,maps);
     return cudaGetLastError();
 }
 
@@ -581,7 +598,8 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
          (!shared_gu || !shared_gs || !shared_down || !shared_ds)))
         return cudaErrorInvalidValue;
     const Panel expert{gu,gs,down,ds},shared{shared_gu,shared_gs,shared_down,shared_ds};
-    Workspace ws=layout(workspace,m,plan.block_input!=nullptr);
+    if(plan.h20_prefill && (plan.block_input || !compact_prompt(m)))return cudaErrorInvalidValue;
+    Workspace ws=layout(workspace,m,plan.block_input || plan.h20_prefill,plan.h20_batch);
     ws.bf16_shared=plan.bf16_shared;
     if(plan.join && !plan.bf16_shared) return cudaErrorInvalidValue;
     if(plan.extra.mid && (!plan.bf16_shared || m>32 || !plan.extra.down ||
@@ -594,7 +612,7 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
     }
     auto dispatch=[&](auto mode) {
         constexpr bool Block=decltype(mode)::value;
-        const int rows=tile_height(m,Block);
+        const int rows=tile_height(m,Block,plan.h20_batch);
         if constexpr(Block) {
             if(plan.verify4_grouped && m==4 && plan.bf16_shared && plan.extra.mid && !plan.extra.gu) {
                 if(plan.h20_verify4) return verify4::run(stream,expert,ws);
@@ -605,14 +623,17 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         if(rows==8) return launch<8,Block>(stream,x,xs,ids,expert,shared,ws);
         if(rows==16) return launch<16,Block>(stream,x,xs,ids,expert,shared,ws);
         if constexpr(!Block) {
+            if(plan.h20_prefill) return launch<32,false,false,false,true>(stream,x,xs,ids,expert,shared,ws);
             if(rows==48) return launch<48,false>(stream,x,xs,ids,expert,shared,ws);
             if(rows==64) return launch<64,false>(stream,x,xs,ids,expert,shared,ws);
             if(rows==96) return launch<96,false>(stream,x,xs,ids,expert,shared,ws);
         }
         return launch<32,Block>(stream,x,xs,ids,expert,shared,ws);
     };
-    auto status=plan.block_input && warp_rows(m)
-        ?launch_warp(stream,x,xs,plan.prepared?ws.sorted:plan.ids,expert,shared,ws,plan.warp_mid)
+    if(plan.h20_row && (plan.block_input || !warp_rows(m))) return cudaErrorInvalidValue;
+    const int *direct=plan.prepared?ws.sorted:plan.ids;
+    auto status=plan.h20_row?launch_row_warp(stream,x,xs,direct,expert,shared,ws)
+        :plan.block_input && warp_rows(m)?launch_warp(stream,x,xs,direct,expert,shared,ws,plan.warp_mid)
         :plan.block_input?dispatch(std::true_type{}):dispatch(std::false_type{});
     if(status!=cudaSuccess)return status;
     if(plan.join) {

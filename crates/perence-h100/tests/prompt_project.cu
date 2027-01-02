@@ -33,17 +33,18 @@ int main(int argc,char **) {
     cublasHandle_t h;check(cublasCreate(&h));check(cublasSetStream(h,s));
     auto scratch=alloc<char>(32<<20);check(cublasSetWorkspace(h,scratch,32<<20));
     int version;check(cublasGetVersion(h,&version));std::printf("cuBLAS %d\n",version);
-    auto x=alloc<BF>(1024*4096),w=alloc<BF>(12288*2048),out=alloc<BF>(1024*12288);
-    auto y=alloc<float>(1024*12288);auto err=alloc<int>(1);
+    constexpr int Max=2560;
+    auto x=alloc<BF>(Max*4096),w=alloc<BF>(12288*2048),out=alloc<BF>(Max*12288);
+    auto y=alloc<float>(Max*12288);auto err=alloc<int>(1);
     cudaEvent_t t0,t1;check_cuda(cudaEventCreate(&t0));check_cuda(cudaEventCreate(&t1));
     int total=0;
     for(int n:{12288,9216,2048}) {
         int k=n==2048?4096:2048;
         int bad=0,cases=0;
         for(int seed:{121,172,351,470}) {
-            init<<<1024*k/256,256,0,s>>>(x,1024*k,seed);
+            init<<<Max*k/256,256,0,s>>>(x,Max*k,seed);
             init<<<n*k/256,256,0,s>>>(w,n*k,seed+23208);
-            for(int m=256;m<=1024;m+=16) {
+            for(int m=256;m<=Max;m+=m<1024?16:1) {
                 auto old=[&] {
                     const float a=1.f,b=0.f;
                     check(cublasGemmEx(h,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&a,w,CUDA_R_16BF,k,

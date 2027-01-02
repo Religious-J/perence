@@ -186,7 +186,7 @@ __device__ __forceinline__ void gather_pair(unsigned base,const int8_t *x,const 
     }
 }
 
-template<int Rows>
+template<int Rows,bool Linked=false>
 __global__ __launch_bounds__(128)
 void slice_product(const int8_t *__restrict__ x,const float *__restrict__ xs,const int8_t *__restrict__ w,
                    const float *__restrict__ ws,float *__restrict__ y,int m,int n,int k) {
@@ -208,6 +208,9 @@ void slice_product(const int8_t *__restrict__ x,const float *__restrict__ xs,con
     #pragma unroll
     for(int i=0;i<2;i++) {
         gather_pair<Rows>(base+i*Size,x,w,m,k,i*Step);
+        // The first gather has waited for both outputs of row_side.
+        // GDN can now fetch the old state, but not the live QKV.
+        if constexpr(Linked) if(!i) cudaTriggerProgrammaticLaunchCompletion();
         asm volatile("cp.async.commit_group;" ::: "memory");
     }
     int group=threadIdx.x%32/4;
@@ -234,6 +237,12 @@ void slice_product(const int8_t *__restrict__ x,const float *__restrict__ xs,con
         read=read==Size*2?0:read+Size;
     }
     write_column<Rows>(d,xs,ws,y,m,n,col);
+}
+
+inline cudaError_t row_qkv(cudaStream_t s,const int8_t *x,const float *xs,
+                            const int8_t *w,const float *ws,float *y,int rows=4) {
+    if(rows!=4 && rows!=1)return cudaErrorInvalidValue;
+    return dependent(s,12288/32,128,0,slice_product<8,true>,x,xs,w,ws,y,rows,12288,2048);
 }
 
 template<int Rows>

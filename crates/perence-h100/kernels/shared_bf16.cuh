@@ -88,8 +88,12 @@ __global__ void shared_decode(const float *x,const BF *router,const BF *gu,
     }
 }
 
+__device__ __forceinline__ float verify_top8(const float *low,int *ids,int lane);
+__device__ __forceinline__ void verify_scores(float v,float *scores,int lane);
+
 // The single-row HC already packed its result. Read the two weight
 // panels before waiting for it, then reuse one activation for Gate and Up.
+template<bool Paired>
 __global__ __launch_bounds__(512,2)
 void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *mid,experts::Workspace ws,
                    const float *x,const BF *gate_w,float *raw,float *scores) {
@@ -124,7 +128,7 @@ void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *
     // Leave one of four panels until after the wait. This reduces the
     // simultaneous weight traffic with the preceding HC projection.
     constexpr int Early=3;
-    uint4 gate[4],up[4];
+    uint4 gate[4],up[4]={};
     #pragma unroll
     for(int i=0;i<Early;i++) {
         gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
@@ -139,31 +143,56 @@ void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *
             gate[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*512));
             if(!route) up[i]=__ldcs(reinterpret_cast<const uint4*>(w+512*2048+i*512));
         }
-        hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
-        hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
-        if(!route) {
-            hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
-            hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+        if constexpr(Paired) {
+            // M holds eight Gate and eight Up channels, N broadcasts
+            // the single input. Each dot retains the same 16 K stripes.
+            hc80::mma(g,{gate[i].x,up[i].x,gate[i].y,up[i].y},v.x,v.y);
+            hc80::mma(g,{gate[i].z,up[i].z,gate[i].w,up[i].w},v.z,v.w);
+        } else {
+            hc80::mma(g,{v.x,0,v.y,0},gate[i].x,gate[i].y);
+            hc80::mma(g,{v.z,0,v.w,0},gate[i].z,gate[i].w);
+            if(!route) {
+                hc80::mma(u,{v.x,0,v.y,0},up[i].x,up[i].y);
+                hc80::mma(u,{v.z,0,v.w,0},up[i].z,up[i].w);
+            }
         }
     }
-    __shared__ float4 sums[16][4];
-    if(lane<4) sums[warp][lane]={g.x,g.y,u.x,u.y};
-    __syncthreads();
-    if(warp) return;
-    if(t<4) {
-        #pragma unroll
-        for(int i=1;i<16;i++) {
-            float4 v=sums[i][t];
-            g.x+=v.x; g.y+=v.y;
-            u.x+=v.z; u.y+=v.w;
+    if constexpr(Paired) {
+        __shared__ float2 sums[16][8];
+        if(lane%4==0) sums[warp][lane/4]={g.x,g.z};
+        __syncthreads();
+        if(warp) return;
+        if(t<8) {
+            auto d=sums[0][t];
+            #pragma unroll
+            for(int i=1;i<16;i++) {
+                auto v=sums[i][t];
+                d.x+=v.x; d.y+=v.y;
+            }
+            col+=t;
+            if(route) low[col]=__uint_as_float(bf16_key(float(BF(d.x)),col));
+            else mid[col]=BF(swish(float(BF(d.x)))*float(BF(d.y)));
         }
-        col+=2*t;
-        if(route) {
-            *reinterpret_cast<float2*>(low+col)={__uint_as_float(bf16_key(float(BF(g.x)),col)),
-                                                __uint_as_float(bf16_key(float(BF(g.y)),col+1))};
-        } else {
-            mid[col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
-            mid[col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+    } else {
+        __shared__ float4 sums[16][4];
+        if(lane<4) sums[warp][lane]={g.x,g.y,u.x,u.y};
+        __syncthreads();
+        if(warp) return;
+        if(t<4) {
+            #pragma unroll
+            for(int i=1;i<16;i++) {
+                float4 v=sums[i][t];
+                g.x+=v.x; g.y+=v.y;
+                u.x+=v.z; u.y+=v.w;
+            }
+            col+=2*t;
+            if(route) {
+                *reinterpret_cast<float2*>(low+col)={__uint_as_float(bf16_key(float(BF(g.x)),col)),
+                                                    __uint_as_float(bf16_key(float(BF(g.y)),col+1))};
+            } else {
+                mid[col]=BF(swish(float(BF(g.x)))*float(BF(u.x)));
+                mid[col+1]=BF(swish(float(BF(g.y)))*float(BF(u.y)));
+            }
         }
     }
     if(!route) return;
@@ -177,7 +206,8 @@ void shared_single(const BF *input,const BF *router,const BF *gu,float *low,BF *
     }
     if(__shfl_sync(0xffffffff,ticket,0)==31) {
         __syncwarp();
-        best_eight<true>(low,ws.sorted,scores,t,0);
+        if constexpr(Paired) verify_scores(verify_top8(low,ws.sorted,t),scores,t);
+        else best_eight<true>(low,ws.sorted,scores,t,0);
     }
 }
 
@@ -246,6 +276,124 @@ __device__ __forceinline__ void plan_warp(int id,int lane,int *sorted,int4 *tile
     if(leader)tiles[1+slot]=make_int4(id,base,count,int(peers));
     if(!lane)tiles[0]=make_int4(__popc(one),0,0,0);
     sorted[base+__popc(peers&((1u<<lane)-1))]=lane;
+}
+
+// The FP32 row router cannot fit a complete score and an ID in one
+// 32-bit key. Consecutive lanes own consecutive groups of eight experts.
+// Pop only the lowest winning lane, even on an all-equal input.
+__device__ __forceinline__ void row_top8(const float *low,int *ids,float *scores,int lane,int b) {
+    auto row=reinterpret_cast<const float4*>(low+b*256+8*lane);
+    float4 a=row[0],c=row[1];
+    float x[8]={a.x,a.y,a.z,a.w,c.x,c.y,c.z,c.w};
+    unsigned k[8];
+    int id[8];
+    #pragma unroll
+    for(int j=0;j<8;j++) {
+        unsigned u=__float_as_uint(x[j]);
+        k[j]=x[j]==0?0x80000000u:(u>>31?~u:u^0x80000000u);
+        id[j]=lane*8+j;
+    }
+    auto order=[&](int l,int r) {
+        bool swap=k[l]<k[r] || (k[l]==k[r] && id[l]>id[r]);
+        int a=id[l],b=id[r];
+        id[l]=swap?b:a;id[r]=swap?a:b;
+        unsigned hi=max(k[l],k[r]),lo=min(k[l],k[r]);
+        k[l]=hi;k[r]=lo;
+    };
+    order(0,2);order(1,3);order(4,6);order(5,7);
+    order(0,4);order(1,5);order(2,6);order(3,7);
+    order(0,1);order(2,3);order(4,5);order(6,7);
+    order(2,4);order(3,5);order(1,4);order(3,6);
+    order(1,2);order(3,4);order(5,6);
+    unsigned selected=0;
+    int source=0;
+    #pragma unroll
+    for(int r=0;r<8;r++) {
+        unsigned high=__reduce_max_sync(0xffffffff,k[0]);
+        int owner=__ffs(__ballot_sync(0xffffffff,k[0]==high))-1;
+        int at=__shfl_sync(0xffffffff,id[0],owner);
+        if(lane==r) {selected=high;source=at;}
+        #pragma unroll
+        for(int j=0;j<7;j++)if(lane==owner) {
+            k[j]=k[j+1];
+            id[j]=id[j+1];
+        }
+        if(lane==owner) k[7]=0;
+    }
+    if(lane<8)ids[b*8+lane]=source;
+    float top=__uint_as_float(selected>>31?selected^0x80000000u:~selected);
+    float highest=__shfl_sync(0xffffffff,top,0);
+    float prob=lane<8?__expf(top-highest):0.f;
+    float sum=warp_sum(prob);
+    if(lane<8)scores[b*8+lane]=prob/sum;
+}
+
+// Native row FP8 routes on unrounded FP32 scores. Keep the 16 dot
+// partials and their order. The last of 32 projection CTAs owns Top-8.
+// A second set of CTAs computes the shared gate and per-token E4M3 input.
+template<int Rows>
+__global__ void row_router(const BF *input,const BF *router,float *low,experts::Workspace ws,
+                           const float *x,const BF *gate,float *raw,float *scores,int8_t *q,float *xs) {
+    int t=threadIdx.x,lane=t%32,warp=t/32,group=lane/4;
+    if(blockIdx.x>=32) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        return shared_gate(blockIdx.x-32,t,x,gate,raw,q,xs);
+    }
+    int col=blockIdx.x*8,k=warp*32+(lane%4)*8;
+    auto w=router+(col+group)*2048+k;
+    uint4 early[4];
+    #pragma unroll
+    for(int i=0;i<4;i++) early[i]=__ldcs(reinterpret_cast<const uint4*>(w+i*256));
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    auto row=input+min(Rows-1,group)*2048+k;
+    float4 d[2]{};
+    #pragma unroll
+    for(int i=0;i<8;i++) {
+        auto b=i<4?early[i]:__ldcs(reinterpret_cast<const uint4*>(w+i*256));
+        auto a=hc80::fetch16(row+i*256);
+        hc80::mma(d[i%2],{a.x,0,a.y,0},b.x,b.y);
+        hc80::mma(d[i%2],{a.z,0,a.w,0},b.z,b.w);
+    }
+    __shared__ float2 partial[16][Rows*4];
+    if(group<Rows) {
+        partial[warp][lane]={d[0].x,d[0].y};
+        partial[warp+8][lane]={d[1].x,d[1].y};
+    }
+    __shared__ int ticket,ids[Rows*8];
+    __syncthreads();
+    if(!warp) {
+        if(group<Rows) {
+            float2 v=partial[0][lane];
+            #pragma unroll
+            for(int j=1;j<16;j++) {
+                v.x+=partial[j][lane].x;
+                v.y+=partial[j][lane].y;
+            }
+            *reinterpret_cast<float2*>(low+group*256+col+2*(lane%4))=v;
+        }
+        __syncwarp();
+        if(!t) {
+            cuda::atomic_ref<int,cuda::thread_scope_device> done(ws.tiles[0].x);
+            ticket=done.fetch_add(1,cuda::memory_order_acq_rel);
+        }
+    }
+    __syncthreads();
+    if(ticket!=31) return;
+    if constexpr(Rows==1) {
+        if(!warp) row_top8(low,ws.sorted,scores,lane,0);
+    } else {
+        if(warp<4) row_top8(low,ids,scores,lane,warp);
+        __syncthreads();
+        if(!warp) plan_warp(ids[lane],lane,ws.sorted,ws.tiles);
+    }
+}
+
+inline cudaError_t route_rows(cudaStream_t s,const BF *input,const BF *router,float *low,
+                              experts::Workspace ws,const float *x,const BF *gate,float *raw,
+                              float *scores,int8_t *q,float *xs) {
+    if((ws.m!=1 && ws.m!=4) || ws.bf16_shared) return cudaErrorInvalidValue;
+    auto kernel=ws.m==1?row_router<1>:row_router<4>;
+    return dependent(s,32+ws.m,256,0,kernel,input,router,low,ws,x,gate,raw,scores,q,xs);
 }
 
 // Each packed key includes the BF16 score and the tie-breaking expert ID.

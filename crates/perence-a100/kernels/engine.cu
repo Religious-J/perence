@@ -13,6 +13,7 @@
 #include "../../perence-h100/kernels/short_verify.cuh"
 #include "../../perence-h100/kernels/h20_verify.cuh"
 #include "../../perence-h100/kernels/prompt_project.cuh"
+#include "../../perence-h100/kernels/packed_prefill.cuh"
 #endif
 
 constexpr int vocab=248320;
@@ -274,9 +275,6 @@ struct Engine:Device {
         embedding=bf(prefix+"embed_tokens.weight",size_t(vocab)*2048);
         final_mix=hyper(prefix+"hyper_connection_mixer.",false);
         head=matrix("lm_head.weight",vocab,2048);
-#ifdef PERENCE_HOPPER
-        if(head.bf16 && use_graphs && !use_draft) exchange.setup(stream);
-#endif
         prefix+="layers.1.ple.";
         key=bf(prefix+"key_proj.weight",8192*2048);
         value=bf(prefix+"value_proj.weight",2048*2048);
@@ -327,11 +325,11 @@ struct Engine:Device {
         check(cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,0));
         check(cublasGetVersion(handle,&version));
         h20=hopper::H20Verify::select(std::getenv("PERENCE_H20_VERIFY"),sms,
-                                     head.bf16 && layers[0].gu.block128,version);
-        if(drafting) {
-            draft.h20_compact=h20.enabled;
-            if(h20.enabled && use_graphs) exchange.setup(stream,true);
-        }
+                                     head.bf16 && layers[0].gu.block128,version,
+                                     !head.bf16 && !layers[0].gu.block128 && !layers[0].qkv.bf16);
+        if(drafting) draft.h20_compact=h20.enabled;
+        if(h20.map_exchange(use_graphs,drafting,head.bf16!=nullptr))
+            exchange.setup(stream,drafting);
         const char *out_flag=std::getenv("PERENCE_DFLASH_OUT");
         verify_output=!out_flag || std::strcmp(out_flag,"0")!=0;
         const char *schedule=std::getenv("PERENCE_MOE_SCHEDULE");
@@ -377,11 +375,19 @@ struct Engine:Device {
     }
 
     void mix(const HC &h,int m,const float *previous,int start=0,bool packed=false,
-             q4::experts::Reduction pending={},bool pipeline=false,BF *tap=nullptr) {
+             q4::experts::Reduction pending={},bool pipeline=false,BF *tap=nullptr,int *ready=nullptr) {
         float *r=packed?mid:res+start*8192,*g=packed?ab:inj+start*4;
+        bool single=head.bf16!=nullptr,wide=false;
+#ifdef PERENCE_HOPPER
+        // Both the FP32 mixer result and its BF16 copy must stay live for
+        // per-row quantization and the side projection, respectively.
+        single=single || h20.row;
+        wide=h20.enabled || h20.row;
+        pipeline=pipeline || h20.link_mix(m,h.inject!=nullptr);
+#endif
         if(a100_mix(stream,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,bf_input,previous,pending,
-                    head.bf16!=nullptr,pipeline,tap)) return;
-        a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending);
+                    single,pipeline,tap,ready)) return;
+        a100_mix_prompt(*this,r,h.norm,h.down,h.up,h.inject,aux,low,buf,g,x,m,previous,pending,wide);
     }
 
     void ple(int batch,int len,int tail,bool verify,Group pack) {
@@ -398,15 +404,31 @@ struct Engine:Device {
     // The prompt mix already produced a packed copy for the side projection.
     // Keep QKV and O in BF16 at the two existing rounding boundaries. Neither
     // activation escapes this layer. GDN state and the residual stay FP32.
-    void prompt_block(const Layer &l,int layer,int m,int width,int stride,int bytes) {
+    void prompt_block(const Layer &l,int layer,int batch,int len,int tail,int width,int stride,
+                      int bytes,int span) {
+        int m=batch*len+tail;
         auto *raw=reinterpret_cast<BF*>(buf);
         check(hopper::prompt_project(handle,bf_input+256*m,l.qkv.bf16,raw,m,l.qkv.n,2048));
         if(layer%4==3) {
             size_t first=size_t(layer/4)*layer_span*256;
             auto run=[&](auto cache){
                 qkv_store<<<dim3(18,m),128,0,stream>>>(rows,pages,raw,l.qn,l.kn,aux,cache);
-                launch_index(stream,rows,pages,ix,l.iqn,l.ikn,raw_keys+first*raw_width,keys+first*32,
-                             m,m,stride,scores,top,width);
+                auto *index_raw=raw_keys+first*raw_width;
+                auto *index_blocks=keys+first*32;
+                if constexpr(std::is_pointer_v<decltype(cache)>) {
+                    if(tail) {
+                        int n=batch*len;
+                        if(n) launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,
+                                           n,len,stride,scores,top,width);
+                        // A packed tail has several spans. Preserve len=0 in
+                        // the indexer to keep the previous-page filter local.
+                        launch_index(stream,rows+n,pages,ix+n*width,l.iqn,l.ikn,index_raw,index_blocks,
+                                     tail,span==tail?tail:0,stride,scores,top+n*512,width);
+                        return hopper::packed_qsa(stream,rows,pages,raw,aux,cache,top,bf_input,n,tail,
+                                                   span,bytes,gated,scores);
+                    }
+                }
+                launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,m,m,stride,scores,top,width);
                 sparse80::grouped<true,4><<<m*2,128,bytes,stream>>>(rows,pages,raw,aux,cache,top,bf_input,nullptr);
             };
             if(arena.scales()) run(hopper::History{reinterpret_cast<int8_t*>(kv)+first*1024,arena.scales()+first*4});
@@ -414,23 +436,28 @@ struct Engine:Device {
         } else {
             int j=layer-layer/4;
             float *memory=ssm+size_t(j)*state_words,*cv=conv+size_t(j)*slots*conv_words;
-            a100_delta::factors<false,true><<<dim3(16,m/16),256,0,stream>>>(m,raw,ab,l.decay,l.dt,
-                static_cast<a100_delta::Tile*>(workspace),nullptr,rows,l.conv,cv,aux);
-            a100_delta::recur<30>(stream,rows,1,m,aux,memory,mid,workspace);
+            int n=tail?batch*len:0;
+            if(n) {
+                hopper::expand_verify<<<n*12,256,0,stream>>>(raw,gated);
+                transitions.trace(stream,rows,batch,len,gated,l.conv,cv,aux,
+                    convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j);
+            }
+            hopper::packed_gdn<30>(stream,rows+n,(m-n)/span,span,raw+n*12288,ab+n*64,
+                l.decay,l.dt,l.conv,cv,memory,aux+n*8192,mid+n*4096,workspace);
             hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,raw,l.norm,bf_input);
         }
         auto *out=reinterpret_cast<BF*>(y);
         check(hopper::prompt_project(handle,bf_input,l.out.bf16,out,m,2048,4096));
         const auto &h=l.mlp;
-        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out);
+        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},h20.enabled || h20.row);
     }
 
     // BF16 rows, 2048 outputs each. The two batches read disjoint halves
     // of each 4096-wide weight row. Keep their FP32 results in mid so
     // the following residual norm can reduce them before BF16 rounding.
     void out_parts(const BF *w,int m=1,bool linked=false) {
-        if(linked && m==4 && h20.split) {
-            check(hopper::project_out4(stream,bf_input,w,mid));
+        if(linked && m>=1 && m<=4 && h20.split) {
+            check(hopper::project_out4(stream,bf_input,w,mid,m));
             return;
         }
         constexpr int n=2048,k=2048;
@@ -449,6 +476,12 @@ struct Engine:Device {
         if(verify) {
             transitions.trace(stream,rows,batch,len,buf,l.conv,cv,aux,
                 convolutions+size_t(j)*n*8192,ab,l.decay,l.dt,memory,mid,j,linked);
+#ifdef PERENCE_HOPPER
+        } else if(m==1 && batch==1 &&
+                  ((h20.split && l.qkv.bf16 && l.out.bf16) ||
+                   (linked && h20.row && !l.qkv.bf16 && !l.out.bf16))) {
+            check(hopper::decode_gdn<30>(stream,rows,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid));
+#endif
         } else if(batch) {
             fast_gdn<30>(stream,rows,batch,len,buf,l.conv,cv,aux,ab,l.decay,l.dt,memory,mid,workspace);
         }
@@ -466,19 +499,21 @@ struct Engine:Device {
         }
 #ifdef PERENCE_HOPPER
         if(packed_out) {
-            if(linked) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input));
+            if(linked) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input,m));
             else hopper::delta_pack_rows<<<dim3(8,m),128,0,stream>>>(mid,buf,l.norm,bf_input);
             if(h20.split) out_parts(l.out.bf16,m,linked);
             else gemm_bf(bf_input,l.out.bf16,y,m,l.out.n,l.out.k);
             return;
         }
         if(m==1 && l.out.bf16) {
-            hopper::delta_pack<<<8,128,0,stream>>>(mid,buf,l.norm,bf_input);
-            out_parts(l.out.bf16);
+            if(h20.split) check(hopper::linked_pack(stream,mid,buf,l.norm,bf_input,1));
+            else hopper::delta_pack<<<8,128,0,stream>>>(mid,buf,l.norm,bf_input);
+            out_parts(l.out.bf16,1,h20.split);
             return;
         }
         if(!l.out.bf16) {
-            hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
+            if(h20.row_gate(m,linked)) check(hopper::linked_gate(stream,mid,buf,l.norm,xq,xs));
+            else hopper::gate_quant<<<m,1024,0,stream>>>(mid,buf,l.norm,xq,xs);
             check(q4::linear_q(stream,xq,xs,l.out.w,l.out.scale,y,m,l.out.n,l.out.k));
             return;
         }
@@ -504,12 +539,21 @@ struct Engine:Device {
         BF *raw=raw_keys+size_t(j)*layer_span*256*raw_width;
         BF *blocks=keys+size_t(j)*layer_span*256*32;
 #ifdef PERENCE_HOPPER
+        if(window && stride>512) {
+            sparse80::save_indexed<<<dim3(23,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,
+                                           ix,l.iqn,l.ikn,raw,blocks,len);
+            select_index(stream,rows,pages,ix,blocks,m,len,stride,scores,top);
+            if(packed_out || (m==1 && l.out.bf16))
+                return check(sparse80::indexed_verify<2>(stream,rows,pages,buf,aux,cache,top,bf_input,m,scores));
+            return check(sparse80::indexed_verify<2>(stream,rows,pages,buf,aux,cache,top,gated,m,scores));
+        }
         if(!tail && len>0 && len<=8 && stride<=512 && m<=512) {
-            if constexpr(std::is_pointer_v<Cache>) {
-                if(m==4 && packed_out && window && h20.split)
-                    return check(sparse80::project_short4(stream,rows,pages,buf,l.qn,l.kn,aux,
-                                cache,ix,l.ikn,raw,blocks,bf_input,scores));
-            }
+            if(window && ((h20.row && !l.out.bf16) || (h20.enabled && m>len && l.out.bf16)))
+                return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
+                            cache,ix,l.ikn,raw,blocks,gated,m,scores,len));
+            if(window && h20.split && (packed_out || (m==1 && l.out.bf16)))
+                return check(sparse80::project_short(stream,rows,pages,buf,l.qn,l.kn,aux,
+                            cache,ix,l.ikn,raw,blocks,bf_input,m,scores,len));
             save_heads<<<dim3(19,m),128,0,stream>>>(rows,pages,buf,l.qn,l.kn,aux,cache,ix,l.ikn,raw,blocks,len);
             if constexpr(std::is_pointer_v<Cache>) {
                 if(window && (packed_out || (m==1 && l.out.bf16)))
@@ -535,18 +579,32 @@ struct Engine:Device {
             if(span<=512 && count<=1024)
                 sparse80::short_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,
                                           gated+i*4096,count,scores);
-            else launch_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,gated+i*4096,count,std::max(length,1),span,scores);
+            else {
+                int group=std::max(length,1);
+#ifdef PERENCE_HOPPER
+                // The index compressor still needs len=0 for variable spans.
+                // Only the attention kernel can share loads within a uniform pack.
+                if constexpr(std::is_pointer_v<Cache>)
+                    if(!length) group=h20.packed_attention(count,pack.count,pack.width);
+#endif
+                launch_attention(stream,rows+i,pages,buf+i*9216,aux+i*4096,cache,top+i*512,
+                                 gated+i*4096,count,group,span,scores);
+            }
         };
         if(m>tail) run(0,m-tail,len);
         if(tail) run(m-tail,tail,pack.count?0:tail);
     }
 
     void moe(const Layer &l,int m,q4::experts::Reduction *pending,[[maybe_unused]] bool verify_single=false,
-             [[maybe_unused]] bool packed_out=false,[[maybe_unused]] bool route_four=false) {
+             [[maybe_unused]] bool packed_out=false,[[maybe_unused]] bool route_four=false,
+             [[maybe_unused]] bool row_route=false) {
         auto *row_q=xq;
         q4::Routes dispatch{ids};
 #ifdef PERENCE_HOPPER
-        auto ws=hopper::experts::layout(workspace,m,l.gu.block128);
+        const bool native_row=h20.row && !l.gu.block128 && !l.shared_gu.bf16;
+        dispatch.h20_prefill=native_row && hopper::experts::compact_prompt(m);
+        dispatch.h20_batch=native_row || (h20.enabled && l.gu.block128 && l.shared_gu.bf16);
+        auto ws=hopper::experts::layout(workspace,m,l.gu.block128 || dispatch.h20_prefill,dispatch.h20_batch);
         if(l.shared_gu.bf16) {
             // The final m rows of terms are reserved for shared Down. Routed
             // activation packing, sorting and Down never overlap this range.
@@ -556,7 +614,8 @@ struct Engine:Device {
                 // Two more CTAs produce block activations and the shared gate.
                 auto *input=bf_input+256;
                 auto *activation=input+2048;
-                check(hopper::dependent(stream,98,512,0,hopper::shared_single,
+                auto kernel=h20.enabled?hopper::shared_single<true>:hopper::shared_single<false>;
+                check(hopper::dependent(stream,98,512,0,kernel,
                     input,l.router,l.shared_gu.bf16,low,activation,ws,x,l.shared,ab,routing));
                 dispatch.prepared=true;
                 // The MLP HC has consumed all 16 x 264 partials in buf.
@@ -588,11 +647,15 @@ struct Engine:Device {
             }
             dispatch.bf16_shared=true;
             row_q=nullptr;
+        } else if(row_route) {
+            check(hopper::route_rows(stream,bf_input+256*m,l.router,low,ws,x,l.shared,ab,routing,row_q,xs));
+            dispatch.prepared=true;
         } else {
             a100_project(*this,x,l.router,low,m,256);
         }
+        dispatch.h20_row=native_row && hopper::experts::warp_rows(m);
         if(!dispatch.prepared) dispatch.prepared=hopper::route_plan(stream,low,routing,x,l.shared,ab,row_q,xs,
-                                                ws,l.gu.block128);
+                                                ws,l.gu.block128,dispatch.h20_row);
         if(l.gu.block128) dispatch.block_input=x;
         if(!dispatch.prepared)
 #else
@@ -609,8 +672,10 @@ struct Engine:Device {
         q4::experts::Reduction pending{};
 #ifdef PERENCE_HOPPER
         const bool prompt=h20.pack_prompt(batch,len,tail,pack.count,verify) && workspace;
-        const int bytes=prompt && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
-                                                   : sparse80::short_bytes<BF*,BF>()) : 0;
+        const int packed_width=workspace && (!n || verify) ? h20.prompt_span(n,tail,pack.count,pack.width) : 0;
+        const bool dense=prompt || (packed_width && !arena.scales());
+        const int bytes=dense && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
+                                                  : sparse80::short_bytes<BF*,BF>()) : 0;
         if(exchange.use(m,tail,outputs,mode,batch)) {
             decode_embeddings<<<dim3(9,m),256,0,stream>>>(exchange.mapped,embedding,images,rows,ngrams,res);
         } else
@@ -637,7 +702,7 @@ struct Engine:Device {
             mix(l.attn,m,i<2?nullptr:y,0,false,pending,pipeline,pipeline && tap?taps+(i/4-5)*2048:nullptr);
             if(tap && l.qkv.bf16 && !pipeline) save_tap<<<dim3(2,m),256,0,stream>>>(x,taps,i/4-5);
 #ifdef PERENCE_HOPPER
-            if(pipeline) {
+            if(pipeline || (m==1 && h20.enabled && l.qkv.bf16)) {
                 check(hopper::verify_pipeline(stream,bf_input+256*m,l.qkv.bf16,side,buf,output,m,l.qkv.n,width));
             } else if(fused) {
                 hopper::verify_qkv<<<(l.qkv.n+width)/8,256,0,stream>>>(
@@ -654,17 +719,27 @@ struct Engine:Device {
                 a100_project(*this,x,side,output,m,width);
 #ifdef PERENCE_HOPPER
                 round_bf16<<<(m*width+255)/256,256,0,stream>>>(output,m*width);
-                if(prompt && l.out.bf16 && (!sparse || bytes)) {
-                    prompt_block(l,i,m,width,stride,bytes);
+                if(l.out.bf16 && (sparse ? bytes!=0 : (prompt || packed_width))) {
+                    prompt_block(l,i,batch,len,tail,width,stride,bytes,prompt?m:packed_width);
                     moe(l,m,i>0 && i<39 ? &pending : nullptr);
                     continue;
                 }
 #endif
                 linear(x,l.qkv,buf,m);
             } else if(hc80::combined_projection(m,width)) {
-                hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,
-                    tap?taps+2048*(i/4-5):nullptr,m,width);
-                check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));
+                auto *saved=tap?taps+2048*(i/4-5):nullptr;
+#ifdef PERENCE_HOPPER
+                if(h20.row && (m==1 || m==4))
+                    check(hc80::linked_side(stream,x,bf_input+256*m,side,output,xq,xs,saved,m,width));
+                else
+#endif
+                    hc80::project_quant(stream,x,bf_input+256*m,side,output,xq,xs,saved,m,width);
+#ifdef PERENCE_HOPPER
+                pipeline=h20.row_gdn(m,batch,tail,pack.count,verify,sparse,l.out.bf16!=nullptr);
+                if(pipeline) check(hopper::row_qkv(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m));
+                else
+#endif
+                    check(q4::linear_q(stream,xq,xs,l.qkv.w,l.qkv.scale,buf,m,l.qkv.n,2048));
             } else {
                 if(tap) save_tap<<<dim3(2,m),256,0,stream>>>(x,taps,i/4-5);
                 linear(x,l.qkv,buf,m);
@@ -681,17 +756,21 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
                 if(packed_out && h20.split) out_parts(l.out.bf16,m,pipeline);
                 else if(packed_out) gemm_bf(bf_input,l.out.bf16,y,m,l.out.n,l.out.k);
-                else if(m==1 && l.out.bf16) out_parts(l.out.bf16);
+                else if(m==1 && l.out.bf16) out_parts(l.out.bf16,1,h20.split);
                 else
 #endif
                 linear(gated,l.out,y,m);
-            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && packed_out && m==4);
+            } else gdn(l,i-i/4,batch,len,tail,verify,pack,packed_out,pipeline && (packed_out || !l.qkv.bf16));
+            int *row_ready=nullptr;
 #ifdef PERENCE_HOPPER
+            if(h20.row && (m==1 || m==4) && !l.gu.block128 && !l.shared_gu.bf16 &&
+               !l.out.bf16 && l.mlp.inject)
+                row_ready=&hopper::experts::layout(workspace,m,false).tiles[0].x;
             // Reduce the output projection and round once at its only consumer.
             if(packed_out) {
                 auto &h=l.mlp;
-                if(m==4 && pipeline && h20.split)
-                    check(hc80::linked_out_norm(stream,res,h.norm,aux,bf_input,mid,inj));
+                if(pipeline && h20.split)
+                    check(hc80::linked_out_norm(stream,res,h.norm,aux,bf_input,mid,inj,m));
                 else if(h20.split)
                     hc80::norm<true,false,0,false,true><<<dim3(4,m),512,0,stream>>>(
                         res,h.norm,aux,bf_input,mid,inj);
@@ -705,14 +784,17 @@ struct Engine:Device {
                 } else hc80::apply<false>(stream,h.down,h.up,h.inject,aux,buf,inj,x,m,bf_input);
             } else if(m==1 && l.out.bf16) {
                 auto &h=l.mlp;
-                hc80::norm<true,false,0,false,true><<<4,512,0,stream>>>(res,h.norm,aux,bf_input,mid,inj);
+                if(h20.split) check(hc80::linked_out_norm(stream,res,h.norm,aux,bf_input,mid,inj,1));
+                else hc80::norm<true,false,0,false,true><<<4,512,0,stream>>>(res,h.norm,aux,bf_input,mid,inj);
                 auto *ready=l.shared_gu.bf16 && l.gu.block128 && shared_schedule.mode==hopper::Schedule::Down
                     ? &hopper::experts::layout(workspace,1,true).tiles[0].x : nullptr;
-                hc80::single(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
+                if(h20.enabled) hc80::one_link(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
+                else hc80::single(stream,h.down,h.up,h.inject,aux,buf,inj,x,bf_input,ready);
             } else
 #endif
-            mix(l.mlp,m,y);
-            moe(l,m,i>0 && i<39 ? &pending : nullptr,verify && batch==1 && !tail && !pack.count,packed_out,route_four);
+            mix(l.mlp,m,y,0,false,{},false,nullptr,row_ready);
+            moe(l,m,i>0 && i<39 ? &pending : nullptr,verify && batch==1 && !tail && !pack.count,
+                packed_out,route_four,row_ready!=nullptr);
         }
         if(feed) {
             for(int i=tail?n:0;i<m;i+=2048) check(draft.ingest(*this,rows+i,taps+size_t(i)*10240,std::min(m-i,2048)));
@@ -730,37 +812,42 @@ struct Engine:Device {
             int count=std::max(outputs,1);
             mix(final_mix,count,y+(n-count)*2048,n-count);
         }
+        int *pick=tokens;
 #ifdef PERENCE_HOPPER
+        // The sparse BF16 and native FP8 heads must use the same result
+        // buffer as the input staging decision. Cached readouts never map.
+        pick=exchange.output(tokens,m,tail,outputs,mode,batch);
         // Only the verifier's greedy readout can discard the full logits.
         // The last mix packed all outputs into bf_input at offset 256*m.
         if(head.bf16 && verify && (mode&3)==1 && batch==1 && !tail && !pack.count &&
            m==outputs && (m==3 || m==4)) {
             if(h20.enabled && m==4)
                 hopper::verify_head4<<<vocab/8,128,0,stream>>>(bf_input+256*m,head.bf16,logits,vocab);
+            else if(h20.enabled)
+                check(hopper::project_short_head(stream,bf_input+256*m,head.bf16,logits,m,vocab));
             else hc80::run<2048,8>(stream,bf_input+256*m,head.bf16,logits,m,vocab);
-            int *pick=exchange.use(m,tail,outputs,mode,batch)?exchange.mapped->tokens:tokens;
             greedy_bf16_rows(stream,logits,partial,choice,pick,m);
             return true;
         }
 #endif
-        if(outputs) readout(x,outputs,mode,m==1 && !tail && !pack.count);
+        if(outputs) readout(x,outputs,mode,m==1 && !tail && !pack.count,pick);
         return true;
     }
 
-    void readout(const float *values,int outputs,int mode,bool packed=false) {
+    void readout(const float *values,int outputs,int mode,bool packed,int *pick) {
 #ifndef PERENCE_HOPPER
         if((mode&3)==1 && outputs>8) {
             check(q4::quantize(stream,values,xq,xs,outputs,2048));
-            check(a100_greedy_q(stream,xq,xs,head.w,head.scale,logits,tokens,outputs));
+            check(a100_greedy_q(stream,xq,xs,head.w,head.scale,logits,pick,outputs));
             return;
         }
 #endif
 #ifdef PERENCE_HOPPER
         // Cached prefix readout and multi-row prefill have no such scratch guarantee.
         if(packed && outputs==1 && head.bf16) {
-            hc80::run<2048,8>(stream,bf_input+256,head.bf16,logits,1,vocab);
+            if(h20.enabled) check(hopper::project_short_head(stream,bf_input+256,head.bf16,logits,1,vocab));
+            else hc80::run<2048,8>(stream,bf_input+256,head.bf16,logits,1,vocab);
             if((mode&3)==1) {
-                int *pick=exchange.use(1,0,outputs,mode)?exchange.mapped->tokens:tokens;
                 constexpr int tiles=(vocab+1023)/1024;
                 max_word_bf16<1><<<tiles,256,0,stream>>>(reinterpret_cast<float4*>(logits),partial,choice);
                 max_word<<<1,256,0,stream>>>(partial,choice,tiles,nullptr,pick);
@@ -771,7 +858,7 @@ struct Engine:Device {
         linear(values,head,logits,outputs);
         if((mode&3)==1) {
             max_word<<<dim3(128,outputs),256,0,stream>>>(logits,nullptr,vocab,partial,choice);
-            max_word<<<dim3(1,outputs),256,0,stream>>>(partial,choice,128,nullptr,tokens);
+            max_word<<<dim3(1,outputs),256,0,stream>>>(partial,choice,128,nullptr,pick);
         }
     }
 
@@ -804,12 +891,17 @@ struct Engine:Device {
                 throw std::runtime_error("invalid prefix cache request");
             if(mode&32) {
                 if(len!=1 || outputs!=1 || (mode&28)) throw std::runtime_error("invalid prefix readout");
-                readout(hidden+input[0].slot*2048,1,mode);
+                readout(hidden+input[0].slot*2048,1,mode,false,tokens);
                 return complete(result,outputs,mode);
             }
         }
         int max_pos=0;
-        for(int i=0;i<m;i++) max_pos=std::max(max_pos,input[i].pos+1);
+        int min_pos=2052;
+        for(int i=0;i<m;i++) {
+            int count=input[i].pos+1;
+            max_pos=std::max(max_pos,count);
+            min_pos=std::min(min_pos,count);
+        }
         int stride=512;
 #ifdef PERENCE_HOPPER
         if(len>=256 && max_pos/4>8192) stride=((max_pos/4+4095)/4096)*4096;
@@ -834,9 +926,11 @@ struct Engine:Device {
 #ifdef PERENCE_HOPPER
         // A tail can change arrange()'s scratch offsets. Never capture it
         // in a graph keyed only by verification and accepted lengths.
-        prefix_commit=h20.enabled && (mode&8) && batch==1 && !tail && len<=4;
-        window=h20.enabled && !arena.scales() && (len==1 || ((mode&8) && verify_output))
-            && sparse80::verify_window(batch,len,tail,max_pos);
+        prefix_commit=h20.commit_prefix(batch,len,tail,mode&8);
+        window=(h20.enabled || h20.row) && (len==1 || ((mode&8) && verify_output))
+            && (sparse80::verify_window(batch,len,tail,max_pos) ||
+                sparse80::batch_window(batch,len,tail,min_pos,max_pos) ||
+                sparse80::indexed_window(batch,len,tail,max_pos));
 #endif
         if(job) {
             Prefill probe(poll,job,len);

@@ -4,8 +4,8 @@
 #include "../kernels/engine.cu"
 #include <cstring>
 
-// The custom projection is restricted to a linked, four-row H20 graph.
-// An unlinked, shorter or unvalidated graph keeps the original cuBLAS path.
+// Linked H20 output projections support one to four rows. Unlinked or
+// unvalidated graphs keep the original cuBLAS reduction.
 static void check_dispatch(Engine &d,const BF *w,int m,bool linked,bool eligible) {
     d.h20={eligible,eligible};
     cudaGraph_t g;
@@ -28,7 +28,7 @@ static void check_dispatch(Engine &d,const BF *w,int m,bool linked,bool eligible
         if(p.blockDimX==128 && p.gridDimX==64 && p.sharedMemBytes==5*4*9216) custom++;
     }
     check(cudaGraphDestroy(g));
-    if(custom!=int(m==4 && linked && eligible)) {
+    if(custom!=int(m>=1 && m<=4 && linked && eligible)) {
         std::fprintf(stderr,"out4 m=%d linked=%d eligible=%d found=%d\n",m,int(linked),int(eligible),custom);
         std::exit(5);
     }
@@ -109,21 +109,20 @@ int main() {
         }
         check(cudaGraphExecDestroy(exec));check(cudaGraphDestroy(g));
         std::printf("PASS m=%d projection, residual, norm and BF16, eager + 4 replays\n",m);
-        if(m!=4) continue;
         // As in GDN, mid is first the producer input, then both output halves.
-        Buffer<float> qkv(4*12288),raw(4*k);
-        Buffer<BF> linked(4*k);
+        Buffer<float> qkv(m*12288),raw(m*k);
+        Buffer<BF> linked(m*k);
         auto chained=[&]{
-            hopper::delta_pack_rows<<<dim3(8,4),128,0,d.stream>>>(raw.p,qkv.p,norm.p,x.p);
+            hopper::delta_pack_rows<<<dim3(8,m),128,0,d.stream>>>(raw.p,qkv.p,norm.p,x.p);
             d.bf_input=x.p;d.mid=original.p;
-            d.out_parts(w.p,4);
-            hc80::norm<true,false,0,false,true><<<dim3(4,4),512,0,d.stream>>>(
+            d.out_parts(w.p,m);
+            hc80::norm<true,false,0,false,true><<<dim3(4,m),512,0,d.stream>>>(
                 a.p,norm.p,y.p,bf.p,original.p,inj.p);
             check(cudaMemcpyAsync(part.p,raw.p,raw.n*sizeof(float),cudaMemcpyDeviceToDevice,d.stream));
-            check(hopper::linked_pack(d.stream,part.p,qkv.p,norm.p,linked.p));
+            check(hopper::linked_pack(d.stream,part.p,qkv.p,norm.p,linked.p,m));
             d.bf_input=linked.p;d.mid=part.p;
-            d.out_parts(w.p,4,true);
-            check(hc80::linked_out_norm(d.stream,b.p,norm.p,z.p,test.p,part.p,inj.p));
+            d.out_parts(w.p,m,true);
+            check(hc80::linked_out_norm(d.stream,b.p,norm.p,z.p,test.p,part.p,inj.p,m));
         };
         check(cudaStreamBeginCapture(d.stream,cudaStreamCaptureModeThreadLocal));
         chained();
@@ -137,7 +136,7 @@ int main() {
             else check(cudaGraphLaunch(exec,d.stream));
             check(cudaStreamSynchronize(d.stream));
             if(std::memcmp(a.p,b.p,a.n*sizeof(float)) || std::memcmp(y.p,z.p,y.n*sizeof(float)) ||
-               std::memcmp(bf.p,test.p,bf.n*sizeof(BF)) || std::memcmp(x.p,linked.p,x.n*sizeof(BF)) ||
+               std::memcmp(bf.p,test.p,bf.n*sizeof(BF)) || std::memcmp(x.p,linked.p,linked.n*sizeof(BF)) ||
                std::memcmp(original.p,part.p,part.n*sizeof(float))) {
                 std::fprintf(stderr,"FAIL linked producer/consumer seed=%d\n",seed);return 7;
             }

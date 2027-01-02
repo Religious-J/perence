@@ -78,7 +78,11 @@ struct History {
 
     __device__ __forceinline__ static uint4 get_value(int8_t *tile,int j,float a,float b,float c,float d) {
         int row=threadIdx.x%16;
-        unsigned p=unsigned(__cvta_generic_to_shared(tile+4096+row*256+(j^(row%8))*16));
+        return transposed_value(tile+4096+row*256+(j^(row%8))*16,a,b,c,d);
+    }
+
+    __device__ __forceinline__ static uint4 transposed_value(const int8_t *src,float a,float b,float c,float d) {
+        unsigned p=unsigned(__cvta_generic_to_shared(src));
         unsigned h,l;
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];" : "=r"(h),"=r"(l):"r"(p));
         unsigned u=__byte_perm(h,l,0x6420),v=__byte_perm(h,l,0x7531);

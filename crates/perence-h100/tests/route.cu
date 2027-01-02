@@ -47,6 +47,14 @@ int main() {
                 }
             }
             if(offset!=m*8)return 8;
+            if(m<=2) {
+                if(!hopper::route_plan(nullptr,logits.p,scores.p,x.p,w.p,scores.p+m*8,
+                                       packed.p,scores.p+m*9,ws,false,true))return 20;
+                check_cuda(cudaDeviceSynchronize());
+                for(int j=0;j<m*8;j++)if(ws.sorted[j]!=ids[j])return 21;
+                for(int i=0;i<m*10;i++)near(scores[i],reference[i],0,"row direct",m,i);
+                for(int i=0;i<m*2048;i++)if(expected[i]!=packed[i])return 22;
+            }
             // Compare the fused path against the independent input kernel, including byte rounding.
             hopper::experts::quant_input128<<<dim3(4,m),128>>>(
                 reinterpret_cast<const float4*>(x.p),reinterpret_cast<int*>(grouped.p),scales.p);

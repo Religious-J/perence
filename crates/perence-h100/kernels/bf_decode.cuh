@@ -126,6 +126,78 @@ void verify_qkv(const BF *__restrict__ x,const BF *__restrict__ main_w,
         reinterpret_cast<float2*>(out+row*n+col)[lane%4]={float(BF(d.x)),float(BF(d.y))};
 }
 
+// Only the projection's current token is pending. Its slot, filter and
+// three history entries are independent of the live QKV and can be read early.
+__global__ void decode_conv(const Row *rows,const float *raw,const BF *filter,
+                            float *history,float *qkv) {
+    int ch=blockIdx.x*256+threadIdx.x;
+    float4 w=unpack4(filter+ch*4);
+    auto *p=history+size_t(rows[0].slot)*24576+ch;
+    float a=p[0],b=p[8192],c=p[16384];
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    cudaTriggerProgrammaticLaunchCompletion();
+    float v=hc80::fetch1(raw+ch);
+    qkv[ch]=swish(fmaf(a,w.x,fmaf(b,w.y,fmaf(c,w.z,v*w.w))));
+    p[0]=b;p[8192]=c;p[16384]=v;
+}
+
+__device__ __forceinline__ float4 current4(const float *p) {
+    float4 f;
+    asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3},[%4];"
+                 :"=f"(f.x),"=f"(f.y),"=f"(f.z),"=f"(f.w):"l"(p):"memory");
+    return f;
+}
+
+// Like step<...,true,...>, one warp per group of output channels. Keep
+// the full warp reduction and the state rounding sequence of the baseline.
+template<int Layers,int V>
+__global__ void decode_state(const Row *rows,const float *qkv,const float *ab,const BF *decay,
+                             const BF *bias,float *state,float *out) {
+    int head=blockIdx.y,lane=threadIdx.x%32;
+    int value=(blockIdx.x*4+threadIdx.x/32)*V;
+    float *p=state+((size_t(rows[0].slot)*Layers*32+head)*128+value)*128+lane*4;
+    float4 h[V];
+    #pragma unroll
+    for(int j=0;j<V;j++) h[j]=__ldcs(reinterpret_cast<const float4*>(p+128*j));
+    // decode_conv signals only after the projection has finished writing ab.
+    float a=-__expf(float(decay[head])),z=hc80::fetch1(ab+head)+float(bias[head]);
+    float g=__expf(a*(fmaxf(z,0.f)+log1pf(__expf(-fabsf(z)))));
+    float beta=logistic(hc80::fetch1(ab+32+head));
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    cudaTriggerProgrammaticLaunchCompletion();
+    auto *src=qkv+(head/2)*128+lane*4;
+    float4 q=current4(src),k=current4(src+2048);
+    float2 values[V/2];
+    #pragma unroll
+    for(int j=0;j<V;j+=2) {
+        auto &v=values[j/2];
+        asm volatile("ld.global.ca.v2.f32 {%0,%1},[%2];"
+            :"=f"(v.x),"=f"(v.y):"l"(qkv+4096+head*128+value+j):"memory");
+    }
+    q=scaled(q,rsqrtf(warp_sum(dot4(q,q))+1e-6f)*0.08838834764831845f);
+    k=scaled(k,rsqrtf(warp_sum(dot4(k,k))+1e-6f));
+    #pragma unroll
+    for(int v=0;v<V;v+=2) {
+        float2 val=values[v/2];
+        float p0=warp_sum(dot4(h[v],k)),p1=warp_sum(dot4(h[v+1],k));
+        h[v]=accum(scaled(h[v],g),k,(val.x-g*p0)*beta);
+        h[v+1]=accum(scaled(h[v+1],g),k,(val.y-g*p1)*beta);
+        float2 result={warp_sum(dot4(h[v],q)),warp_sum(dot4(h[v+1],q))};
+        if(!lane) *reinterpret_cast<float2*>(out+head*128+value+v)=result;
+    }
+    #pragma unroll
+    for(int v=0;v<V;v++) __stcs(reinterpret_cast<float4*>(p+128*v),h[v]);
+}
+
+template<int Layers,int V=4>
+inline cudaError_t decode_gdn(cudaStream_t s,const Row *rows,const float *raw,const BF *filter,
+                              float *history,float *qkv,const float *ab,const BF *decay,const BF *bias,
+                              float *state,float *out) {
+    auto status=dependent(s,32,256,0,decode_conv,rows,raw,filter,history,qkv);
+    if(status!=cudaSuccess) return status;
+    return dependent(s,dim3(32/V,32),128,0,decode_state<Layers,V>,rows,qkv,ab,decay,bias,state,out);
+}
+
 // Same delta_values as the normal GDN path. Write the GEMM input directly.
 __global__ void delta_pack(const float *raw,const float *x,const BF *norm,BF *packed) {
     int t=blockIdx.x*128+threadIdx.x;
@@ -156,8 +228,8 @@ __global__ void overlap_delta(const float *raw,const float *x,const BF *norm,BF 
     reinterpret_cast<uint2*>(packed)[row*1024+t]={
         hc80::pair(f.x*w.x*z.x,f.y*w.y*z.y),hc80::pair(f.z*w.z*z.z,f.w*w.w*z.w)};
 }
-inline cudaError_t linked_pack(cudaStream_t s,const float *raw,const float *x,const BF *norm,BF *packed) {
-    return dependent(s,dim3(8,4),128,0,overlap_delta,raw,x,norm,packed);
+inline cudaError_t linked_pack(cudaStream_t s,const float *raw,const float *x,const BF *norm,BF *packed,int rows=4) {
+    return dependent(s,dim3(8,rows),128,0,overlap_delta,raw,x,norm,packed);
 }
 
 // The hyper-connection produces x and uses the output buffer as scratch.
@@ -236,7 +308,7 @@ __host__ __device__ constexpr int four_weight(int t,int half) {
     return col*2048+t/32*64+t%8*8;
 }
 
-template<int Early,bool Head>
+template<int Early,bool Head,int Rows=4>
 __device__ __forceinline__
 void four_product(const BF *x,const BF *main_w,const BF *side_w,
                   float *out,float *aux,int n,int width) {
@@ -245,7 +317,10 @@ void four_product(const BF *x,const BF *main_w,const BF *side_w,
     bool side=!Head && col<width;
     if(!side) col-=width;
     auto *w=(side?side_w:main_w)+col*2048;
-    auto *b=x+(lane/4%4)*2048+warp*64+lane%4*8+lane/16*32;
+    static_assert(Rows>=1 && Rows<=4);
+    // Replicate a live row into the unused MMA columns. Never read past
+    // the compact HC input or write the padding columns to user scratch.
+    auto *b=x+min(lane/4%4,Rows-1)*2048+warp*64+lane%4*8+lane/16*32;
     uint4 lo[8],hi[8];
     // Stream weights once. Leave L1 available to the four HC input rows.
     auto weight=[](const BF *p) {
@@ -299,7 +374,7 @@ void four_product(const BF *x,const BF *main_w,const BF *side_w,
         if(side) put(1);
     }
     __syncthreads();
-    if(t>=32) return;
+    if(t>=32 || t%4>=Rows) return;
     float v=partial[0][t];
     #pragma unroll
     for(int i=1;i<8;i++) v+=partial[i][t];
@@ -327,9 +402,38 @@ void verify_head4(const BF *x,const BF *w,float *logits,int vocab) {
     four_product<8,true>(x,w,nullptr,logits,nullptr,vocab,0);
 }
 
+template<int Rows,int Early>
+__global__ __launch_bounds__(128)
+void short_qkv(const BF *x,const BF *main_w,const BF *side_w,
+               float *out,float *aux,int n,int width) {
+    four_product<Early,false,Rows>(x,main_w,side_w,out,aux,n,width);
+}
+
+inline auto short_projection(int rows,int width) {
+    if(rows==1) return width==64?short_qkv<1,3>:short_qkv<1,4>;
+    if(rows==2) return width==64?short_qkv<2,3>:short_qkv<2,4>;
+    return width==64?short_qkv<3,3>:short_qkv<3,4>;
+}
+
+template<int Rows>
+__global__ __launch_bounds__(128,12)
+void short_head(const BF *x,const BF *w,float *logits,int vocab) {
+    four_product<8,true,Rows>(x,w,nullptr,logits,nullptr,vocab,0);
+}
+
+inline cudaError_t project_short_head(cudaStream_t s,const BF *x,const BF *w,float *logits,
+                                      int rows,int vocab) {
+    if((rows!=1 && rows!=3) || vocab%8) return cudaErrorInvalidValue;
+    auto kernel=rows==1?short_head<1>:short_head<3>;
+    kernel<<<vocab/8,128,0,s>>>(x,w,logits,vocab);
+    return cudaGetLastError();
+}
+
 inline cudaError_t verify_pipeline(cudaStream_t s,const BF *x,const BF *w,const BF *side,float *out,
                                    float *aux,int m,int n,int width) {
     // Limit the shorter grid to the H20 verifier's known GDN and QSA shapes.
+    if(m>=1 && m<4 && ((n==12288 && width==64) || (n==9216 && (width==128 || width==640))))
+        return dependent(s,(n+width)/8,128,0,short_projection(m,width),x,w,side,out,aux,n,width);
     if(m==4 && n==12288 && width==64)
         return dependent(s,(n+width)/8,128,0,verify_four_qkv<3>,x,w,side,out,aux,n,width);
     if(m==4 && n==9216 && (width==128 || width==640))
