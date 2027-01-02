@@ -32,7 +32,7 @@ int main() {
     cublasHandle_t h;
     check(cublasCreate(&h));
     check(cublasSetStream(h,s));
-    constexpr int Max=2560,Guard=128;
+    constexpr int Max=4352,Guard=128;
     Buffer<char> scratch(32<<20);
     check(cublasSetWorkspace(h,scratch.p,scratch.n));
     int version,sms;
@@ -43,10 +43,19 @@ int main() {
     gemm.init(cfg);
     hopper::H20PromptGemm disabled;
     disabled.init(hopper::H20Verify::select("0",78,true,130101));
-    for(int m:{1024,1052,1084,2048,2112,2176,2224,2304})
+    for(int m:{1024,1052,1084,2048,2112,2176,2224,2304,3072,3216,4096,4348})
         if(disabled.plan(m,12288,2048) || gemm.plan(m,12288,4096) || gemm.plan(m,248320,2048))return 3;
-    for(int m:{1,32,768,1023,1300,2047,2305,2560})
+    for(int m:{1,32,768,1023,1300,2047,2305,2560,3071,3329,4095,4353,5120})
         if(gemm.plan(m,12288,2048))return 4;
+    for(int m:{3072,3168,3328,4096,4224,4352}) {
+        for(int n:{12288,9216}) {
+            if(gemm.plan(m,n,2048)!=cfg.split) {
+                std::fprintf(stderr,"FAIL burst plan m=%d n=%d enabled=%d\n",m,n,int(cfg.split));
+                return 10;
+            }
+        }
+        if(gemm.plan(m,2048,4096))return 11;
+    }
     Buffer<BF> input(Max*4096),weight(12288*2048),ref(Max*12288+Guard),out(Max*12288+Guard);
     Buffer<int> bad(1);
     for(int n:{12288,9216,2048}) {
@@ -54,8 +63,9 @@ int main() {
         for(int seed:{77,5121}) {
             fill<<<Max*k/256,256,0,s>>>(input.p,Max*k,seed);
             fill<<<n*k/256,256,0,s>>>(weight.p,n*k,seed+19);
-            for(int m=1024;m<=2304;m++) {
-                if(m>1152 && m<2048)continue;
+            for(int m=1024;m<=Max;m++) {
+                if((m>1152 && m<2048) || (m>2304 && m<3072) || (m>3328 && m<4096))continue;
+                if(m>2304 && n==2048)continue;
                 bool use=gemm.plan(m,n,k);
                 if(use)++planned;
                 if(cfg.split && n==12288 && (m==2224 || m==2112) && !use)return 5;

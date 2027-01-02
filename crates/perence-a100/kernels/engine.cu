@@ -422,18 +422,16 @@ struct Engine:Device {
                 qkv_store<<<dim3(18,m),128,0,stream>>>(rows,pages,raw,l.qn,l.kn,aux,cache);
                 auto *index_raw=raw_keys+first*raw_width;
                 auto *index_blocks=keys+first*32;
-                if constexpr(std::is_pointer_v<decltype(cache)>) {
-                    if(tail) {
-                        int n=batch*len;
-                        if(n) launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,
-                                           n,len,stride,scores,top,width);
-                        // A packed tail has several spans. Preserve len=0 in
-                        // the indexer to keep the previous-page filter local.
-                        launch_index(stream,rows+n,pages,ix+n*width,l.iqn,l.ikn,index_raw,index_blocks,
-                                     tail,span==tail?tail:0,stride,scores,top+n*512,width);
-                        return hopper::packed_qsa(stream,rows,pages,raw,aux,cache,top,bf_input,n,tail,
-                                                   span,bytes,gated,scores);
-                    }
+                if(tail) {
+                    int n=batch*len;
+                    if(n) launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,
+                                       n,len,stride,scores,top,width);
+                    // Keep len=0 for the indexer. Only attention can reuse KV
+                    // across four queries in the same uniform prompt span.
+                    launch_index(stream,rows+n,pages,ix+n*width,l.iqn,l.ikn,index_raw,index_blocks,
+                                 tail,span==tail?tail:0,stride,scores,top+n*512,width);
+                    return hopper::packed_qsa(stream,rows,pages,raw,aux,cache,top,bf_input,n,tail,
+                                               span,bytes,gated,scores);
                 }
                 launch_index(stream,rows,pages,ix,l.iqn,l.ikn,index_raw,index_blocks,m,m,stride,scores,top,width);
                 sparse80::grouped<true,4><<<m*2,128,bytes,stream>>>(rows,pages,raw,aux,cache,top,bf_input,nullptr);
@@ -710,7 +708,7 @@ struct Engine:Device {
         const bool prompt=h20.pack_prompt(batch,len,tail,pack.count,verify) && workspace;
         const bool wide=verify_output && h20.wide_projection(batch,len,tail,pack.count,verify);
         const int packed_width=workspace && (!n || verify) ? h20.prompt_span(n,tail,pack.count,pack.width) : 0;
-        const bool dense=prompt || (packed_width && !arena.scales());
+        const bool dense=prompt || packed_width;
         const int bytes=dense && stride<=512 ? (arena.scales() ? sparse80::short_bytes<hopper::History,BF>()
                                                   : sparse80::short_bytes<BF*,BF>()) : 0;
         if(exchange.use(m,tail,outputs,mode,batch)) {
