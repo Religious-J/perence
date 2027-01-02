@@ -1,0 +1,5 @@
+kv,d,count,a_exact,b_exact,a_foreign,b_foreign,a_truncated,b_truncated,a_only,b_only
+bf16,3,192,185,185,0,0,0,0,0,0
+fp8,3,192,178,178,0,0,0,0,0,0
+bf16,0,192,185,185,0,0,0,0,0,0
+fp8,0,192,178,178,0,0,0,0,0,0
