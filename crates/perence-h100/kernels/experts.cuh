@@ -26,6 +26,10 @@ inline int tile_height(int m,bool block=false,bool h20=false) {
     return m<7680?64:96;
 }
 
+inline bool packed_batch(int m,bool h20) {
+    return h20 && tile_height(m,true,true)==32;
+}
+
 // Short row FP8 prefills on H20 leave many partially filled 48/64-row
 // tiles. Reuse the block path's 32-row capacity, with row scales throughout.
 inline bool compact_prompt(int m) {return m>=992 && m<=4096;}
@@ -110,10 +114,12 @@ __device__ __forceinline__ float rounded(float v) {
     return __bfloat162float(__float2bfloat16_rn(v));
 }
 
+__device__ __forceinline__ float swiglu_value(float g,float u) {
+    return __fdiv_rn(g,1.f+expf(-g))*u;
+}
+
 __device__ __forceinline__ float gated_product(float g,float u,bool bf16) {
-    if(bf16) { g=rounded(g); u=rounded(u); }
-    float v=__fdiv_rn(g,1.f+expf(-g))*u;
-    return bf16?rounded(v):v;
+    return bf16?rounded(swiglu_value(rounded(g),rounded(u))):swiglu_value(g,u);
 }
 
 struct Reduction {
@@ -129,9 +135,8 @@ struct Reduction {
         #pragma unroll
         for(int r=0;r<total;r++) {
             int i=r==routes?m*routes+token:token*routes+r;
-            // The side stream still writes FP32 at its original offset.
             const int off=i*(hidden/4)+row;
-            const float4 v=Packed && r!=routes?unpack4(reinterpret_cast<const BF*>(terms)+off*4):terms[off];
+            const float4 v=Packed?unpack4(reinterpret_cast<const BF*>(terms)+off*4):terms[off];
             float s=r==routes?sigmoid(gate[token]):scores[i];
             if(r==routes && bf16_shared) {
                 // Round each branch at its BF16 output, then combine.
@@ -204,6 +209,9 @@ __host__ __device__ inline float *routed_scales(Workspace ws) {
     return reinterpret_cast<float*>(routed_input(ws)+ws.m*hidden);
 }
 static_assert(total*(hidden-width)*sizeof(float)>=hidden+hidden/128*sizeof(float));
+// When the shared Down runs concurrently, its BF16 region must start
+// beyond both the routed Gate scratch and the FP8 input with its scales.
+static_assert(total*width*sizeof(float)+hidden+hidden/128*sizeof(float)<=routes*hidden*sizeof(BF));
 
 __device__ __forceinline__ float group_scale128(float4 v) {
     float peak=__uint_as_float(__reduce_max_sync(0xffffffff,__float_as_uint(peak4(v))));
@@ -253,6 +261,13 @@ __global__ void quant_mid128(const float4 *x,int *__restrict__ q,float *__restri
     q[i]=pack4(v,__frcp_rn(s));
 }
 
+// A warp still finds one FP32 scale over 128 channels and emits the same
+// E4M3 bytes. The Gate epilogue already performed the BF16 rounding.
+__global__ void quant_mid_bf16(const BF *x,int *q,float *scales) {
+    int i=blockIdx.x*128+threadIdx.x;
+    pack_group<true>(unpack4(x+i*4),q,scales,i,true);
+}
+
 __host__ __device__ inline bool warp_rows(int m) { return m>=1 && m<=2; }
 #include "shared_cta.cuh"
 #include "warp_decode.cuh"
@@ -282,7 +297,7 @@ __device__ __forceinline__ void expert_product(float (&product)[Rows/2],unsigned
 template<bool Gate,int Rows>
 using Feed=std::conditional_t<!Gate && Rows>=16,Views,Simple>;
 
-template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false,bool PackedDown=false>
+template<bool Gate,int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false,bool Packed=false>
 __global__ __launch_bounds__(128)
 void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
              Panel shared,Workspace ws,const __grid_constant__ Feed<Gate,Rows> maps) {
@@ -304,9 +319,9 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
     // The verify specialization always has a separate BF16 shared Down.
     // There are no FP8 common tiles or unrounded outputs in this grid.
     static_assert(!Verify || (Extra && Block && Rows==8));
-    static_assert(!PackedDown || (!Gate && Block && Rows==32));
-    if constexpr(Verify || PackedDown) if(group>=routed) return;
-    const bool common=!Verify && !PackedDown && group>=routed;
+    static_assert(!Packed || (Block && Rows==32));
+    if constexpr(Verify || Packed) if(group>=routed) return;
+    const bool common=!Verify && !Packed && group>=routed;
     const int start=(group-routed)*Rows;
     if(common && (ws.bf16_shared || start>=ws.m)) return;
     const int4 tile=common?make_int4(0,0,min(Rows,ws.m-start),0):ws.tiles[group+1];
@@ -534,7 +549,14 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
             int index=__shfl_sync(0xffffffff,destinations[i/4].x,row&31);
             float s=blocked?1.f:__int_as_float(__shfl_sync(0xffffffff,destinations[i/4].y,row&31));
             float g=(d[4*i+r]*sg)*s,u=(d[4*i+2+r]*su)*s;
-            if constexpr(PackedDown) {
+            if constexpr(Packed && Gate) {
+                // Adjacent columns in a row belong to lanes 4 apart.
+                // Exchange before masking so even the last tile has a full warp.
+                float v=swiglu_value(rounded(g),rounded(u));
+                float next=__shfl_xor_sync(0xffffffff,v,4);
+                if(row<tile.z && !(lane&4))
+                    reinterpret_cast<unsigned*>(ws.terms)[index*(width/2)+col/2]=hc80::pair(v,next);
+            } else if constexpr(Packed) {
                 // Same BF16 rounding as rounded(), without expanding each
                 // result back to float in HBM. Lanes 4 apart hold columns
                 // c,c+8 and c+1,c+9. Exchange before masking the tail rows.
@@ -555,7 +577,9 @@ void grouped(const int8_t *__restrict__ x,const float *xs,Panel experts,
     }
 }
 
-template<int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false,bool PackedDown=false>
+enum class Packing { None, Down, Both };
+
+template<int Rows,bool Block,bool Extra=false,bool Verify=false,bool Compact=false,Packing Pack=Packing::None>
 inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,const int *ids,
                    Panel routed,Panel common,Workspace ws) {
     static_assert(!Compact || (!Block && Rows==32 && !Extra && !Verify));
@@ -584,7 +608,10 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
         if constexpr(Block && Rows==8) return dim3(groups,columns);
         return dim3(columns,groups);
     };
-    grouped<true,Rows,Block,Extra,Verify><<<grid(width/32),128,gate_size,stream>>>(x,xs,routed,common,ws,{});
+    constexpr bool packed_mid=Pack==Packing::Both;
+    constexpr bool packed_down=Pack!=Packing::None;
+    grouped<true,Rows,Block,Extra,Verify,false,packed_mid><<<grid(width/32),128,gate_size,stream>>>(
+        x,xs,routed,common,ws,{});
     auto values=reinterpret_cast<float4*>(ws.terms);
     auto quant=reinterpret_cast<int*>(ws.hq);
     if constexpr(Rows<=16) {
@@ -594,11 +621,12 @@ inline cudaError_t launch(cudaStream_t stream,const int8_t *x,const float *xs,co
         return dependent(stream,grid(hidden/64),128,down_size,grouped<false,Rows,Block,Extra,Verify>,ws.hq,ws.hs,routed,common,ws,maps);
     }
     if constexpr(Block) {
-        if(ws.bf16_shared) quant_mid128<false,true><<<count,128,0,stream>>>(values,quant,ws.hs);
+        if constexpr(packed_mid) quant_mid_bf16<<<count,128,0,stream>>>(reinterpret_cast<BF*>(values),quant,ws.hs);
+        else if(ws.bf16_shared) quant_mid128<false,true><<<count,128,0,stream>>>(values,quant,ws.hs);
         else quant_mid128<false><<<count,128,0,stream>>>(values,quant,ws.hs);
     }
     else quant_vec<1><<<ws.m*total,128,0,stream>>>(values,quant,ws.hs);
-    grouped<false,Rows,Block,false,false,Compact,PackedDown><<<dim3(hidden/64,groups),128,down_size,stream>>>(
+    grouped<false,Rows,Block,false,false,Compact,packed_down><<<dim3(hidden/64,groups),128,down_size,stream>>>(
         ws.hq,ws.hs,routed,common,ws,maps);
     return cudaGetLastError();
 }
@@ -631,12 +659,16 @@ inline cudaError_t execute(cudaStream_t stream,const int8_t *x,const float *xs,R
         quant_input128<<<dim3(4,m),128,0,stream>>>(reinterpret_cast<const float4*>(plan.block_input),
                 reinterpret_cast<int*>(routed_input(ws)),routed_scales(ws),plan.bf16_shared);
     }
-    const bool packed_down=plan.input_ready && plan.h20_batch && tile_height(m,true,true)==32;
+    const bool packed_down=plan.input_ready && packed_batch(m,plan.h20_batch);
     auto dispatch=[&](auto mode) {
         constexpr bool Block=decltype(mode)::value;
         const int rows=tile_height(m,Block,plan.h20_batch);
         if constexpr(Block) {
-            if(packed_down)return launch<32,true,false,false,false,true>(stream,x,xs,ids,expert,shared,ws);
+            if(packed_down) {
+                // Only larger prompts amortize exchanging the Gate columns.
+                if(m>=512)return launch<32,true,false,false,false,Packing::Both>(stream,x,xs,ids,expert,shared,ws);
+                return launch<32,true,false,false,false,Packing::Down>(stream,x,xs,ids,expert,shared,ws);
+            }
             if(plan.verify4_grouped && m==4 && plan.bf16_shared && plan.extra.mid && !plan.extra.gu) {
                 if(plan.h20_verify4) return verify4::run(stream,expert,ws);
                 return launch<8,true,true,true>(stream,x,xs,ids,expert,shared,ws);

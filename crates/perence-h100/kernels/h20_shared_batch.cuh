@@ -1,5 +1,6 @@
 #pragma once
 #include <cstring>
+#include "prompt_project.cuh"
 
 namespace hopper {
 
@@ -69,6 +70,8 @@ struct SharedBatch {
         check(cudaEventCreateWithFlags(&done,cudaEventDisableTiming));
         // No stream switching on the primary handle, including during capture.
         check(cublasCreate(&handle));
+        // Accumulate in FP32 even when the GEMM writes its result as BF16.
+        check(cublasSetMathMode(handle,CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
         check(cublasSetStream(handle,side));
         check(cublasSetWorkspace(handle,d.alloc<uint8_t>(32<<20),32<<20));
         enabled=true;
@@ -103,9 +106,19 @@ struct SharedBatch {
             check(cudaEventRecord(ready,d.stream));
         }
         check(cudaStreamWaitEvent(side,ready));
-        Device::gemm_bf_on(handle,input,l.shared_gu.bf16,gu,m,1024,2048);
-        shared_prefill<false><<<m*2,256,0,side>>>(gu,nullptr,mid);
-        Device::gemm_bf_on(handle,mid,l.shared_down.bf16,out,m,2048,512);
+        if(experts::packed_batch(m,plan.h20_batch)) {
+            // Both consumers round their input to BF16 before use. Store
+            // those values directly and keep all nine Down outputs adjacent.
+            auto *up=reinterpret_cast<BF*>(gu);
+            auto *down=reinterpret_cast<BF*>(ws.terms)+m*experts::routes*experts::hidden;
+            check(prompt_project(handle,input,l.shared_gu.bf16,up,m,1024,2048));
+            shared_prefill<false><<<m*2,256,0,side>>>(up,nullptr,mid);
+            check(prompt_project(handle,mid,l.shared_down.bf16,down,m,2048,512));
+        } else {
+            Device::gemm_bf_on(handle,input,l.shared_gu.bf16,gu,m,1024,2048);
+            shared_prefill<false><<<m*2,256,0,side>>>(gu,nullptr,mid);
+            Device::gemm_bf_on(handle,mid,l.shared_down.bf16,out,m,2048,512);
+        }
         check(cudaEventRecord(done,side));
         plan.join=done;
         if(!late)select();

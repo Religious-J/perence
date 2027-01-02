@@ -53,6 +53,12 @@ __global__ void compare_routed(const float *reference,const BF *terms,int *first
     if(__float_as_uint(reference[i])!=__float_as_uint(float(terms[i])))atomicMin(first,i);
 }
 
+__global__ void compare_shared(const unsigned *reference,const BF *terms,int *first) {
+    int i=blockIdx.x*256+threadIdx.x;
+    if(__bfloat16_as_ushort(BF(__uint_as_float(reference[i])))!=__bfloat16_as_ushort(terms[i]))
+        atomicMin(first,i);
+}
+
 // Exercise inexact FP32 sums across several exponents. A BF16 split-K
 // partial or changed dot-product order can affect final rounding.
 __global__ void spread_shared(BF *w,unsigned seed) {
@@ -61,6 +67,20 @@ __global__ void spread_shared(BF *w,unsigned seed) {
     u=(u^(u>>16))*0x846ca68bu;
     unsigned bits=(u&0x807f)|((114+((u>>16)%9))<<7);
     w[i]=__ushort_as_bfloat16(static_cast<unsigned short>(bits));
+}
+
+// Atomic scatter can permute the tokens within one expert. Compare each
+// quantized activation and all four FP32 scales in the original Top-8 order.
+__global__ void order_mid(ex::Workspace ws,unsigned *dst,int *seen) {
+    int i=blockIdx.x,t=threadIdx.x;
+    int j=ws.sorted[i];
+    if(j<0 || j>=ws.m*8) {
+        if(!t)atomicExch(seen+ws.m*8,1);
+        return;
+    }
+    if(!t && atomicExch(seen+j,1))atomicExch(seen+ws.m*8,1);
+    dst[j*132+t]=reinterpret_cast<const unsigned*>(ws.hq)[i*128+t];
+    if(t<4)dst[j*132+128+t]=__float_as_uint(ws.hs[i*4+t]);
 }
 
 struct Fixture {
@@ -168,6 +188,11 @@ int main() {
         };
         if(!equal(expect_gate,d.ab,m) || !equal(expect_scale,ex::routed_scales(ws),m*16)
             || !equal(d.xq,ex::routed_input(ws),m*512))return 9;
+        // Compare the packed BF16 reader with the original FP32 reader,
+        // including the scale and FP8 tie cases from perturb_gate.
+        ex::quant_mid_bf16<<<m*4,128,0,d.stream>>>(d.bf_input+m*256,
+            reinterpret_cast<int*>(ws.hq),ws.hs);
+        if(!equal(expect_scale,ws.hs,m*16) || !equal(d.xq,ws.hq,m*512))return 15;
         std::vector<int> ids(m*8);
         std::vector<float> scores(m*8);
         check(cudaMemcpyAsync(ids.data(),d.ids,m*8*sizeof(int),cudaMemcpyDeviceToHost,d.stream));
@@ -175,8 +200,10 @@ int main() {
         check(cudaStreamSynchronize(d.stream));
         for(int j=0;j<m*8;j++)if(ids[j]!=j%8 || scores[j]!=.125f)return 6;
     }
-    auto ref=d.alloc<unsigned>(Max*(4096+17+256)+64);
+    auto ref=d.alloc<unsigned>(Max*(4096+17+256+8*132)+64);
     auto reference=d.alloc<float>(Max*8*2048);
+    auto mid=d.alloc<unsigned>(Max*8*132);
+    auto seen=d.alloc<int>(Max*8+1);
     for(int m:{33,39,40,41,64,96,128,129,177,191,192,193,196,208,224,240,248,252,255,256,257,320,384,448,511,512,513,528,768,896,1024,1025,1088,1152,1536,2048,2112,2156,2176,2288,2304,3104,4096,4352,6656}) {
         auto compare=[&](bool save) {
             auto ws=ex::layout(d.workspace,m,true,true);
@@ -199,8 +226,29 @@ int main() {
             region(d.ids,8*m,"Top-8");
             region(d.routing,8*m,"scores");
             region(d.ab,m,"shared gate");
+            if(m>192) {
+                int invalid;
+                check(cudaMemsetAsync(seen,0,(m*8+1)*sizeof(int),d.stream));
+                order_mid<<<m*8,128,0,d.stream>>>(ws,mid,seen);
+                check(cudaMemcpyAsync(&invalid,seen+m*8,4,cudaMemcpyDeviceToHost,d.stream));
+                check(cudaStreamSynchronize(d.stream));
+                if(invalid)std::exit(18);
+                region(mid,m*8*132,"routed FP8 SwiGLU and FP32 scales");
+            }
             region(d.bf_input+(save?0:(256+2048)*m),m*256,"shared SwiGLU");
-            region(ws.terms+m*8*2048,m*2048,"shared down");
+            if(!save && m>192) {
+                int mismatch;
+                check(cudaMemsetAsync(first,0x7f,4,d.stream));
+                auto shared=reinterpret_cast<const BF*>(ws.terms)+m*8*2048;
+                compare_shared<<<m*8,256,0,d.stream>>>(cursor,shared,first);
+                check(cudaMemcpyAsync(&mismatch,first,4,cudaMemcpyDeviceToHost,d.stream));
+                check(cudaStreamSynchronize(d.stream));
+                if(mismatch<m*2048){
+                    std::fprintf(stderr,"m=%d shared down mismatch at %d\n",m,mismatch);
+                    std::exit(12);
+                }
+                cursor+=m*2048;
+            } else region(ws.terms+m*8*2048,m*2048,"shared down");
             if(m>192) {
                 int n=m*8*2048;
                 if(save)check(cudaMemcpyAsync(reference,ws.terms,n*sizeof(float),cudaMemcpyDeviceToDevice,d.stream));

@@ -27,6 +27,7 @@ __device__ __forceinline__ void load_hc_panel(unsigned base,const BF *low,const 
 
 constexpr int hc_panel_bytes=(64+128)*128;
 
+template<bool PackedOnly>
 __global__ __launch_bounds__(128)
 void mix_prompt(const float *x,const BF *low,const BF *up,float *out,int m,
                 const BF *weight,const float *stats,BF *packed) {
@@ -82,20 +83,21 @@ void mix_prompt(const float *x,const BF *low,const BF *up,float *out,int m,
                 result.w=fmaf(a.w*s*(1.f+w.w),hc80::sigmoid(v[5]),result.w);
             }
             auto v=scaled(result,.25f);
-            __stcs(reinterpret_cast<float4*>(out+r*2048+c),v);
+            if constexpr(!PackedOnly)__stcs(reinterpret_cast<float4*>(out+r*2048+c),v);
             *reinterpret_cast<uint2*>(packed+r*2048+c)={hc80::pair(v.x,v.y),hc80::pair(v.z,v.w)};
         }
     }
 }
 
+template<bool PackedOnly=false>
 inline cudaError_t prompt_links(cudaStream_t s,const float *x,BF *low,const BF *up,float *out,
                                 int m,const BF *weight,const float *stats) {
     if(m<=1024 || m>8192)return cudaErrorInvalidValue;
     constexpr int Bytes=2*hc_panel_bytes;
-    static const auto setup=cudaFuncSetAttribute(mix_prompt,
+    static const auto setup=cudaFuncSetAttribute(mix_prompt<PackedOnly>,
                               cudaFuncAttributeMaxDynamicSharedMemorySize,Bytes);
     if(setup!=cudaSuccess)return setup;
-    mix_prompt<<<dim3(64,(m+63)/64),128,Bytes,s>>>(
+    mix_prompt<PackedOnly><<<dim3(64,(m+63)/64),128,Bytes,s>>>(
         x,low,up,out,m,weight,stats,low+256*m);
     return cudaGetLastError();
 }

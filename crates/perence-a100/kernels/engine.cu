@@ -454,11 +454,18 @@ struct Engine:Device {
         packed_residual(l,m);
     }
 
+    bool parallel_experts(const Layer &l,int m) const {
+        return l.gu.block128 && l.shared_gu.bf16 && l.shared_down.bf16 && shared_batch.use(m);
+    }
+
     void packed_residual(const Layer &l,int m) {
         auto *out=reinterpret_cast<BF*>(y);
         check(prompt_gemm.run(handle,stream,workspace,bf_input,l.out.bf16,out,m,2048,4096));
         const auto &h=l.mlp;
-        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},h20.enabled || h20.row);
+        // On this path the router, shared expert and input quantizer
+        // all read the BF16 copy. The FP32 copy would have no consumer.
+        a100_mix_prompt<true>(*this,res,h.norm,h.down,h.up,h.inject,aux,low,buf,inj,x,m,out,{},
+                              h20.enabled || h20.row,parallel_experts(l,m));
     }
 
     // Above the small-kernel cutoff the mix and side projection already
@@ -668,7 +675,7 @@ struct Engine:Device {
                     dispatch.extra={nullptr,nullptr,l.shared_down.bf16,activation};
                 } else hopper::schedule_decode(shared_schedule,stream,dispatch,x,l.router,
                     l.shared_gu.bf16,l.shared_down.bf16,low,bf_input,out,m);
-            } else if(l.gu.block128 && l.shared_down.bf16 && shared_batch.use(m)) {
+            } else if(parallel_experts(l,m)) {
                 shared_batch.launch(*this,dispatch,ws,l,x,low,buf,out,routing,ab,ids);
             } else {
                 // mix supplied packed BF16 input at offset m*256. Consume it

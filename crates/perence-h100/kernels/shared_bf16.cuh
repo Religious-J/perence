@@ -247,8 +247,8 @@ inline void schedule_decode(SharedSchedule &schedule,cudaStream_t stream,experts
     }
 }
 
-template<bool Router=true>
-__global__ void shared_prefill(const float *gu,float *low,BF *mid) {
+template<bool Router=true,class Input=float>
+__global__ void shared_prefill(const Input *gu,float *low,BF *mid) {
     int i=blockIdx.x*256+threadIdx.x;
     int j=i+(i/512)*512;
     mid[i]=BF(swish(float(BF(gu[j])))*float(BF(gu[j+512])));
