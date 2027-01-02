@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = []
-native = []
+native = ["dep:rayon-core"]
 ampere = ["native"]
 
 [dependencies]
@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 bytemuck.workspace = true
 memmap2.workspace = true
+rayon-core = { version = "1.13", optional = true }
 sha2.workspace = true
 libc.workspace = true
 qwen4-weights.workspace = true
@@ -36,6 +37,7 @@ image.workspace = true
 qwen4-cache.workspace = true
 
 [dev-dependencies]
+rayon-core = "1.13"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.26"
 

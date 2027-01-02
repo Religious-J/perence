@@ -10,6 +10,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use zeroize::Zeroize;
 
+use crate::cache::ple_workers::{PleWorkers, team_size};
 use crate::cache::{NgramTable, Ngrams, PAGE, Pool, Row, Update, WORDS, fp8_ngram_lut};
 use crate::policy::Ranked;
 use crate::rules::{Filter, Rules};
@@ -278,6 +279,7 @@ pub struct Device {
     pub(crate) last_ple: Option<std::time::Duration>,
     ngram_lut: Option<[u16; 256]>,
     hint_ple: Option<crate::cache::PleHints>,
+    ple_workers: PleWorkers,
     features: Features,
     pub picks: Vec<i32>,
     pub logits: Vec<f32>,
@@ -551,6 +553,11 @@ impl Device {
         #[cfg(not(target_os = "linux"))]
         create()?;
         let (image, stamp) = image.finish();
+        let size = team_size(
+            device_sms(),
+            ngram_lut.is_some(),
+            std::env::var("PERENCE_PLE_WORKERS").ok().as_deref(),
+        );
         let device = Self {
             dev,
             drafting,
@@ -567,6 +574,7 @@ impl Device {
             ngram_lut,
             last_ple: None,
             hint_ple,
+            ple_workers: PleWorkers::new(size),
             features: Features::new(format, chunk),
             picks: vec![],
             logits: vec![],
@@ -973,7 +981,8 @@ impl Device {
         };
         let ple_start = std::time::Instant::now();
         self.last_ple = None;
-        if !self.ngrams.gather_table(
+        if !self.ple_workers.gather(
+            &self.ngrams,
             rows,
             table,
             &mut self.features.slice()[..rows.len() * WORDS],
